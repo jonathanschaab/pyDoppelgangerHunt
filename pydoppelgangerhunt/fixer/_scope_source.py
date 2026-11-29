@@ -85,6 +85,7 @@ def _make_empty_scope_result(
         "free_vars": [],
         "nonlocals": [],
         "globals": [],
+        "nested_globals": [],
         "attrs_read": [],
         "attrs_written": [],
         "param_details": [],
@@ -1587,7 +1588,11 @@ def _validate_unit_source_code_freshness(
         for win in candidate_line_windows
     )
     if (
-        (file_tree is not None or get_full_source() is not None)
+        (
+            file_tree is not None
+            or get_full_source() is not None
+            or (not is_placeholder_origin and bool(raw_lines))
+        )
         and src_code_lines
         and not matches_backing_source
     ):

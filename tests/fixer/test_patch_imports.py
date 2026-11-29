@@ -3102,3 +3102,85 @@ def test_lhs_load_pruning_cross_clone_collision_and_arity_mismatch(
         )
         == ""
     )
+
+
+def test_patch_imports_local_shadow_aliased_conflict_submodules_and_non_typing_symbols(
+    tmp_path: Path,
+) -> None:
+    """Verifies local-shadowed annotation imports, aliased import conflicts, additive submodule imports, and non-typing symbols."""
+    from pydoppelgangerhunt.fixer._patch_imports import (  # pylint: disable=import-outside-toplevel
+        _canonicalize_helper_relative_imports,
+        _collect_host_missing_imports,
+        _extract_module_import_statements,
+    )
+    from pydoppelgangerhunt.fixer._patch_delegation import (  # pylint: disable=import-outside-toplevel
+        _FilePatchPlan,
+    )
+
+    # 1. Local variable sharing name with annotation import still hoists module import
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    m1 = pkg / "mod1.py"
+    m2 = pkg / "mod2.py"
+    m1.write_text(
+        "from datetime import date\ndef parse_a(d: date) -> date:\n    date = d\n    return date\n",
+        encoding="utf-8",
+    )
+    m2.write_text(
+        "from datetime import date\ndef parse_b(d: date) -> date:\n    date = d\n    return date\n",
+        encoding="utf-8",
+    )
+    patch_dt = generate_refactoring_patch(
+        [(
+            1.0,
+            {"file": str(m1), "name": "parse_a", "kind": "function", "start": 2, "end": 4},
+            {"file": str(m2), "name": "parse_b", "kind": "function", "start": 2, "end": 4},
+        )],
+        repo_root=str(tmp_path),
+        replace_clones=True,
+        cross_file_strategy="shared_module",
+    )
+    assert "_common.py" in patch_dt
+    assert "+from datetime import date" in patch_dt.split("_common.py", 1)[1]
+
+    # 2. Aliased import 'from pkg.mod1 import bar as foo' conflicts with local def foo in pkg.mod1
+    plan_alias = _FilePatchPlan(pkg / "mod1.py", "pkg/mod1.py", "def foo():\n    return 1\ndef bar():\n    return 2\n")
+    with pytest.raises(ValueError, match="conflicting imported symbol 'foo'"):
+        _collect_host_missing_imports(
+            host_plan=plan_alias,
+            helper_code="def _shared():\n    return foo()\n",
+            scope={},
+            source_texts=[
+                ("def foo():\n    return 1\ndef bar():\n    return 2\n", "pkg.mod1", False),
+                ("from pkg.mod1 import bar as foo\ndef caller():\n    return foo()\n", "pkg.mod2", False),
+            ],
+            host_mod="pkg.mod1",
+        )
+
+    # 3. Additive submodule imports do not trigger rebound_conflicts
+    sub_res = _extract_module_import_statements("import urllib.parse\nimport urllib.request\n")
+    assert "urllib" not in sub_res.rebound_conflicts
+    assert "urllib.parse" in sub_res.stmts["urllib"]
+    assert "urllib.request" in sub_res.stmts["urllib"]
+
+    # 4. Non-typing symbols sharing typing names (collections.Counter, local class Text) are not overridden with typing
+    plan_non_typing = _FilePatchPlan(
+        pkg / "host_nt.py",
+        "pkg/host_nt.py",
+        "from collections import Counter\nclass Text:\n    pass\n",
+    )
+    missing_nt = _collect_host_missing_imports(
+        host_plan=plan_non_typing,
+        helper_code="def _shared(c: Counter, t: Text) -> Text:\n    return t\n",
+        scope={},
+        source_texts=[(plan_non_typing.orig_text, "pkg.host_nt", False)],
+        host_mod="pkg.host_nt",
+    )
+    assert not any("from typing import" in imp for imp in missing_nt)
+
+    # 5. UTF-8 prefix and indented method helpers canonicalize relative imports accurately
+    indented_rel = '    def _shared(self):\n        msg = "café"; from .sub import helper\n        return msg, helper()\n'
+    canon_rel = _canonicalize_helper_relative_imports(indented_rel, [("pkg.mod", False)])
+    assert '        msg = "café"; from pkg.sub import helper\n' in canon_rel
+    assert_valid_python("class C:\n" + canon_rel)

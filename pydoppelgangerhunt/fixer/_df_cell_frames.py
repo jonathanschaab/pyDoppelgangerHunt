@@ -25,7 +25,6 @@ from pydoppelgangerhunt.fixer._df_block_flow import (
     _extract_block_definite_bindings,
     _merge_loop_carried_suppress_provenance,
 )
-from pydoppelgangerhunt.fixer._df_cell_carriers import _extract_store_names_in_node
 from pydoppelgangerhunt.fixer._df_scope_ctx import (
     _SpanBounds,
     _block_contains_span,
@@ -38,6 +37,7 @@ from pydoppelgangerhunt.fixer._df_scope_ctx import (
 )
 from pydoppelgangerhunt.fixer._df_cfg import (
     _extract_pattern_bound_names,
+    _extract_target_bound_names,
     _is_compound_cfg_stmt,
     _locate_match_span,
     _locate_try_span,
@@ -385,7 +385,7 @@ def _push_with_compound_children(
             if item.optional_vars is not None:
                 w_stores = [
                     n
-                    for n in _extract_store_names_in_node(item.optional_vars)
+                    for n in _extract_target_bound_names(item.optional_vars)
                     if _can_bind_in_fn_scope(n, act_nl, state.fn_globals)
                 ]
                 state.pre_mutated.update(w_stores)
@@ -839,7 +839,7 @@ def _push_loop_compound_children(
             state.loop_mutated.update(unit_mutations)
             t_stores = [
                 n
-                for n in _extract_store_names_in_node(curr.target)
+                for n in _extract_target_bound_names(curr.target)
                 if _can_bind_in_fn_scope(n, act_nl, state.fn_globals)
             ]
             state.pre_mutated.update(t_stores)

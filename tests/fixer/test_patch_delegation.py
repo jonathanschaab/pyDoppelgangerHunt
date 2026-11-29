@@ -2558,15 +2558,16 @@ def test_unit_has_no_refactor_pragma_fallback_inline_and_multiline_leading(
 ) -> None:
     """Verifies that _unit_has_no_refactor_pragma fallback detects inline trailing
     # pragma: no-refactor comments and multi-line contiguous leading comment blocks."""
+    import tokenize  # pylint: disable=import-outside-toplevel
     from pydoppelgangerhunt.fixer import patch as patch_mod
     from pydoppelgangerhunt.fixer.patch import (  # pylint: disable=protected-access
         _unit_has_no_refactor_pragma,
     )
 
-    def _raise_runtime_error(*_args: Any, **_kwargs: Any) -> Any:
-        raise RuntimeError("simulated tokenizer failure")
+    def _raise_token_error(*_args: Any, **_kwargs: Any) -> Any:
+        raise tokenize.TokenError("simulated tokenizer failure", (1, 0))
 
-    monkeypatch.setattr(patch_mod, "extract_unit_comments_and_pragmas", _raise_runtime_error)
+    monkeypatch.setattr(patch_mod, "extract_unit_comments_and_pragmas", _raise_token_error)
 
     # 1. Inline trailing comment on header line
     lines_inline = [
@@ -2585,6 +2586,14 @@ def test_unit_has_no_refactor_pragma_fallback_inline_and_multiline_leading(
     ]
     u_multiline = {"start": 3, "end": 4}
     assert _unit_has_no_refactor_pragma(u_multiline, lines_multiline) is True
+
+    # 3. Unexpected non-tokenizer errors propagate instead of being swallowed
+    def _raise_unexpected(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("unexpected internal error")
+
+    monkeypatch.setattr(patch_mod, "extract_unit_comments_and_pragmas", _raise_unexpected)
+    with pytest.raises(RuntimeError, match="unexpected internal error"):
+        _unit_has_no_refactor_pragma(u_inline, lines_inline)
 
 def test_whole_line_complex_expr_lhs_receiver_pruned_across_method_and_function(
     tmp_path: Path,
@@ -3248,3 +3257,159 @@ def test_build_whole_method_delegation_handles_multibyte_utf8_single_line_def() 
     first_line = delegated.splitlines()[0]
     assert first_line == 'def café(x="é"):'
     compile(delegated, "<utf8_delegation>", "exec")
+
+
+def test_build_whole_method_delegation_multiline_inline_decorated_and_docstring_semicolon() -> None:
+    """Verifies whole-method delegation handles multiline inline suites, decorated first statements, and docstring semicolons."""
+    from pydoppelgangerhunt.fixer._patch_delegation import (  # pylint: disable=import-outside-toplevel
+        _build_whole_method_delegation,
+    )
+
+    # 1. Multiline signature with inline suite
+    src_inline = "def calc(\n    x: int,\n) -> int: return x + 1\n"
+    del_inline = _build_whole_method_delegation(
+        src_inline,
+        {"file": "m.py", "name": "calc", "start": 1, "end": 3, "kind": "function"},
+        call_prefix="",
+        helper_name="_shared_calc",
+        args_str="x",
+    )
+    assert ") -> int:\n    return _shared_calc(x)\n" in del_inline
+    assert_valid_python(del_inline)
+
+    # 2. Decorated nested function as first body statement does not leak decorator into header
+    src_dec = (
+        "def outer(x: int):\n"
+        "    @dec\n"
+        "    def inner():\n"
+        "        return x\n"
+        "    return inner\n"
+    )
+    del_dec = _build_whole_method_delegation(
+        src_dec,
+        {"file": "m.py", "name": "outer", "start": 1, "end": 5, "kind": "function"},
+        call_prefix="",
+        helper_name="_shared_outer",
+        args_str="x",
+    )
+    assert "@dec" not in del_dec
+    assert_valid_python(del_dec)
+
+    # 3. Semicolon statement on the docstring line is stripped from the retained header
+    src_doc_semi = (
+        "def run(x: int) -> int:\n"
+        '    """Docstring."""; side_effect(x)\n'
+        "    return x + 1\n"
+    )
+    del_doc = _build_whole_method_delegation(
+        src_doc_semi,
+        {"file": "m.py", "name": "run", "start": 1, "end": 3, "kind": "function"},
+        call_prefix="",
+        helper_name="_shared_run",
+        args_str="x",
+    )
+    assert "side_effect" not in del_doc
+    assert '"""Docstring."""' in del_doc
+    assert_valid_python(del_doc)
+
+
+def test_patch_delegation_module_cls_staticmethod_swapped_params_await_and_hoisting(
+    tmp_path: Path,
+) -> None:
+    """Verifies module cls param retention, staticmethod param retention, swapped-param delegation, subline await parens, and safe module helper placement."""
+    # 1. Module-bound helper retains parameter named cls
+    f_cls = tmp_path / "mod_cls.py"
+    f_cls.write_text(
+        "def make_a(cls, x: int):\n    y = x + 1\n    return cls(y)\n\n"
+        "def make_b(cls, x: int):\n    y = x + 1\n    return cls(y)\n",
+        encoding="utf-8",
+    )
+    u_c1 = {"file": str(f_cls), "name": "make_a", "kind": "function", "start": 1, "end": 3}
+    u_c2 = {"file": str(f_cls), "name": "make_b", "kind": "function", "start": 5, "end": 7}
+    patch_cls = generate_refactoring_patch([(1.0, u_c1, u_c2)], repo_root=str(tmp_path), replace_clones=True)
+    assert "+    return _shared_make_a_make_b(cls, x)" in patch_cls
+    assert "_shared_make_a_make_b(x)" not in patch_cls
+
+    # 2. @staticmethod does not prune its first positional parameter
+    f_st = tmp_path / "mod_static.py"
+    f_st.write_text(
+        "class MathUtils:\n"
+        "    @staticmethod\n"
+        "    def compute_a(x: int, y: int) -> int:\n"
+        "        z = x + y\n"
+        "        return z * 2\n"
+        "    @staticmethod\n"
+        "    def compute_b(a: int, b: int) -> int:\n"
+        "        z = a + b\n"
+        "        return z * 2\n",
+        encoding="utf-8",
+    )
+    u_s1 = {"file": str(f_st), "name": "compute_a", "kind": "method", "start": 2, "end": 5}
+    u_s2 = {"file": str(f_st), "name": "compute_b", "kind": "method", "start": 6, "end": 9}
+    patch_st = generate_refactoring_patch([(1.0, u_s1, u_s2)], repo_root=str(tmp_path), replace_clones=True)
+    assert "def _shared_compute_a_compute_b(x: int, y: int)" in patch_st
+    assert "_shared_compute_a_compute_b(x, y)" in patch_st
+    assert "_shared_compute_a_compute_b(a, b)" in patch_st
+
+    # 3. Alpha-renamed swapped parameters pass arguments in matching order
+    f_swap = tmp_path / "mod_swap.py"
+    f_swap.write_text(
+        "def f1(a: int, b: str) -> str:\n    x = a + 1\n    return f'{b}:{x}'\n\n"
+        "def f2(b: int, a: str) -> str:\n    x = b + 1\n    return f'{a}:{x}'\n",
+        encoding="utf-8",
+    )
+    u_sw1 = {"file": str(f_swap), "name": "f1", "kind": "function", "start": 1, "end": 3}
+    u_sw2 = {"file": str(f_swap), "name": "f2", "kind": "function", "start": 5, "end": 7}
+    patch_sw = generate_refactoring_patch([(1.0, u_sw1, u_sw2)], repo_root=str(tmp_path), replace_clones=True)
+    assert "def _shared_f1_f2(a: int, b: str) -> str:" in patch_sw
+    assert "+    return _shared_f1_f2(a, b)" in patch_sw
+    assert "+    return _shared_f1_f2(b, a)" in patch_sw
+
+    # 4. Sub-line async expression delegation parenthesizes await before subscript
+    f_aw = tmp_path / "mod_await.py"
+    f_aw.write_text(
+        "async def f1(items, fetch):\n    return [await fetch(x) for x in items][0]\n\n"
+        "async def f2(items, fetch):\n    return [await fetch(x) for x in items][0]\n",
+        encoding="utf-8",
+    )
+    u_a1 = {"file": str(f_aw), "name": "f1:comp", "kind": "comprehension", "start": 2, "end": 2, "start_col": 11, "end_col": 42}
+    u_a2 = {"file": str(f_aw), "name": "f2:comp", "kind": "comprehension", "start": 5, "end": 5, "start_col": 11, "end_col": 42}
+    patch_aw = generate_refactoring_patch([(1.0, u_a1, u_a2)], repo_root=str(tmp_path), replace_clones=True)
+    assert "return (await _shared_" in patch_aw
+    assert ")[0]" in patch_aw
+
+    # 5. Module helper referencing module constant/class in signature is placed after those definitions
+    f_hoist = tmp_path / "mod_hoist.py"
+    f_hoist.write_text(
+        "DEFAULT_STEP = 5\n\n"
+        "class Config:\n"
+        "    pass\n\n"
+        "def run_a(cfg: Config, step: int = DEFAULT_STEP) -> int:\n"
+        "    return step + 1\n\n"
+        "def run_b(cfg: Config, step: int = DEFAULT_STEP) -> int:\n"
+        "    return step + 1\n",
+        encoding="utf-8",
+    )
+    u_h1 = {"file": str(f_hoist), "name": "run_a", "kind": "function", "start": 6, "end": 7}
+    u_h2 = {"file": str(f_hoist), "name": "run_b", "kind": "function", "start": 9, "end": 10}
+    patch_hoist = generate_refactoring_patch([(1.0, u_h1, u_h2)], repo_root=str(tmp_path), replace_clones=True)
+    helper_pos = patch_hoist.find("+def _shared_run_a_run_b")
+    class_pos = patch_hoist.find("class Config:")
+    assert helper_pos > class_pos >= 0
+
+    # 6. cross_file_strategy='none' skips cross-file extraction instead of coercing to 'auto'
+    f_x1 = tmp_path / "x1.py"
+    f_x2 = tmp_path / "x2.py"
+    f_x1.write_text("def gx(v: int) -> int:\n    return v + 1\n", encoding="utf-8")
+    f_x2.write_text("def gy(v: int) -> int:\n    return v + 1\n", encoding="utf-8")
+    patch_none = generate_refactoring_patch(
+        [(
+            1.0,
+            {"file": str(f_x1), "name": "gx", "kind": "function", "start": 1, "end": 2},
+            {"file": str(f_x2), "name": "gy", "kind": "function", "start": 1, "end": 2},
+        )],
+        repo_root=str(tmp_path),
+        replace_clones=True,
+        cross_file_strategy="none",
+    )
+    assert patch_none == ""

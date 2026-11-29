@@ -29,6 +29,7 @@ from pydoppelgangerhunt.fixer._df_hazards import (
 from pydoppelgangerhunt.fixer._df_pairing import SAFETY_PAIR_SKIP_REASONS
 from pydoppelgangerhunt.fixer.scope import (
     BLOCKING_CONTROL_FLOW_HAZARDS,
+    _normalize_receiver_attrs,
     ensure_unit_scope_closure_mode,
 )
 from pydoppelgangerhunt.fixer.source import _copy_scope_dict
@@ -215,7 +216,12 @@ def check_pair_core_hazards(
         if not is_same_file and (
             scope1.get("globals")
             or scope2.get("globals")
-            or (pair_scope is not None and pair_scope.get("globals"))
+            or scope1.get("nested_globals")
+            or scope2.get("nested_globals")
+            or (
+                pair_scope is not None
+                and (pair_scope.get("globals") or pair_scope.get("nested_globals"))
+            )
         ):
             return PairCoreHazardCheck("cross-file global variables", None, combined)
 
@@ -311,12 +317,21 @@ def classify_pair_rejection_reasons(
         _add_unique(structural_reasons, "mismatched expression kinds")
     f1 = normalize_path_string(norm1.file_path)
     f2 = normalize_path_string(norm2.file_path)
-    if f1 and f2 and f1 != f2 and (sc1.get("globals") or sc2.get("globals")):
+    if f1 and f2 and f1 != f2 and (
+        sc1.get("globals")
+        or sc2.get("globals")
+        or sc1.get("nested_globals")
+        or sc2.get("nested_globals")
+    ):
         _add_unique(structural_reasons, "cross-file global access")
     if not safety_reasons and not structural_reasons:
+        r1 = u1.get("receiver_param")
+        r2 = u2.get("receiver_param")
         if (
-            sc1.get("attrs_read") != sc2.get("attrs_read")
-            or sc1.get("attrs_written") != sc2.get("attrs_written")
+            _normalize_receiver_attrs(sc1.get("attrs_read", ()), r1)
+            != _normalize_receiver_attrs(sc2.get("attrs_read", ()), r2)
+            or _normalize_receiver_attrs(sc1.get("attrs_written", ()), r1)
+            != _normalize_receiver_attrs(sc2.get("attrs_written", ()), r2)
         ):
             _add_unique(structural_reasons, "mismatched attribute access")
         elif (

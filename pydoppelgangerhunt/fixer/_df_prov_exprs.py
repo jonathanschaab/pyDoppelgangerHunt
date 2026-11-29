@@ -6,8 +6,10 @@ import ast
 from typing import (
     AbstractSet,
     Any,
+    Dict,
     Iterable,
     List,
+    Mapping,
     Optional,
     Sequence,
     Tuple,
@@ -30,6 +32,8 @@ from pydoppelgangerhunt.fixer._df_suppress_prov import (
 from pydoppelgangerhunt.fixer._df_with_rules import (
     _exprs_may_invoke_cross_scope_mutator,
     _extract_definite_target_names,
+    _find_ctx_manager_wildcard_match,
+    _format_ctx_manager_display_name,
     _is_builtin_or_io_open_target,
     _is_direct_suppressor_expr,
     _is_pathlib_path_expr,
@@ -51,21 +55,31 @@ def _update_suppress_provenance_from_expr_walrus(
     extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
 ) -> _SuppressProvenance:
     """Updates provenance from NamedExpr (walrus) bindings inside expression trees in left-to-right order."""
-    w_stack: List[Tuple[ast.AST, bool, bool]] = [
-        (root, allow_positive, False) for root in reversed(tuple(expr_roots))
+    # Phase codes: 0 = visit node, 1 = bind NamedExpr target, 2 = snapshot Call callee provenance.
+    w_stack: List[Tuple[ast.AST, bool, int]] = [
+        (root, allow_positive, 0) for root in reversed(tuple(expr_roots))
     ]
+    call_func_provs: Dict[int, _SuppressProvenance] = {}
     while w_stack:
-        w_curr, cur_allow_pos, is_post_bind = w_stack.pop()
-        if is_post_bind:
+        w_curr, cur_allow_pos, phase = w_stack.pop()
+        if phase == 2:
+            call_func_provs[id(w_curr)] = prov
+            continue
+        if phase == 1:
             if isinstance(w_curr, ast.NamedExpr) and isinstance(
                 w_curr.target, ast.Name
             ):
+                val_head: ast.AST = w_curr.value
+                while isinstance(val_head, ast.NamedExpr):
+                    val_head = val_head.value
+                eval_prov = call_func_provs.get(id(val_head), prov)
                 bound_prov = _bind_expr_target_provenance(
-                    prov,
+                    eval_prov,
                     w_curr.target.id,
                     w_curr.value,
                     allow_positive=cur_allow_pos,
                     extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+                    target_prov=prov,
                 )
                 prov = (
                     bound_prov
@@ -75,29 +89,38 @@ def _update_suppress_provenance_from_expr_walrus(
             continue
         if isinstance(w_curr, _COMPREHENSION_TYPES):
             if isinstance(w_curr, ast.DictComp):
-                w_stack.append((w_curr.value, False, False))
-                w_stack.append((w_curr.key, False, False))
+                w_stack.append((w_curr.value, False, 0))
+                w_stack.append((w_curr.key, False, 0))
             else:
-                w_stack.append((w_curr.elt, False, False))
+                w_stack.append((w_curr.elt, False, 0))
             if w_curr.generators:
                 for idx in range(len(w_curr.generators) - 1, -1, -1):
                     gen = w_curr.generators[idx]
                     for if_e in reversed(gen.ifs):
-                        w_stack.append((if_e, False, False))
-                    w_stack.append((gen.iter, cur_allow_pos and idx == 0, False))
+                        w_stack.append((if_e, False, 0))
+                    w_stack.append((gen.iter, cur_allow_pos and idx == 0, 0))
             continue
         if isinstance(w_curr, _INNER_SCOPE_TYPES):
             for hdr in reversed(tuple(iter_nested_scope_header_nodes(w_curr))):
-                w_stack.append((hdr, cur_allow_pos, False))
+                w_stack.append((hdr, cur_allow_pos, 0))
             continue
         if isinstance(w_curr, ast.NamedExpr):
             if isinstance(w_curr.target, ast.Name):
-                w_stack.append((w_curr, cur_allow_pos, True))
-            w_stack.append((w_curr.value, cur_allow_pos, False))
+                w_stack.append((w_curr, cur_allow_pos, 1))
+            w_stack.append((w_curr.value, cur_allow_pos, 0))
+            continue
+        if isinstance(w_curr, ast.Call):
+            for kw in reversed(w_curr.keywords):
+                if kw.value is not None:
+                    w_stack.append((kw.value, cur_allow_pos, 0))
+            for arg in reversed(w_curr.args):
+                w_stack.append((arg, cur_allow_pos, 0))
+            w_stack.append((w_curr, cur_allow_pos, 2))
+            w_stack.append((w_curr.func, cur_allow_pos, 0))
             continue
         if isinstance(w_curr, ast.BoolOp):
             for idx in range(len(w_curr.values) - 1, -1, -1):
-                w_stack.append((w_curr.values[idx], cur_allow_pos and idx == 0, False))
+                w_stack.append((w_curr.values[idx], cur_allow_pos and idx == 0, 0))
             continue
         if isinstance(w_curr, ast.Compare):
             for idx in range(len(w_curr.comparators) - 1, -1, -1):
@@ -105,26 +128,26 @@ def _update_suppress_provenance_from_expr_walrus(
                     (
                         w_curr.comparators[idx],
                         cur_allow_pos and idx == 0,
-                        False,
+                        0,
                     )
                 )
-            w_stack.append((w_curr.left, cur_allow_pos, False))
+            w_stack.append((w_curr.left, cur_allow_pos, 0))
             continue
         if isinstance(w_curr, ast.IfExp):
-            w_stack.append((w_curr.orelse, False, False))
-            w_stack.append((w_curr.body, False, False))
-            w_stack.append((w_curr.test, cur_allow_pos, False))
+            w_stack.append((w_curr.orelse, False, 0))
+            w_stack.append((w_curr.body, False, 0))
+            w_stack.append((w_curr.test, cur_allow_pos, 0))
             continue
         if isinstance(w_curr, ast.Dict):
             for k_node, v_node in reversed(list(zip(w_curr.keys, w_curr.values))):
                 if v_node is not None:
-                    w_stack.append((v_node, cur_allow_pos, False))
+                    w_stack.append((v_node, cur_allow_pos, 0))
                 if k_node is not None:
-                    w_stack.append((k_node, cur_allow_pos, False))
+                    w_stack.append((k_node, cur_allow_pos, 0))
             continue
         for ch in reversed(tuple(ast.iter_child_nodes(w_curr))):
             if not isinstance(ch, ast.stmt):
-                w_stack.append((ch, cur_allow_pos, False))
+                w_stack.append((ch, cur_allow_pos, 0))
     return prov
 
 
@@ -154,6 +177,18 @@ def _bind_expr_target_provenance(
             name, allow_positive=allow_positive, imported_qualname=target_qual
         )
     if value_expr is not None:
+        matched_wc = (
+            _find_ctx_manager_wildcard_match(
+                value_expr, prov, extra_non_suppressing_ctx_managers
+            )
+            if (allow_positive and extra_non_suppressing_ctx_managers)
+            else None
+        )
+        wc_qual = (
+            _format_ctx_manager_display_name(value_expr, prov)
+            if matched_wc is not None
+            else None
+        )
         if _is_proven_non_suppressing_call(
             value_expr,
             prov,
@@ -164,7 +199,10 @@ def _bind_expr_target_provenance(
             and value_expr.id not in prov.suppressors
         ):
             return out_prov.with_non_suppressor_instance(
-                name, allow_positive=allow_positive, imported_qualname=target_qual
+                name,
+                allow_positive=allow_positive,
+                imported_qualname=target_qual or wc_qual,
+                wildcard_pattern=matched_wc,
             )
         if _is_proven_non_suppressing_target_expr(
             value_expr,
@@ -178,10 +216,13 @@ def _bind_expr_target_provenance(
                     and target_qual is None
                     and _is_builtin_or_io_open_target(value_expr, prov)
                 )
-                else target_qual
+                else (target_qual or wc_qual)
             )
             return out_prov.with_non_suppressor(
-                name, allow_positive=allow_positive, imported_qualname=open_qual
+                name,
+                allow_positive=allow_positive,
+                imported_qualname=open_qual,
+                wildcard_pattern=matched_wc,
             )
         if allow_positive and _is_pathlib_path_expr(value_expr, prov):
             return out_prov.with_imported_symbol(
@@ -192,6 +233,99 @@ def _bind_expr_target_provenance(
     return out_prov.clear_name(name)
 
 
+def _snapshot_rhs_expr_provs(
+    value_expr: ast.AST,
+    prov: _SuppressProvenance,
+    *,
+    allow_positive: bool,
+    extra_non_suppressing_ctx_managers: AbstractSet[str],
+    _depth: int = 0,
+) -> Tuple[_SuppressProvenance, Dict[int, _SuppressProvenance]]:
+    """Evaluates value_expr left-to-right, snapshotting per-element and call-callee provenance."""
+    snapshots: Dict[int, _SuppressProvenance] = {}
+    if _depth > 32:
+        post = _advance_prov_through_exprs(
+            (value_expr,),
+            prov,
+            allow_positive=allow_positive,
+            extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+        )
+        snapshots[id(value_expr)] = post
+        return post, snapshots
+    if isinstance(value_expr, ast.NamedExpr):
+        val_post, val_snaps = _snapshot_rhs_expr_provs(
+            value_expr.value,
+            prov,
+            allow_positive=allow_positive,
+            extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+            _depth=_depth + 1,
+        )
+        snapshots.update(val_snaps)
+        val_head_prov = val_snaps.get(id(value_expr.value), val_post)
+        if isinstance(value_expr.target, ast.Name):
+            bound = _bind_expr_target_provenance(
+                val_head_prov,
+                value_expr.target.id,
+                value_expr.value,
+                allow_positive=allow_positive,
+                extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+                target_prov=val_post,
+            )
+            post = (
+                bound
+                if allow_positive
+                else val_post.merge_branch_conservative(bound)
+            )
+        else:
+            post = val_post
+        snapshots[id(value_expr)] = val_head_prov
+        return post, snapshots
+    if isinstance(value_expr, ast.Call):
+        func_prov = _advance_prov_through_exprs(
+            (value_expr.func,),
+            prov,
+            allow_positive=allow_positive,
+            extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+        )
+        snapshots[id(value_expr)] = func_prov
+        arg_exprs = tuple(value_expr.args) + tuple(
+            kw.value for kw in value_expr.keywords if kw.value is not None
+        )
+        post = _advance_prov_through_exprs(
+            arg_exprs,
+            func_prov,
+            allow_positive=allow_positive,
+            extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+        )
+        if _exprs_may_invoke_cross_scope_mutator(
+            (value_expr,), func_prov, extra_non_suppressing_ctx_managers
+        ):
+            post = post.apply_cross_scope_invalidation()
+        return post, snapshots
+    if isinstance(value_expr, (ast.Tuple, ast.List)):
+        cur_prov = prov
+        for elt in value_expr.elts:
+            elt_inner = elt.value if isinstance(elt, ast.Starred) else elt
+            cur_prov, elt_snaps = _snapshot_rhs_expr_provs(
+                elt_inner,
+                cur_prov,
+                allow_positive=allow_positive,
+                extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+                _depth=_depth + 1,
+            )
+            snapshots.update(elt_snaps)
+        snapshots[id(value_expr)] = cur_prov
+        return cur_prov, snapshots
+    post = _advance_prov_through_exprs(
+        (value_expr,),
+        prov,
+        allow_positive=allow_positive,
+        extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+    )
+    snapshots[id(value_expr)] = post
+    return post, snapshots
+
+
 def _bind_assign_target_provenance(
     rhs_prov: _SuppressProvenance,
     target: ast.AST,
@@ -200,6 +334,7 @@ def _bind_assign_target_provenance(
     allow_positive: bool,
     extra_non_suppressing_ctx_managers: AbstractSet[str],
     target_prov: _SuppressProvenance,
+    expr_prov_snapshots: Optional[Mapping[int, _SuppressProvenance]] = None,
 ) -> _SuppressProvenance:
     """Binds assignment target provenance against value_expr, supporting nested and starred unpacking."""
     prov = target_prov
@@ -208,9 +343,14 @@ def _bind_assign_target_provenance(
         curr_target, curr_value = stack.pop()
         while isinstance(curr_value, ast.NamedExpr):
             curr_value = curr_value.value
+        val_prov = (
+            expr_prov_snapshots.get(id(curr_value), rhs_prov)
+            if (expr_prov_snapshots is not None and curr_value is not None)
+            else rhs_prov
+        )
         if isinstance(curr_target, ast.Name):
             prov = _bind_expr_target_provenance(
-                rhs_prov,
+                val_prov,
                 curr_target.id,
                 curr_value,
                 allow_positive=allow_positive,
@@ -224,7 +364,7 @@ def _bind_assign_target_provenance(
         if matched_pairs is not None:
             stack.extend(reversed(matched_pairs))
             continue
-        is_susp_rhs = _unpack_fallback_rhs_is_suspicious(curr_value, rhs_prov)
+        is_susp_rhs = _unpack_fallback_rhs_is_suspicious(curr_value, val_prov)
         for t_name in sorted(_extract_definite_target_names(curr_target)):
             prov = (
                 prov.with_suspicious_alias(t_name)
@@ -343,7 +483,7 @@ def _advance_prov_through_for_header(
         allow_positive=allow_positive,
         extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
     )
-    post_target = _update_suppress_provenance_from_expr_walrus(
+    post_target = _advance_prov_through_exprs(
         (stmt.target,),
         post_iter,
         allow_positive=False,

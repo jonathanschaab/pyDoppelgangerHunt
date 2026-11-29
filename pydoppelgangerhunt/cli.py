@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import ast
 from collections import OrderedDict
+import contextlib
 from dataclasses import dataclass
 import logging
+import math
 import os
 from pathlib import Path
 import sys
@@ -27,7 +29,7 @@ from pydoppelgangerhunt.baseline import (
     prune_baseline,
     record_baseline,
 )
-from pydoppelgangerhunt.clustering import cluster_clone_families
+from pydoppelgangerhunt.clustering import cluster_clone_families, unit_key
 from pydoppelgangerhunt.config import (
     DEFAULT_EXCLUDES,
     heuristic_ctx_manager_session,
@@ -320,21 +322,41 @@ def _run_type4_semantic_audit(
     excludes: List[str],
     strict_type4: bool,
     use_color: bool,
+    *,
+    stream: Any = None,
 ) -> bool:
     """Runs optional Type-4 semantic clone checks, returning True if strict check failed."""
+    out = stream if stream is not None else sys.stdout
     try:
         import importlib
         mod = importlib.import_module("check_semantic_clones")
         find_semantic_clones = getattr(mod, "find_semantic_clones")
         report_semantic_results = getattr(mod, "report_semantic_results")
-        print(f"Scanning '{target}' for Type-4 Semantic Clones & Consistency Violations...")
+        print(
+            f"Scanning '{target}' for Type-4 Semantic Clones & Consistency Violations...",
+            file=out,
+        )
         results = find_semantic_clones(target, excludes=excludes)
-        has_violations = report_semantic_results(results)
+        if out is sys.stdout:
+            has_violations = report_semantic_results(results)
+        else:
+            with contextlib.redirect_stdout(out):
+                has_violations = report_semantic_results(results)
         if has_violations and strict_type4:
-            print(colorize("[FAIL] Type-4 semantic clone violations detected!", COLOR_BOLD + COLOR_RED, use_color))
+            print(
+                colorize(
+                    "[FAIL] Type-4 semantic clone violations detected!",
+                    COLOR_BOLD + COLOR_RED,
+                    use_color,
+                ),
+                file=out,
+            )
             return True
     except (ImportError, AttributeError):
-        print("[INFO] check_semantic_clones not found; skipping Type-4 scan.")
+        print(
+            "[INFO] check_semantic_clones not found; skipping Type-4 scan.",
+            file=out,
+        )
     return False
 
 
@@ -663,6 +685,7 @@ def _apply_baseline_and_diff_filters(
     preloaded_baseline: Optional[BaselineFingerprints] = None,
     target: Optional[str] = None,
     repo_root: Optional[str] = None,
+    min_diff_overlap: Optional[float] = None,
 ) -> Tuple[List[Tuple[float, Dict[str, Any], Dict[str, Any]]], Optional[int]]:
     """Applies baseline pruning, baseline suppression, and git diff line filtering.
 
@@ -677,10 +700,13 @@ def _apply_baseline_and_diff_filters(
 
     if args.prune_baseline:
         if not baseline_path:
-            print("[ERROR] --prune-baseline requires a baseline path (specify via --baseline or config)")
+            print(
+                "[ERROR] --prune-baseline requires a baseline path (specify via --baseline or config)",
+                file=sys.stderr,
+            )
             return clones, 1
         if not os.path.exists(baseline_path):
-            print(f"[ERROR] Baseline file '{baseline_path}' not found")
+            print(f"[ERROR] Baseline file '{baseline_path}' not found", file=sys.stderr)
             return clones, 1
         prune_res = prune_baseline(
             baseline_path,
@@ -720,9 +746,13 @@ def _apply_baseline_and_diff_filters(
     if args.diff_only:
         diff_policy = args.partial_hunk_policy or str(tool_cfg.get("partial_hunk_policy", "any"))
         min_overlap = (
-            args.min_diff_overlap
-            if args.min_diff_overlap is not None
-            else float(tool_cfg.get("min_diff_overlap", 0.0))
+            min_diff_overlap
+            if min_diff_overlap is not None
+            else (
+                args.min_diff_overlap
+                if args.min_diff_overlap is not None
+                else float(tool_cfg.get("min_diff_overlap", 0.0))
+            )
         )
         git_diff_root = git_worktree_root
         modified_ranges = _safe_call_git_diff_helper(
@@ -817,8 +847,8 @@ def _render_text_violations(
             )
             print(f_head)
             report_lines.append(f_head)
-            medoid_name = (
-                str(fam["medoid"].get("name") or "")
+            medoid_key = (
+                unit_key(fam["medoid"])
                 if isinstance(fam.get("medoid"), dict)
                 else None
             )
@@ -826,7 +856,11 @@ def _render_text_violations(
                 m_file = normalize_path_string(unit_file_str(m), strip_anchor=False)
                 m_start, m_end = resolve_unit_line_bounds(m)
                 m_name = str(m.get("name") or "member")
-                m_tag = " [medoid]" if medoid_name and m_name == medoid_name else ""
+                m_tag = (
+                    " [medoid]"
+                    if medoid_key is not None and unit_key(m) == medoid_key
+                    else ""
+                )
                 m_line = f"      - {m_file}:{m_start}-{m_end} ({m_name}){m_tag}"
                 print(m_line)
                 report_lines.append(m_line)
@@ -1105,7 +1139,8 @@ def _resolve_effective_config(
     for calib_key, cfg_aliases, cli_arg, min_bound, default_val in int_specs:
         has_cfg_entry, cfg_val = _lookup_config_value(tool_cfg, *cfg_aliases)
         if cli_arg is not None:
-            resolved_ints[calib_key] = cli_arg
+            parsed_cli = _safe_int(cli_arg, min_val=min_bound)
+            resolved_ints[calib_key] = parsed_cli if parsed_cli is not None else default_val
         elif has_explicit_cfg and has_cfg_entry:
             resolved_ints[calib_key] = _safe_int(cfg_val, min_val=min_bound)
         elif calib_key in active_calib:
@@ -1417,7 +1452,8 @@ def _emit_post_scan_calibration_diagnostics(
                     f"Info: Repository HEAD commit {curr_commit[:8]} differs from baseline recorded commit {base_commit[:8]}.",
                     COLOR_YELLOW,
                     use_color,
-                )
+                ),
+                file=sys.stderr if args.format != "text" else sys.stdout,
             )
 
     skipped_novel = (
@@ -1429,7 +1465,8 @@ def _emit_post_scan_calibration_diagnostics(
                 f"Info: {skipped_novel} high-density novel shingle(s) exceeded candidate pair budget during differential scan.",
                 COLOR_YELLOW,
                 use_color,
-            )
+            ),
+            file=sys.stderr if args.format != "text" else sys.stdout,
         )
 
 
@@ -1518,6 +1555,9 @@ class _CliRunOptions(NamedTuple):
     target_repo_root: str
     git_worktree_root: str
     threshold: float
+    min_diff_overlap: float
+    min_cluster_similarity: float
+    linkage_tolerance: float
     cfg_exemptions: Optional[List[Tuple[str, ...]]]
     method_binding: str
     replace_clones: bool
@@ -1527,6 +1567,48 @@ class _CliRunOptions(NamedTuple):
     closure_strictness: Optional[str]
     has_explicit_closure_cfg: bool
     non_suppressing_ctx_managers: Tuple[str, ...]
+
+
+def _validate_cli_numeric_args(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> None:
+    """Validates numeric CLI flags up front, failing with parser.error (exit code 2)."""
+    if args.top is not None and args.top <= 0:
+        parser.error("--top must be a positive integer (> 0)")
+    for flag_name, attr_name, min_bound in (
+        ("--min-lines", "min_lines", 1),
+        ("--min-tokens", "min_tokens", 1),
+        ("--window-size", "window_size", 1),
+        ("--min-expr-complexity", "min_expr_complexity", 1),
+        ("--min-calibration-frequency", "min_calibration_frequency", 1),
+        ("--workers", "workers", 1),
+        ("--min-corpus-units", "min_corpus_units", 0),
+        ("--novel-pair-budget", "novel_pair_budget", 0),
+    ):
+        val = getattr(args, attr_name, None)
+        if val is not None and (isinstance(val, bool) or val < min_bound):
+            parser.error(f"{flag_name} must be an integer >= {min_bound}")
+
+
+def _parse_float_option(
+    parser: argparse.ArgumentParser,
+    option_name: str,
+    cli_value: Any,
+    tool_cfg: Dict[str, Any],
+    cfg_key: str,
+    default: float,
+) -> float:
+    """Parses a finite float option from CLI or TOML config, failing cleanly on malformed inputs."""
+    raw = cli_value if cli_value is not None else tool_cfg.get(cfg_key, default)
+    if isinstance(raw, bool):
+        parser.error(f"Invalid float value for '{option_name}': {raw!r}")
+    try:
+        parsed = float(raw)
+    except (ValueError, TypeError):
+        parser.error(f"Invalid float value for '{option_name}': {raw!r}")
+    if not math.isfinite(parsed):
+        parser.error(f"Non-finite float value for '{option_name}': {raw!r}")
+    return parsed
 
 
 def _resolve_cli_run_options(
@@ -1553,10 +1635,32 @@ def _resolve_cli_run_options(
     git_worktree_root = (
         git_root if git_root and os.path.exists(git_root) else target_repo_root
     )
-    threshold = (
-        args.threshold
-        if args.threshold is not None
-        else float(tool_cfg.get("threshold", 0.90))
+    threshold = _parse_float_option(
+        parser, "threshold", args.threshold, tool_cfg, "threshold", 0.90
+    )
+    min_diff_overlap = _parse_float_option(
+        parser,
+        "min_diff_overlap",
+        args.min_diff_overlap,
+        tool_cfg,
+        "min_diff_overlap",
+        0.0,
+    )
+    min_cluster_similarity = _parse_float_option(
+        parser,
+        "min_cluster_similarity",
+        args.min_cluster_similarity,
+        tool_cfg,
+        "min_cluster_similarity",
+        threshold,
+    )
+    linkage_tolerance = _parse_float_option(
+        parser,
+        "linkage_tolerance",
+        args.linkage_tolerance,
+        tool_cfg,
+        "linkage_tolerance",
+        0.0,
     )
     cfg_exemptions = (
         [tuple(p) for p in tool_cfg["exemptions"]] if "exemptions" in tool_cfg else None
@@ -1573,6 +1677,8 @@ def _resolve_cli_run_options(
     raw_cross_file = args.cross_file_strategy or str(
         tool_cfg.get("cross_file_strategy", "auto")
     )
+    if raw_cross_file == "none":
+        raw_cross_file = "skip"
     cross_file_strategy = (
         raw_cross_file
         if raw_cross_file in ("auto", "shared_module", "host_module", "host", "shared", "skip")
@@ -1602,6 +1708,9 @@ def _resolve_cli_run_options(
         target_repo_root=target_repo_root,
         git_worktree_root=git_worktree_root,
         threshold=threshold,
+        min_diff_overlap=min_diff_overlap,
+        min_cluster_similarity=min_cluster_similarity,
+        linkage_tolerance=linkage_tolerance,
         cfg_exemptions=cfg_exemptions,
         method_binding=method_binding,
         replace_clones=replace_clones,
@@ -1618,8 +1727,7 @@ def _main_impl(argv: Optional[Sequence[str]] = None) -> int:
     """Executes CLI argument parsing, scanning, reporting, and patch emission."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    if args.top is not None and args.top <= 0:
-        parser.error("--top must be a positive integer (> 0)")
+    _validate_cli_numeric_args(parser, args)
 
     target_arg = args.target
     if args.init:
@@ -1643,7 +1751,11 @@ def _main_impl(argv: Optional[Sequence[str]] = None) -> int:
     eff_cfg = _resolve_effective_config(args, tool_cfg, calib_dict)
 
     if args.type4 and _run_type4_semantic_audit(
-        opts.target, eff_cfg.excludes, args.strict_type4, use_color
+        opts.target,
+        eff_cfg.excludes,
+        args.strict_type4,
+        use_color,
+        stream=sys.stdout if args.format == "text" else sys.stderr,
     ):
         return 1
 
@@ -1773,6 +1885,7 @@ def _main_impl(argv: Optional[Sequence[str]] = None) -> int:
         preloaded_baseline=preloaded_baseline,
         target=opts.target,
         repo_root=opts.git_worktree_root,
+        min_diff_overlap=opts.min_diff_overlap,
     )
     if early_exit is not None:
         return early_exit
@@ -1784,16 +1897,8 @@ def _main_impl(argv: Optional[Sequence[str]] = None) -> int:
         families = cluster_clone_families(
             clones,
             linkage=args.linkage or str(tool_cfg.get("linkage", "single")),
-            min_similarity_floor=(
-                args.min_cluster_similarity
-                if args.min_cluster_similarity is not None
-                else float(tool_cfg.get("min_cluster_similarity", opts.threshold))
-            ),
-            linkage_tolerance=(
-                args.linkage_tolerance
-                if args.linkage_tolerance is not None
-                else float(tool_cfg.get("linkage_tolerance", 0.0))
-            ),
+            min_similarity_floor=opts.min_cluster_similarity,
+            linkage_tolerance=opts.linkage_tolerance,
         )
 
     stats: Optional[Dict[str, Any]] = None
@@ -1915,7 +2020,12 @@ def _emit_scan_artifacts_and_report(
     if args.github_annotations and clones:
         annotations = format_github_annotations(clones)
         if annotations:
-            print("\n".join(annotations))
+            ann_stream = (
+                sys.stderr
+                if (args.format != "text" and not args.output)
+                else sys.stdout
+            )
+            print("\n".join(annotations), file=ann_stream)
 
     def _emit_diagnostic_error_summary() -> None:
         if diagnostic_errors > 0:

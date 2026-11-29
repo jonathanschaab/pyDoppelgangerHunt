@@ -359,3 +359,113 @@ def test_compute_repository_dry_stats_notebook_uses_physical_line_splitting(
         str(tmp_path), [], include_notebooks=True
     )
     assert stats["sloc"] == expected_sloc
+
+
+def test_parser_matcher_clustering_and_baseline_invariants(tmp_path: Path) -> None:
+    """Verifies notebook_cell 1-based bounds, Set-Jaccard/TF-IDF pruning, single-linkage floor, and baseline fixes."""
+    from pydoppelgangerhunt.baseline import (  # pylint: disable=import-outside-toplevel
+        BaselineFingerprints,
+        _parse_legacy_fingerprint_record,
+        compute_corpus_calibration,
+        filter_clones_by_baseline,
+        load_baseline,
+        record_baseline,
+    )
+    from pydoppelgangerhunt.clustering import (  # pylint: disable=import-outside-toplevel
+        cluster_clone_families,
+        unit_key,
+    )
+    from pydoppelgangerhunt.matcher import (  # pylint: disable=import-outside-toplevel
+        _find_calibration_mode_mismatch,
+        _split_exemption_endpoint,
+        compute_pair_similarity,
+        merge_adjacent_clones,
+    )
+    from pydoppelgangerhunt.parser import (  # pylint: disable=import-outside-toplevel
+        harvest_file_units,
+        harvest_notebook_units,
+    )
+
+    # 1. notebook_cell harvests with 1-based bounds and harvest_file_units accepts Path
+    nb_path = tmp_path / "script.ipynb"
+    nb_path.write_text(
+        json.dumps(
+            {
+                "cells": [
+                    {
+                        "cell_type": "code",
+                        "source": [f"val_{i} = {i} + 1\n" for i in range(10)],
+                    }
+                ],
+                "nbformat": 4,
+            }
+        ),
+        encoding="utf-8",
+    )
+    nb_units = harvest_notebook_units(str(nb_path), str(tmp_path), min_lines=8, min_tokens=5)
+    cells = [u for u in nb_units if u.get("kind") == "notebook_cell"]
+    assert len(cells) == 1
+    assert cells[0]["start"] == 1
+    assert cells[0]["end"] == 10
+    assert harvest_file_units(nb_path, tmp_path, min_lines=8, min_tokens=5)
+
+    # 2. Set-Jaccard and TF-IDF upper-bound pruning do not drop 1.0/high-sim pairs
+    sh = {("A", "B", "C"), ("B", "C", "A"), ("C", "A", "B")}
+    u_a = {"tokens": ["A", "B", "C"] * 4, "token_count": 12, "shingles": sh}
+    u_b = {"tokens": ["A", "B", "C"] * 2, "token_count": 6, "shingles": sh}
+    assert compute_pair_similarity(u_a, u_b, threshold=0.90) == 1.0
+
+    weights = {"R": 10.0, "C": 0.01}
+    v1 = {"vector": {"R": 1, "C": 20}, "token_count": 21}
+    v2 = {"vector": {"R": 1, "C": 5}, "token_count": 6}
+    assert compute_pair_similarity(v1, v2, bag_of_tokens=True, tfidf=True, idf_weights=weights, threshold=0.90) > 0.95
+
+    # 3. Calibration mode mismatch respects semantic compatibility and max_index_frequency=0.0
+    calib = compute_corpus_calibration(
+        [{"shingles": {("a", "b")}, "token_count": 5}],
+        filter_stop_shingles=False,
+        max_index_frequency=0.0,
+    )
+    assert _find_calibration_mode_mismatch(calib, filter_stop_shingles=True, max_index_frequency=None) is None
+    assert _find_calibration_mode_mismatch(calib, filter_stop_shingles=False, max_index_frequency=0.0) is None
+
+    # 4. Colon-containing unit names split on first colon after Windows drive letter
+    assert _split_exemption_endpoint("C:/repo/a.py:class:MyClass") == ("C:/repo/a.py", "class:MyClass")
+    legacy_rec = _parse_legacy_fingerprint_record("a.py:foo:If <===> b.py:bar:If")
+    assert legacy_rec["file_a"] == "a.py" and legacy_rec["name_a"] == "foo:If"
+
+    # 5. merge_adjacent_clones forwards call_sequences and updates token_count
+    mc1 = {"file": "a.py", "name": "f:s1", "start": 1, "end": 3, "tokens": ["a", "b"], "token_count": 2, "calls": ["c1", "c2"], "shingles": {"s1"}}
+    mc2 = {"file": "a.py", "name": "f:s2", "start": 4, "end": 6, "tokens": ["c", "d"], "token_count": 2, "calls": ["c3"], "shingles": {"s2"}}
+    md1 = {"file": "b.py", "name": "g:s1", "start": 1, "end": 3, "tokens": ["a", "b"], "token_count": 2, "calls": ["c1", "c2"], "shingles": {"x1"}}
+    md2 = {"file": "b.py", "name": "g:s2", "start": 4, "end": 6, "tokens": ["c", "d"], "token_count": 2, "calls": ["c3"], "shingles": {"x2"}}
+    merged = merge_adjacent_clones([(1.0, mc1, md1), (1.0, mc2, md2)], threshold=0.9, call_sequences=True)
+    assert len(merged) == 1
+    assert merged[0][0] == 1.0
+    assert merged[0][1]["token_count"] == 4
+
+    # 6. Clustering single-linkage honors min_similarity_floor and sub-line unit_key includes columns
+    fams = cluster_clone_families(
+        [(0.70, {"file": "a.py", "start": 1, "end": 5, "name": "f1"}, {"file": "b.py", "start": 1, "end": 5, "name": "f2"})],
+        linkage="single",
+        min_similarity_floor=0.90,
+    )
+    assert fams == []
+    assert unit_key({"file": "a.py", "start": 10, "end": 10, "start_col": 1, "end_col": 10, "name": "f:listcomp_L10", "kind": "comprehension"}) != unit_key(
+        {"file": "a.py", "start": 10, "end": 10, "start_col": 15, "end_col": 25, "name": "f:listcomp_L10", "kind": "comprehension"}
+    )
+
+    # 7. Baseline PathLike target serialization, finite float guard, and case-folded Pass 1 matching
+    bf_nan = BaselineFingerprints(corpus_calibration={"shingle_reduction_ratio": float("nan"), "shingle_compression_ratio": True})
+    assert bf_nan.calibration_reduction_ratio is None
+    assert bf_nan.calibration_compression_ratio is None
+
+    base_file = tmp_path / "base.json"
+    u1 = {"file": "MyPkg/Foo.py", "name": "alpha", "tokens": ["A"] * 10}
+    u2 = {"file": "MyPkg/Bar.py", "name": "beta", "tokens": ["A"] * 10}
+    record_baseline([(1.0, u1, u2)], str(base_file), target=tmp_path, threshold=0.9)  # type: ignore[arg-type]
+    loaded = load_baseline(str(base_file))
+    u1_edited = {**u1, "tokens": ["A"] * 9 + ["B"]}
+    rem, suppressed = filter_clones_by_baseline([(0.95, u1_edited, u2)], loaded, target=str(tmp_path))
+    assert suppressed == 1
+    assert rem == []

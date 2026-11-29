@@ -167,3 +167,77 @@ def test_resolve_unit_source_buffer_reads_disk_and_inline_with_canonical_origin(
     assert inline_buf.full_text == "val = 42\n"
     assert inline_buf.notebook_anchor == ("analysis.ipynb", 0)
     assert inline_buf.is_invalid_notebook is False
+
+
+def test_boundary_and_path_hardening_invariants(tmp_path: Path) -> None:
+    """Verifies lineno aliases, notebook fail-closed guards, canonical_path normalization, and lambda nesting."""
+    from pydoppelgangerhunt.canonical_path import (  # pylint: disable=import-outside-toplevel
+        CanonicalPathResolver,
+        lexical_relative_to,
+        normalize_lexical_posix,
+    )
+    from pydoppelgangerhunt.source_lines import (  # pylint: disable=import-outside-toplevel
+        _source_has_pathological_parser_nesting,
+        extract_unit_source_lines_with_state,
+        is_sliced_unit_source_lines,
+        resolve_unit_line_bounds,
+    )
+
+    # 1. lineno / end_lineno aliases honored across source_lines & boundary resolution
+    src = "a = 1\nb = 2\nc = 3\ndef f(z):\n    return z + 42\n"
+    u_alias = {"file": "m.py", "name": "f", "lineno": 4, "end_lineno": 5, "source_text": src}
+    assert resolve_unit_line_bounds(u_alias) == (4, 5)
+    assert resolve_unit_line_bounds(u_alias, strict=True) == (4, 5)
+    assert extract_unit_source_lines_with_state(u_alias)[0] == ["def f(z):\n", "    return z + 42\n"]
+    assert resolve_unit_source_buffer(u_alias).lines == ["def f(z):\n", "    return z + 42\n"]
+    assert is_sliced_unit_source_lines({"lineno": 4, "end_lineno": 5, "source_lines": ["def f(z):\n", "    return z + 42\n"]}) is True
+
+    # 2. Fail-closed unanchored nbformat JSON, NUL-byte disk guard, malformed source_lines, strict bool flags
+    nb_json = '{"cells": [{"cell_type": "code", "source": ["x = 1\\n"]}], "nbformat": 4}'
+    b_unanchored_nb = resolve_unit_source_buffer(
+        {"file": "nb.ipynb", "buffer_format": "nbformat", "file_source": nb_json, "start": 1, "end": 1}
+    )
+    assert b_unanchored_nb.is_invalid_notebook is True
+    assert b_unanchored_nb.full_text is None
+
+    (tmp_path / "nb.ipynb").write_text(nb_json, encoding="utf-8")
+    b_nul = resolve_unit_source_buffer({"file": "nb.ipynb\x00", "start": 1, "end": 5}, repo_root=str(tmp_path))
+    assert b_nul.origin is SourceLinesOrigin.PLACEHOLDER
+    assert b_nul.lines == []
+
+    b_bad_lines = resolve_unit_source_buffer(
+        {"file": "m.py", "source_lines": [123], "source_text": "x = 1\n", "start": 1, "end": 1}
+    )
+    assert b_bad_lines.origin is SourceLinesOrigin.PLACEHOLDER
+    assert b_bad_lines.full_text is None
+    assert b_bad_lines.blocked_by_lines is True
+
+    b_str_lines = resolve_unit_source_buffer(
+        {"file": "m.py", "source_lines": "not-a-seq", "start": 1, "end": 1}, allow_disk_read=False
+    )
+    assert b_str_lines.blocked_by_lines is True
+
+    nu_strict_bool = normalize_unit_boundary({"file": "m.py", "allow_snippet_only": "false", "is_subroutine": "yes"})
+    assert nu_strict_bool.allow_snippet_only is False
+    assert nu_strict_bool.is_subroutine_flag is None
+
+    # 3. Pathological lambda nesting detected despite ':' delimiter
+    assert _source_has_pathological_parser_nesting("lambda: " * 250 + "1") is True
+    assert _source_has_pathological_parser_nesting("[" + ", ".join("lambda x: x" for _ in range(250)) + "]") is False
+
+    # 4. CanonicalPath normalization, lexical_relative_to edge cases, and diff-set mutation safety
+    assert normalize_lexical_posix(".//pkg/mod.py") == "pkg/mod.py"
+    assert normalize_lexical_posix(".\\\\pkg\\mod.py") == "pkg/mod.py"
+    assert lexical_relative_to("sub/a.py", "/") is None
+    assert lexical_relative_to("../secret.py", "") is None
+    assert lexical_relative_to("/repo//sub/a.py", "/repo") == "sub/a.py"
+    assert lexical_relative_to("/\u0130/a.py", "/\u0130", case_fold=True) == "a.py"
+
+    resolver = CanonicalPathResolver(str(tmp_path))
+    diff_set = {"target:a.py", "repo:a.py"}
+    resolver.set_diff_keys(diff_set)
+    diff_set.clear()
+    diff_set.update({"target:b.py", "repo:b.py"})
+    assert resolver.matches_diff("a.py", diff_set) is False
+    assert resolver.matches_diff("b.py", diff_set) is True
+    assert resolver.resolve(_CustomPathLike("pkg/mod.py")).target_relative == "pkg/mod.py"

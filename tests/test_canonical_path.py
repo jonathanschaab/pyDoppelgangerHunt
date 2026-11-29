@@ -363,7 +363,7 @@ def test_resolver_normalizes_single_file_target_root_to_parent(tmp_path: Path) -
 def test_lexical_relative_to_filesystem_root() -> None:
     """Verifies that lexical_relative_to correctly handles root '/' base directory without returning absolute paths."""
     assert lexical_relative_to("/tmp/x.py", "/") == "tmp/x.py"
-    assert lexical_relative_to("tmp/x.py", "/") == "tmp/x.py"
+    assert lexical_relative_to("tmp/x.py", "/") is None
     assert lexical_relative_to("/", "/") == ""
     assert lexical_relative_to("/tmp/../../escaped.py", "/") is None
     assert lexical_relative_to("/a/b/c.py", "/") == "a/b/c.py"

@@ -4609,8 +4609,8 @@ def test_pep695_generic_class_type_params_excluded_from_method_closures() -> Non
 
 @pytest.mark.skipif(sys.version_info < (3, 10), reason="match/case requires Python 3.10+")
 def test_collect_scope_closures_match_case_pattern_bindings() -> None:
-    """Verifies that _collect_scope_closures excludes variables bound by a match case
-    pattern from closures in that case's guard and body, while preserving outer reads."""
+    """Verifies that _collect_scope_closures retains enclosing-scope variables bound by
+    match case patterns when captured by closures in the case guard or body."""
     code = (
         "def handle(val):\n"
         "    match (lambda: subj_ext)():\n"
@@ -4626,10 +4626,10 @@ def test_collect_scope_closures_match_case_pattern_bindings() -> None:
     assert "subj_ext" in captured
     assert "guard_ext" in captured
     assert "body_ext" in captured
-    assert "x" not in captured
-    assert "rest" not in captured
-    assert "v" not in captured
-    assert "kw" not in captured
+    assert "x" in captured
+    assert "rest" in captured
+    assert "v" in captured
+    assert "kw" in captured
 
 def test_scope_hierarchy_visitor_header_expressions_async_context() -> None:
     """Verifies that _ScopeHierarchyVisitor records enclosing async context for header
@@ -4677,8 +4677,8 @@ def test_unit_live_in_visitor_intra_unit_delete() -> None:
     assert "arr" in live_ins
 
 def test_pre_unit_closure_except_handler_bound_name() -> None:
-    """Verifies that a lambda inside an except-as handler binding err does not trigger
-    a false-positive pre-unit closure capture on err."""
+    """Verifies that a lambda inside an except-as handler records the enclosing-scope
+    exception variable as a captured cell rather than dropping it."""
     code = (
         "def handle_op(items):\n"
         "    try:\n"
@@ -4691,7 +4691,7 @@ def test_pre_unit_closure_except_handler_bound_name() -> None:
     tree = ast.parse(code)
     fn_node = tree.body[0]
     closures = _collect_scope_closures(fn_node)
-    assert all("err" not in free_reads for _, free_reads in closures)
+    assert any("err" in free_reads for _, free_reads in closures)
 
 def test_comprehension_subscript_target_and_class_walrus() -> None:
     """Verifies that subscript/attribute targets in comprehension generators record Load reads

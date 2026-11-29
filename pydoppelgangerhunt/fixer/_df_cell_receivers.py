@@ -16,6 +16,7 @@ from typing import (
     Union,
 )
 
+from pydoppelgangerhunt._ast_compat import is_match_node
 from pydoppelgangerhunt.fixer._df_cache import _get_scope_ancestor_map
 from pydoppelgangerhunt.fixer._df_cell_carriers import (
     _extract_carrier_value_closure_and_load_info,
@@ -31,7 +32,11 @@ from pydoppelgangerhunt.fixer._df_scope_ctx import (
     _extract_closure_nonlocal_mutations_and_deletions,
     _get_fn_scope_context,
 )
-from pydoppelgangerhunt.fixer._df_cfg import _extract_type_param_names
+from pydoppelgangerhunt.fixer._df_cfg import (
+    _extract_pattern_bound_names,
+    _extract_target_bound_names,
+    _extract_type_param_names,
+)
 from pydoppelgangerhunt.fixer._df_closures import (
     _COMPREHENSION_TYPES,
     _extract_single_node_local_names,
@@ -148,12 +153,10 @@ _ALIAS_READONLY_CALL_BUILTINS: frozenset[str] = frozenset(
 )
 
 
-def _extract_receiver_alias_attrs(
-    expr: ast.AST,
-    rec_param: str,
-    alias_to_attrs: Mapping[str, Set[str]],
-) -> Set[str]:
-    """Returns receiver attributes referenced directly or via a local alias in expr."""
+def _unwrap_receiver_expr(
+    expr: ast.AST, call_attrs: Tuple[str, ...]
+) -> Tuple[ast.AST, Optional[str]]:
+    """Unwraps receiver chains (walrus, attributes, subscripts, allowed accessor calls)."""
     curr_expr: ast.AST = expr
     root_attr: Optional[str] = None
     while True:
@@ -170,11 +173,23 @@ def _extract_receiver_alias_attrs(
         if (
             isinstance(curr_expr, ast.Call)
             and isinstance(curr_expr.func, ast.Attribute)
-            and curr_expr.func.attr in ("get", "setdefault")
+            and curr_expr.func.attr in call_attrs
         ):
             curr_expr = curr_expr.func.value
             continue
         break
+    return curr_expr, root_attr
+
+
+def _extract_receiver_alias_attrs(
+    expr: ast.AST,
+    rec_param: str,
+    alias_to_attrs: Mapping[str, Set[str]],
+) -> Set[str]:
+    """Returns receiver attributes referenced directly or via a local alias in expr."""
+    curr_expr, root_attr = _unwrap_receiver_expr(
+        expr, ("get", "setdefault", "values", "items", "keys")
+    )
     if isinstance(curr_expr, ast.Name):
         if curr_expr.id == rec_param and root_attr is not None:
             return {root_attr}
@@ -204,6 +219,10 @@ def _collect_receiver_local_aliases(
                     for t_el, v_el in zip(tgt.elts, node.value.elts):
                         if isinstance(t_el, ast.Name) and t_el.id != rec_param:
                             pairs.append((t_el.id, v_el))
+                elif isinstance(tgt, (ast.Tuple, ast.List)):
+                    for t_name in _extract_target_bound_names(tgt):
+                        if t_name != rec_param:
+                            pairs.append((t_name, node.value))
         elif (
             isinstance(node, ast.AnnAssign)
             and isinstance(node.target, ast.Name)
@@ -217,6 +236,25 @@ def _collect_receiver_local_aliases(
             and node.target.id != rec_param
         ):
             pairs.append((node.target.id, node.value))
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            for t_name in _extract_target_bound_names(node.target):
+                if t_name != rec_param:
+                    pairs.append((t_name, node.iter))
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    for t_name in _extract_target_bound_names(item.optional_vars):
+                        if t_name != rec_param:
+                            pairs.append((t_name, item.context_expr))
+        elif is_match_node(node):
+            subject = getattr(node, "subject", None)
+            if isinstance(subject, ast.AST):
+                for case in getattr(node, "cases", ()):
+                    for p_name in _extract_pattern_bound_names(
+                        getattr(case, "pattern", None)
+                    ):
+                        if p_name != rec_param:
+                            pairs.append((p_name, subject))
     alias_to_attrs: Dict[str, Set[str]] = {}
     if not pairs:
         return alias_to_attrs
@@ -292,20 +330,7 @@ def _record_aliased_receiver_mutations(
 
 def _extract_receiver_root_attr(expr: ast.AST, rec_param: str) -> Optional[str]:
     """Returns the attribute name on rec_param when expr is rooted at ``rec_param.<attr>``."""
-    curr_expr: ast.AST = expr
-    root_attr: Optional[str] = None
-    while True:
-        if isinstance(curr_expr, ast.NamedExpr):
-            curr_expr = curr_expr.value
-            continue
-        if isinstance(curr_expr, ast.Attribute):
-            root_attr = curr_expr.attr
-            curr_expr = curr_expr.value
-            continue
-        if isinstance(curr_expr, ast.Subscript):
-            curr_expr = curr_expr.value
-            continue
-        break
+    curr_expr, root_attr = _unwrap_receiver_expr(expr, ("get", "setdefault"))
     if isinstance(curr_expr, ast.Name) and curr_expr.id == rec_param:
         return root_attr
     return None
@@ -491,12 +516,19 @@ def _push_nested_receiver_scope(
                 return True
             extra_shadowed.update(sub_arg_names & _RECEIVER_TRACKED_BUILTINS)
         if isinstance(curr, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            sub_locals = _extract_single_node_local_names(curr, include_globals=True)
+            sub_locals = _extract_single_node_local_names(
+                curr, include_globals=True, include_nonlocals=False
+            )
+            sub_all_locals = _extract_single_node_local_names(
+                curr, include_globals=True, include_nonlocals=True
+            )
             sub_tp_names = set(_extract_type_param_names(curr))
             if rec_param in sub_locals or rec_param in sub_tp_names:
                 stack.extend((h, cur_shadowed) for h in iter_nested_scope_header_nodes(curr))
                 return True
-            extra_shadowed.update((sub_locals | sub_tp_names) & _RECEIVER_TRACKED_BUILTINS)
+            extra_shadowed.update(
+                (sub_all_locals | sub_tp_names) & _RECEIVER_TRACKED_BUILTINS
+            )
         inner_shadowed = (
             cur_shadowed | extra_shadowed if extra_shadowed else cur_shadowed
         )

@@ -1501,3 +1501,46 @@ def test_has_symlink_component_rejects_symlink_root_alias(
     res_path, is_rejected = _is_safe_repo_python_path(file_via_alias, root=repo)
     assert is_rejected
     assert res_path is None
+
+
+def test_check_cycle_if_added_detects_sibling_submodule_cycle_through_package(tmp_path: Path) -> None:
+    """Verifies sibling submodule ancestor edges are not ignored when checking pkg -> pkg._common."""
+    root = tmp_path / "repo"
+    pkg = root / "pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "sub.py").write_text("X = 1\n", encoding="utf-8")
+    (pkg / "_common.py").write_text("import other\n", encoding="utf-8")
+    (root / "other.py").write_text("import pkg.sub\n", encoding="utf-8")
+
+    graph = build_module_graph(root)
+    cycle = graph.check_cycle_if_added("pkg", "pkg._common")
+    assert cycle is not None
+    assert "pkg._common" in cycle
+    assert "other" in cycle
+    assert "pkg.sub" in cycle
+
+
+def test_has_symlink_component_ignores_symlink_ancestors_above_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies symlinked directories above repo_root (such as /var -> /private/var) are permitted."""
+    from pydoppelgangerhunt.fixer.depgraph import (  # pylint: disable=import-outside-toplevel
+        _has_symlink_component,
+    )
+
+    repo = tmp_path / "repo"
+    sub = repo / "pkg"
+    sub.mkdir(parents=True)
+    mod = sub / "worker.py"
+    mod.write_text("x = 1\n", encoding="utf-8")
+
+    orig_is_symlink = Path.is_symlink
+
+    def mock_above_root_symlink(self: Path) -> bool:
+        if self == tmp_path or self == tmp_path.resolve():
+            return True
+        return orig_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", mock_above_root_symlink)
+    assert _has_symlink_component(mod, root=repo) is False

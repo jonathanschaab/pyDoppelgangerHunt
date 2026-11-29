@@ -6,6 +6,7 @@ import ast
 import builtins
 import hashlib
 import json
+import os
 from collections import deque
 from pathlib import Path
 from typing import (
@@ -29,6 +30,7 @@ from pydoppelgangerhunt._ast_compat import (
     is_match_node,
 )
 from pydoppelgangerhunt.source_lines import (
+    coerce_unit_file_str,
     extract_notebook_code_cell_text,
     safe_parse_ast,
     split_source_lines,
@@ -279,24 +281,26 @@ class _IdiomCanonicalizer(ast.NodeTransformer):
                 return self._build_reduction_return("all", test.operand, node)
         return None
 
-    def visit_For(self, node: ast.For) -> ast.AST:
-        """Visits and canonicalizes accumulator and reduction for-loops."""
+    def _canonicalize_for_loop(
+        self, node: Union[ast.For, ast.AsyncFor], *, allow_reduction: bool
+    ) -> ast.AST:
         self.generic_visit(node)
         acc_assign = self._transform_accumulator_loop(node)
         if acc_assign is not None:
             return ast.fix_missing_locations(ast.copy_location(acc_assign, node))
-        red_ret = self._transform_reduction_loop(node)
-        if red_ret is not None:
-            return ast.fix_missing_locations(ast.copy_location(red_ret, node))
+        if allow_reduction and isinstance(node, ast.For):
+            red_ret = self._transform_reduction_loop(node)
+            if red_ret is not None:
+                return ast.fix_missing_locations(ast.copy_location(red_ret, node))
         return node
+
+    def visit_For(self, node: ast.For) -> ast.AST:
+        """Visits and canonicalizes accumulator and reduction for-loops."""
+        return self._canonicalize_for_loop(node, allow_reduction=True)
 
     def visit_AsyncFor(self, node: ast.AsyncFor) -> ast.AST:
         """Visits and canonicalizes async accumulator for-loops."""
-        self.generic_visit(node)
-        acc_assign = self._transform_accumulator_loop(node)
-        if acc_assign is not None:
-            return ast.fix_missing_locations(ast.copy_location(acc_assign, node))
-        return node
+        return self._canonicalize_for_loop(node, allow_reduction=False)
 
 
 def _walk_ast_nodes(
@@ -1019,6 +1023,26 @@ def _record_clause_branch(
     )
 
 
+def iter_func_def_annotation_nodes(node: ast.AST) -> List[ast.AST]:
+    """Returns parameter and return annotation expressions for a FunctionDef or AsyncFunctionDef node."""
+    annotations: List[ast.AST] = []
+    node_args = getattr(node, "args", None)
+    if isinstance(node_args, ast.arguments):
+        for arg in (
+            list(getattr(node_args, "posonlyargs", ()))
+            + list(node_args.args)
+            + ([node_args.vararg] if node_args.vararg is not None else [])
+            + list(node_args.kwonlyargs)
+            + ([node_args.kwarg] if node_args.kwarg is not None else [])
+        ):
+            if arg.annotation is not None:
+                annotations.append(arg.annotation)
+    returns = getattr(node, "returns", None)
+    if isinstance(returns, ast.AST):
+        annotations.append(returns)
+    return annotations
+
+
 def iter_nested_scope_header_nodes(
     node: ast.AST, *, include_annotations: bool = True
 ) -> List[ast.AST]:
@@ -1028,20 +1052,8 @@ def iter_nested_scope_header_nodes(
     if isinstance(node_args, ast.arguments):
         header_nodes.extend(node_args.defaults)
         header_nodes.extend(d for d in node_args.kw_defaults if d is not None)
-        if include_annotations:
-            for arg in (
-                list(getattr(node_args, "posonlyargs", ()))
-                + list(node_args.args)
-                + ([node_args.vararg] if node_args.vararg is not None else [])
-                + list(node_args.kwonlyargs)
-                + ([node_args.kwarg] if node_args.kwarg is not None else [])
-            ):
-                if arg.annotation is not None:
-                    header_nodes.append(arg.annotation)
     if include_annotations:
-        returns = getattr(node, "returns", None)
-        if isinstance(returns, ast.AST):
-            header_nodes.append(returns)
+        header_nodes.extend(iter_func_def_annotation_nodes(node))
     header_nodes.extend(getattr(node, "bases", ()))
     header_nodes.extend(getattr(node, "keywords", ()))
     return header_nodes
@@ -1188,23 +1200,33 @@ def harvest_notebook_units(
             for ln in split_source_lines(cell_code)
         ]
 
-        _record_node_unit(
-            units,
-            f"cell_{idx + 1}",
-            cell_label,
-            tree,
-            min_lines,
-            min_tokens,
-            "notebook_cell",
-            file_lines=file_lines,
-            blind_indexing=blind_indexing,
-            strip_annotations=strip_annotations,
-            blind_literals=blind_literals,
-            filter_boilerplate=filter_boilerplate,
-            consistent_renaming=consistent_renaming,
-            abstract_expressions=abstract_expressions,
-            strip_docstrings=strip_docstrings,
-        )
+        body = getattr(tree, "body", None) or []
+        if body:
+            cell_start = getattr(body[0], "lineno", None) or 1
+            cell_end = max(
+                cell_start,
+                getattr(body[-1], "end_lineno", None) or len(file_lines) or cell_start,
+            )
+            if not (file_lines and check_inline_suppression(file_lines, cell_start, cell_end)):
+                _record_unit(
+                    units,
+                    f"cell_{idx + 1}",
+                    cell_label,
+                    cell_start,
+                    cell_end,
+                    tree,
+                    min_lines,
+                    min_tokens,
+                    "notebook_cell",
+                    file_lines=file_lines,
+                    blind_indexing=blind_indexing,
+                    strip_annotations=strip_annotations,
+                    blind_literals=blind_literals,
+                    filter_boilerplate=filter_boilerplate,
+                    consistent_renaming=consistent_renaming,
+                    abstract_expressions=abstract_expressions,
+                    strip_docstrings=strip_docstrings,
+                )
 
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1525,7 +1547,7 @@ def _harvest_auxiliary_units(
                 expr_end,
                 expr_node,
                 min_lines=1,
-                min_tokens=max(8, ctx.min_tokens // 2),
+                min_tokens=ctx.min_tokens,
                 kind="complex_expr",
                 **common_kw,
                 is_async=_node_is_effectively_async(
@@ -1548,7 +1570,7 @@ def _harvest_auxiliary_units(
                 tbl_end,
                 tbl_node,
                 min_lines=1,
-                min_tokens=max(10, ctx.min_tokens // 2),
+                min_tokens=ctx.min_tokens,
                 kind="data_table",
                 **common_kw,
             )
@@ -1569,7 +1591,7 @@ def _harvest_auxiliary_units(
                     ctx.rel_file,
                     comp,
                     min_lines=1,
-                    min_tokens=max(8, ctx.min_tokens // 2),
+                    min_tokens=ctx.min_tokens,
                     kind="comprehension",
                     **common_kw,
                     enclosing_class=enc_cls,
@@ -1581,8 +1603,8 @@ def _harvest_auxiliary_units(
 
 
 def harvest_file_units(
-    file_path: str,
-    repo_root: str,
+    file_path: Union[str, os.PathLike[str]],
+    repo_root: Union[str, os.PathLike[str]],
     min_lines: int = 8,
     min_tokens: int = 15,
     functions_only: bool = False,
@@ -1606,10 +1628,12 @@ def harvest_file_units(
     strip_docstrings: bool = True,
 ) -> List[Dict[str, Any]]:
     """Harvests AST code units from a single Python source file. Picklable for multi-core worker pools."""
-    if file_path.lower().endswith(".ipynb"):
+    file_path_str = coerce_unit_file_str(file_path)
+    repo_root_str = coerce_unit_file_str(repo_root)
+    if file_path_str.lower().endswith(".ipynb"):
         return harvest_notebook_units(
-            file_path,
-            repo_root,
+            file_path_str,
+            repo_root_str,
             min_lines=min_lines,
             min_tokens=min_tokens,
             blind_indexing=blind_indexing,
@@ -1624,7 +1648,8 @@ def harvest_file_units(
         )
 
     units: List[Dict[str, Any]] = []
-    p = Path(file_path)
+    p = Path(file_path_str)
+    repo_root = repo_root_str
     try:
         source = p.read_text(encoding="utf-8")
     except (ValueError, UnicodeDecodeError, OSError):

@@ -11,7 +11,10 @@ from pydoppelgangerhunt._ast_compat import (
     is_type_alias_node,
     safe_parse_ast,
 )
-from pydoppelgangerhunt.fixer.source import is_subroutine_unit
+from pydoppelgangerhunt.fixer.source import (
+    dedent_source_text,
+    is_subroutine_unit,
+)
 
 def _advance_quote_state(
     char: str,
@@ -180,6 +183,26 @@ def _is_single_quoted_literal(text: str) -> bool:
     return False
 
 
+def _has_outer_wrapping_parens(text: str) -> bool:
+    """Returns True if text begins with '(' that matches its final ')' with balanced nesting."""
+    if len(text) < 2 or text[0] != "(" or text[-1] != ")":
+        return False
+    depth = 0
+    active_quote: Optional[str] = None
+    escaped = False
+    for idx, ch in enumerate(text):
+        active_quote, escaped = _advance_quote_state(ch, active_quote, escaped)
+        if active_quote:
+            continue
+        if ch in ("[", "(", "{"):
+            depth += 1
+        elif ch in ("]", ")", "}"):
+            depth -= 1
+            if depth == 0:
+                return idx == len(text) - 1
+    return False
+
+
 def _normalize_pipe_unions(type_str: Optional[str]) -> str:
     """Normalizes PEP 604 pipe unions (A | B) to typing.Union[A, B] syntax.
 
@@ -196,6 +219,9 @@ def _normalize_pipe_unions(type_str: Optional[str]) -> str:
         inner = cleaned[1:-1].strip()
         norm_inner = _normalize_pipe_unions(inner)
         return f"{cleaned[0]}{norm_inner}{cleaned[0]}"
+
+    if _has_outer_wrapping_parens(cleaned):
+        return _normalize_pipe_unions(cleaned[1:-1].strip())
 
     pipe_parts = _split_pipe_union_args(cleaned)
     if len(pipe_parts) > 1:
@@ -335,7 +361,7 @@ TYPING_SYMBOLS: Set[str] = set(typing.__all__)
 
 def _extract_required_typing_imports(signature_or_func_text: str) -> List[str]:
     """Identifies typing symbols referenced in type annotations via AST inspection."""
-    text = signature_or_func_text.strip()
+    text = dedent_source_text(signature_or_func_text).strip()
     tree: Optional[ast.AST] = safe_parse_ast(text)
 
     if tree is None and "->" in text:
@@ -457,12 +483,13 @@ def _format_helper_parameters(
     def _kind_rank(desc: Dict[str, Any]) -> Tuple[int, int]:
         var = desc["var"]
         kind = desc["kind"]
-        if var == primary_receiver:
-            return (0, 0)
-        if var == secondary_receiver:
-            return (0, 1)
-        if var in all_receivers:
-            return (0, 0)
+        if kind == "pos":
+            if var == primary_receiver:
+                return (0, 0)
+            if var == secondary_receiver:
+                return (0, 1)
+            if var in all_receivers:
+                return (0, 0)
         rank_map = {"pos": 1, "vararg": 2, "kwonly": 3, "kwarg": 4}
         return (rank_map.get(kind, 1), 2)
 
@@ -472,7 +499,10 @@ def _format_helper_parameters(
     if (
         effective_binding == "method"
         and not is_static_clone
-        and not any(desc["var"] in all_receivers for desc in descriptors)
+        and not any(
+            desc["kind"] == "pos" and desc["var"] in all_receivers
+            for desc in descriptors
+        )
     ):
         rec_var = primary_receiver
         descriptors.insert(0, {
@@ -518,7 +548,7 @@ def _format_helper_parameters(
             params.append("*")
             seen_kwonly = True
 
-        if var == primary_receiver and effective_binding == "method":
+        if var == primary_receiver and kind == "pos" and effective_binding == "method":
             params.append(var)
         elif resolved_default is not None:
             params.append(f"{var_name}: {resolved_type} = {resolved_default}")
@@ -529,15 +559,21 @@ def _format_helper_parameters(
 
 
 def _wrap_conditional_optional(type_str: str, is_conditional: bool) -> str:
-    """Wraps type annotation in Optional if conditionally assigned and None is absent."""
+    """Wraps type annotation in Optional if conditionally assigned and top-level None is absent."""
+    if not is_conditional:
+        return type_str
+    norm = _normalize_pipe_unions(type_str)
     opt_prefixes = ("Optional[", "typing.Optional[", "typing_extensions.Optional[")
-    if (
-        is_conditional
-        and not type_str.startswith(opt_prefixes)
-        and not re.search(r"\bNone\b", type_str)
-    ):
-        return f"Optional[{type_str}]"
-    return type_str
+    union_prefixes = ("Union[", "typing.Union[", "typing_extensions.Union[")
+    if norm in ("None", "NoneType") or norm.startswith(opt_prefixes):
+        return type_str
+    if norm.startswith(union_prefixes) and norm.endswith("]"):
+        if any(
+            p in ("None", "NoneType")
+            for p in _flatten_union_args(_split_type_args(norm))
+        ):
+            return type_str
+    return f"Optional[{type_str}]"
 
 
 def _infer_outputs_return_type(
@@ -662,20 +698,23 @@ def _infer_helper_return_type(
             inferred_yield_type = _unwrap_iterable_item_type(resolved_ret)
 
         if not inferred_yield_type:
+            yield_candidates: List[str] = []
             for kind, target in scope.get("yield_expr_names", []):
                 if kind == "literal":
-                    inferred_yield_type = _normalize_pipe_unions(target)
-                    break
-                m_t = meta1.get(target, {}).get("type") or meta2.get(target, {}).get("type")
-                if not m_t:
+                    yield_candidates.append(_normalize_pipe_unions(target))
                     continue
-                if kind == "yield":
-                    inferred_yield_type = _normalize_pipe_unions(m_t)
-                    break
+                t1 = meta1.get(target, {}).get("type")
+                t2 = meta2.get(target, {}).get("type")
                 if kind == "yield_from":
-                    inferred_yield_type = _unwrap_iterable_item_type(m_t)
-                    if inferred_yield_type:
-                        break
+                    t1 = _unwrap_iterable_item_type(t1) if t1 else None
+                    t2 = _unwrap_iterable_item_type(t2) if t2 else None
+                if t1 or t2:
+                    yield_candidates.append(_merge_types(t1, t2, type_merge_strategy))
+            if yield_candidates:
+                merged_yield = yield_candidates[0]
+                for cand_t in yield_candidates[1:]:
+                    merged_yield = _merge_types(merged_yield, cand_t, type_merge_strategy)
+                inferred_yield_type = merged_yield
 
         yield_t = _normalize_pipe_unions(inferred_yield_type) if inferred_yield_type else "Any"
         if not is_async:

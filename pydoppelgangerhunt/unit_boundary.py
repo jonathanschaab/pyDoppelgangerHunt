@@ -26,7 +26,10 @@ from typing import (
     Tuple,
 )
 
-from pydoppelgangerhunt.canonical_path import parse_notebook_cell_anchor
+from pydoppelgangerhunt.canonical_path import (
+    normalize_lexical_posix,
+    parse_notebook_cell_anchor,
+)
 from pydoppelgangerhunt.config import (
     ResolvedClosurePolicy,
     resolve_unit_closure_policy,
@@ -197,10 +200,10 @@ def normalize_unit_boundary(
         source_lines_is_col_sliced=(
             raw_col_sliced if isinstance(raw_col_sliced, bool) else None
         ),
-        allow_snippet_only=bool(unit_dict.get("allow_snippet_only", False)),
+        allow_snippet_only=unit_dict.get("allow_snippet_only") is True,
         raw=unit,
         source_code=raw_src_code.strip() if isinstance(raw_src_code, str) else "",
-        is_subroutine_flag=bool(raw_sub) if raw_sub is not None else None,
+        is_subroutine_flag=raw_sub if isinstance(raw_sub, bool) else None,
         has_inline_buffers=unit_has_inline_source_buffers(unit_dict),
         has_malformed_coords=has_malformed,
         explicit_kind=explicit_kind,
@@ -219,8 +222,9 @@ def resolve_unit_source_buffer(
     """Resolves a unit's source lines, origin, and in-memory full text using canonical precedence."""
     unit_dict: Dict[str, Any] = unit if isinstance(unit, dict) else dict(unit)
     file_path = unit_file_str(unit_dict)
-    stripped_file = file_path.strip()
-    notebook_anchor = parse_notebook_cell_anchor(stripped_file) if stripped_file else None
+    norm_file = normalize_lexical_posix(file_path, strip_anchor=False)
+    norm_base = norm_file.rsplit("/", 1)[-1].lower() if norm_file else ""
+    notebook_anchor = parse_notebook_cell_anchor(file_path) if file_path else None
     full_res = resolve_in_memory_unit_full_text(
         unit_dict,
         is_sliced_lines_fn=is_sliced_lines_fn,
@@ -240,7 +244,7 @@ def resolve_unit_source_buffer(
     if not allow_disk_read and not nb_state.is_invalid and not has_inline:
         s_d, e_d = resolve_unit_line_bounds(unit_dict)
         n_d = str(unit_dict.get("name") or "unit")
-        is_nb_file = stripped_file.lower().split("#", 1)[0].endswith(".ipynb")
+        is_nb_file = norm_base.endswith(".ipynb") or ".ipynb#" in norm_base
         lines = [] if is_nb_file else [f"# Source for {n_d} lines {s_d}-{e_d}\n"]
         origin = SourceLinesOrigin.PLACEHOLDER
     else:
@@ -250,7 +254,7 @@ def resolve_unit_source_buffer(
         )
         if (
             origin is SourceLinesOrigin.DISK
-            and stripped_file.lower().endswith(".ipynb")
+            and norm_base.endswith(".ipynb")
             and notebook_anchor is None
         ):
             lines = []

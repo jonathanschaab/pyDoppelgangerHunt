@@ -10,7 +10,9 @@ import logging
 import os
 from pathlib import Path
 import re
+import tokenize
 from typing import (
+    AbstractSet,
     Any,
     Callable,
     Dict,
@@ -41,6 +43,10 @@ from pydoppelgangerhunt._ast_compat import is_cpython_parser_stack_overflow
 from pydoppelgangerhunt.fixer._df_cache import (
     _get_or_parse_tree,
     analysis_session,
+)
+from pydoppelgangerhunt.fixer._df_cfg import (
+    _collect_scope_direct_bindings,
+    _extract_type_param_names,
 )
 from pydoppelgangerhunt.fixer._pair_eval import (
     check_pair_core_hazards,
@@ -128,6 +134,7 @@ from pydoppelgangerhunt.fixer.synthesis import (
     _align_pair_expr_kinds,
     _compile_source_safely,
     _prune_pair_lhs_and_augassign_scopes,
+    _resolve_pair_input_mapping,
     synthesize_shared_helper_code,
 )
 from pydoppelgangerhunt.source_lines import (
@@ -139,6 +146,33 @@ from pydoppelgangerhunt.unit_boundary import normalize_unit_boundary
 logger = logging.getLogger(__name__)
 
 
+def _extract_enclosing_class_defs(
+    tree: Optional[ast.AST],
+    enc_class: Optional[Dict[str, Any]],
+) -> Set[str]:
+    """Extracts names bound in the body and type parameters of the enclosing class."""
+    if tree is None or not enc_class:
+        return set()
+    enc_start = enc_class.get("start")
+    enc_name = enc_class.get("name")
+    defs: Set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            decs = getattr(node, "decorator_list", ()) or ()
+            earliest = min(
+                [int(getattr(node, "lineno", 0) or 0)]
+                + [int(getattr(d, "lineno", node.lineno) or node.lineno) for d in decs]
+            )
+            if (enc_start is not None and enc_start in (node.lineno, earliest)) or (
+                enc_start is None and enc_name and node.name == enc_name
+            ):
+                defs.update(_collect_scope_direct_bindings(node.body).locals)
+                defs.update(_extract_type_param_names(node))
+                defs.add(node.name)
+                break
+    return defs
+
+
 def _safely_prepare_helper_and_imports(
     host_plan: _FilePatchPlan,
     helper_code: str,
@@ -148,6 +182,7 @@ def _safely_prepare_helper_and_imports(
     f2_plan: Optional[_FilePatchPlan],
     host_mod: Optional[str] = None,
     is_host_pkg: bool = False,
+    enclosing_class_defs: Optional[AbstractSet[str]] = None,
 ) -> Tuple[str, Optional[List[str]]]:
     """Canonicalizes helper relative imports and collects host imports, handling conflicts."""
     try:
@@ -163,6 +198,7 @@ def _safely_prepare_helper_and_imports(
             source_texts=source_texts,
             host_mod=host_mod,
             is_host_pkg=is_host_pkg,
+            enclosing_class_defs=enclosing_class_defs,
         )
         return canon_code, imports
     except ValueError as err:
@@ -422,7 +458,7 @@ def _unit_has_no_refactor_pragma(
             include_leading=False,
         )
         return any(bool(_NO_REFACTOR_RE.search(c["text"])) for c in comments)
-    except Exception as exc:
+    except (tokenize.TokenError, IndentationError, SyntaxError, ValueError) as exc:
         logger.debug(
             "Structured pragma extraction failed for unit %s-%s: %s; falling back to line scan",
             u_start,
@@ -628,6 +664,7 @@ class _ValidatedPairScopes:
     out_heuristics: Set[str]
     out_wildcards: Set[Tuple[str, str]]
     lhs_pruned: bool = False
+    positional_input_map: bool = False
 
 
 @dataclass
@@ -740,6 +777,8 @@ def _load_and_validate_pair_files(
         if u2_lines is not None
         else dict(u2)
     )
+    if is_same_file and not f2_raw and u1.get("file") is not None:
+        u2_eff["file"] = u1.get("file")
     f2_text: Optional[str] = (
         f2_plan.orig_text
         if f2_plan is not None
@@ -1031,7 +1070,7 @@ def _resolve_pair_enclosing_context(
         (fn1, fn1_kind, loaded.u1_eff),
         (fn2, fn2_kind, loaded.u2_eff),
     ):
-        if fn_meta and u_eff.get("receiver_param") is None:
+        if fn_meta and fn_k in ("instance", "class") and u_eff.get("receiver_param") is None:
             u_eff["receiver_param"] = fn_meta.get("receiver_param")
         if fn_k != "none" and u_eff.get("receiver_kind") is None:
             u_eff["receiver_kind"] = fn_k
@@ -1250,6 +1289,21 @@ def _inspect_and_validate_pair_scopes(
             loaded.u2.get("name"),
         )
         return None
+    pos_input_map = _resolve_pair_input_mapping(
+        loaded.u1_eff,
+        loaded.u2_eff,
+        inputs,
+        t_inputs2,
+        repo_root=root_str,
+    )
+    if pos_input_map is None:
+        batch.skip_reasons["permuted inputs"] += 1
+        logger.debug(
+            "Skipping clone pair (%s, %s): permuted common inputs could not be mapped",
+            loaded.u1.get("name"),
+            loaded.u2.get("name"),
+        )
+        return None
     return _ValidatedPairScopes(
         s1=s1,
         s2=s2,
@@ -1274,6 +1328,7 @@ def _inspect_and_validate_pair_scopes(
             loaded.u1_eff.get("kind") in ("comprehension", "complex_expr")
             or loaded.u2_eff.get("kind") in ("comprehension", "complex_expr")
         ),
+        positional_input_map=pos_input_map,
     )
 
 
@@ -1510,6 +1565,11 @@ def _prepare_host_module_imports(
         else _derive_module_import_path(host_plan.path, batch.import_root)
     )
     is_host_pkg = host_plan.path.name == "__init__.py"
+    enclosing_class_defs: Set[str] = (
+        _extract_enclosing_class_defs(host_plan.parsed_tree, prep.validated.enc1)
+        if prep.validated.effective_binding == "method"
+        else set()
+    )
     helper_code, maybe_imports = _safely_prepare_helper_and_imports(
         host_plan=host_plan,
         helper_code=prep.helper_code,
@@ -1519,6 +1579,7 @@ def _prepare_host_module_imports(
         f2_plan=f2_plan,
         host_mod=mod_host,
         is_host_pkg=is_host_pkg,
+        enclosing_class_defs=enclosing_class_defs or None,
     )
     if maybe_imports is None:
         batch.skip_reasons["circular import or unresolvable import"] += 1
@@ -1552,6 +1613,7 @@ def _apply_same_file_pair_plan(
             await_prefix=prep.await_prefix,
             binding=val.effective_binding,
             step=val.step,
+            positional_target_map=val.positional_input_map,
         )
         if len(prep.candidate_units) > 1:
             _delegate_unit_in_plan(
@@ -1566,6 +1628,7 @@ def _apply_same_file_pair_plan(
                 await_prefix=prep.await_prefix,
                 binding=val.effective_binding,
                 step=val.step,
+                positional_target_map=val.positional_input_map,
             )
     _attach_helper_to_plan(
         loaded.f1_plan,
@@ -1783,6 +1846,7 @@ def _apply_shared_module_pair_plan(
                 await_prefix=prep.await_prefix,
                 binding=val.effective_binding,
                 step=val.step,
+                positional_target_map=val.positional_input_map,
             )
         elif host_plan is f2_plan:
             _delegate_unit_in_plan(
@@ -1796,6 +1860,7 @@ def _apply_shared_module_pair_plan(
                 target_outputs=val.target_outs2,
                 await_prefix=prep.await_prefix,
                 binding="module",
+                positional_target_map=val.positional_input_map,
             )
 
     for c_plan, c_unit, c_tin, c_tout, mod_caller, cycle in caller_evaluations:
@@ -1828,6 +1893,7 @@ def _apply_shared_module_pair_plan(
                     target_outputs=c_tout,
                     await_prefix=prep.await_prefix,
                     binding="module",
+                    positional_target_map=val.positional_input_map,
                 )
             else:
                 c_plan.comments.append(
@@ -1874,6 +1940,7 @@ def _apply_host_module_pair_plan(
             missing_imports=host_imports,
             await_prefix=prep.await_prefix,
             replace_clones=batch.replace_clones,
+            positional_target_map=val.positional_input_map,
         )
         return True
 
@@ -1947,6 +2014,7 @@ def _apply_host_module_pair_plan(
         t_inputs2=val.t_inputs2,
         target_outs2=val.target_outs2,
         await_prefix=prep.await_prefix,
+        positional_target_map=val.positional_input_map,
     )
     if batch.replace_clones and mod1 and mod2:
         dg.add_dependency(mod2, mod1)
@@ -1965,6 +2033,7 @@ def _apply_host_module_pair_plan(
         missing_imports=host_imports,
         await_prefix=prep.await_prefix,
         replace_clones=batch.replace_clones,
+        positional_target_map=val.positional_input_map,
     )
     return True
 
@@ -2000,6 +2069,8 @@ def _generate_refactoring_patch_impl(
     patch_root = _find_project_filesystem_root(fs_root)
     import_root = _find_enclosing_package_root(fs_root)
     norm_cross_strategy = (cross_file_strategy or "auto").strip().lower()
+    if norm_cross_strategy == "none":
+        norm_cross_strategy = "skip"
     if norm_cross_strategy not in (
         "auto",
         "host_module",

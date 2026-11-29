@@ -294,6 +294,8 @@ class _SpanLineIndex:
         "stmts_by_start_line",
         "stmts_by_end_line",
         "one_line_scope_lines",
+        "has_missing_lineno",
+        "has_missing_closure_lineno",
         "missing_end_lineno_starts",
         "missing_col_spans",
         "closure_like_nodes",
@@ -315,6 +317,8 @@ class _SpanLineIndex:
         self.stmts_by_start_line: Dict[int, List[ast.stmt]] = {}
         self.stmts_by_end_line: Dict[int, List[Tuple[ast.stmt, int, bool]]] = {}
         one_line_scopes: Set[int] = set()
+        has_missing_lineno = False
+        has_missing_closure_lineno = False
         missing_end_starts: List[int] = []
         missing_cols: List[Tuple[int, int]] = []
         closure_nodes: List[ast.AST] = []
@@ -358,6 +362,8 @@ class _SpanLineIndex:
                         n_end_col, int
                     ):
                         missing_cols.append((n_start, raw_end))
+                else:
+                    has_missing_lineno = True
 
                 if isinstance(
                     node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
@@ -416,6 +422,7 @@ class _SpanLineIndex:
         }
         self._decorated_starts = decorated_starts
         self.one_line_scope_lines: frozenset[int] = frozenset(one_line_scopes)
+        self.has_missing_lineno: bool = has_missing_lineno
         self.missing_end_lineno_starts: Tuple[int, ...] = tuple(
             missing_end_starts
         )
@@ -428,12 +435,14 @@ class _SpanLineIndex:
         for c_node in closure_nodes:
             c_start = getattr(c_node, "lineno", None)
             if not isinstance(c_start, int):
+                has_missing_closure_lineno = True
                 continue
             c_end = getattr(c_node, "end_lineno", None)
             if not isinstance(c_end, int):
                 missing_cls_starts.append(c_start)
             else:
                 cls_intervals.append((c_start, c_end))
+        self.has_missing_closure_lineno: bool = has_missing_closure_lineno
         missing_cls_starts.sort()
         cls_intervals.sort()
         self.missing_closure_end_starts: Tuple[int, ...] = tuple(
@@ -453,7 +462,7 @@ class _SpanLineIndex:
         self, u_start: int, u_end: int
     ) -> _ClosureOverlapCheck:
         """Returns _ClosureOverlapCheck(has_missing_end, has_overlapping_closure) for [u_start, u_end] in O(log C)."""
-        has_missing_end = bool(
+        has_missing_end = self.has_missing_closure_lineno or bool(
             self.missing_closure_end_starts
             and self.missing_closure_end_starts[0] <= u_end
         )
@@ -749,7 +758,7 @@ def _resolve_unit_ast_end_col(
 
     inner_stmts.sort(key=lambda s: getattr(s, "col_offset", 0))
     start_col = _extract_unit_start_col(unit)
-    if start_col is not None and unit.get("kind") in (
+    if unit.get("kind") in (
         "comprehension",
         "complex_expr",
     ):
@@ -826,7 +835,9 @@ def _has_unresolved_span_bounds(
 ) -> bool:
     """Returns True if boundary columns on multi-statement/sub-expression lines are unresolved or AST end coords are missing."""
     line_index = _get_span_line_index(scope_node)
-    if any(ln <= u_end for ln in line_index.missing_end_lineno_starts):
+    if line_index.has_missing_lineno or any(
+        ln <= u_end for ln in line_index.missing_end_lineno_starts
+    ):
         return True
     if any(
         not (n_end < u_start or n_start > u_end)
@@ -949,11 +960,16 @@ def _collect_comp_walrus_target_names(comp_node: ast.AST) -> Set[str]:
 def _scope_has_use_before_lexical_declaration(
     scope_node: ast.AST,
     target_decls: AbstractSet[str],
+    *,
+    is_module: Optional[bool] = None,
 ) -> bool:
     """Returns True if any name in target_decls is used, assigned, or annotated prior to its global/nonlocal declaration in scope_node."""
     raw_body = getattr(scope_node, "body", None)
     if not target_decls or not isinstance(raw_body, (list, tuple)):
         return False
+    is_mod_scope = (
+        isinstance(scope_node, ast.Module) if is_module is None else is_module
+    )
     seen_in_scope: Set[str] = set()
     walk_stack: List[ast.AST] = list(reversed(raw_body))
     while walk_stack:
@@ -965,7 +981,7 @@ def _scope_has_use_before_lexical_declaration(
         if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             is_simple = bool(getattr(node, "simple", 1))
             if is_simple and node.target.id in target_decls:
-                if not isinstance(scope_node, ast.Module):
+                if not is_mod_scope:
                     return True
                 seen_in_scope.add(node.target.id)
             elif (
@@ -1188,6 +1204,10 @@ def _has_invalid_lexical_scope_declarations(
     if enclosing_chain and (top_nl & blocked_globals):
         return True
     if is_module_rooted and (top_nl - bound_in_fns):
+        return True
+    if (top_nl or top_g) and _scope_has_use_before_lexical_declaration(
+        unit_mod, top_nl | top_g, is_module=not enclosing_chain
+    ):
         return True
 
     return _walk_invalid_lexical_scope_declarations(

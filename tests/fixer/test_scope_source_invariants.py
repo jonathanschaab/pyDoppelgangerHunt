@@ -1424,21 +1424,18 @@ def test_generator_yield_structural_rejection_not_classified_as_safety_hazard() 
     assert "naked break" in info_blocking.reasons
 
     gen_src_a = [
-        "def gen_a(xs):\n",
-        "    a = 1\n",
+        "def gen_a(self, xs):\n",
+        "    yield self.alpha\n",
         "    yield xs\n",
-        "    return a\n",
     ]
     gen_src_b = [
-        "def gen_b(xs):\n",
-        "    a = 1\n",
-        "    b = 2\n",
+        "def gen_b(self, xs):\n",
+        "    yield self.beta\n",
         "    yield xs\n",
-        "    return a, b\n",
     ]
     sug = synthesize_refactoring_suggestion(
-        {"file": "gen.py", "start": 1, "end": 4, "kind": "function", "source_lines": gen_src_a},
-        {"file": "gen.py", "start": 1, "end": 5, "kind": "function", "source_lines": gen_src_b},
+        {"file": "gen.py", "start": 1, "end": 3, "kind": "function", "source_lines": gen_src_a},
+        {"file": "gen.py", "start": 1, "end": 3, "kind": "function", "source_lines": gen_src_b},
     )
     assert "skipped as structurally incompatible" in sug
     assert "rejected as unsafe" not in sug

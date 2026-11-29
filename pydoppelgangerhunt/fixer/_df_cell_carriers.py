@@ -19,6 +19,7 @@ from typing import (
     cast,
 )
 
+from pydoppelgangerhunt._ast_compat import is_match_node
 from pydoppelgangerhunt.fixer._df_cache import (
     _SessionBucket,
     _ephemeral_unit_ast_context,
@@ -28,6 +29,7 @@ from pydoppelgangerhunt.fixer._df_cache import (
     _mark_ephemeral_unit_ast,
 )
 from pydoppelgangerhunt.fixer._df_cfg import (  # pylint: disable=unused-import,useless-import-alias
+    _extract_pattern_bound_names,
     _extract_store_names_in_node as _extract_store_names_in_node,
     _extract_type_alias_or_pattern_name,
 )
@@ -223,7 +225,7 @@ def _collect_unit_nonlocal_mutators(
             if len(fn_enclosing) != len(enclosing_scopes)
             else base_fn_ctx
         )
-    _esc_names, escaped_def_ids, _exec_ids = (
+    _esc_names, escaped_def_ids, exec_def_ids = (
         _collect_escaped_and_executed_intra_unit_defs(
             candidate_stmts, frozenset(), use_cache=use_node_cache
         )
@@ -254,7 +256,7 @@ def _collect_unit_nonlocal_mutators(
                     (id(curr) in escaped_def_ids)
                     or is_self_esc
                     or (
-                        not in_unescaped_cls
+                        (not in_unescaped_cls or id(curr) in exec_def_ids)
                         and _is_closure_factory_scope(
                             curr, active_ctx, use_cache=use_node_cache
                         )
@@ -295,8 +297,20 @@ def _collect_unit_nonlocal_mutators(
                 for hdr in iter_nested_scope_header_nodes(curr)
             )
             continue
-        if isinstance(curr, ast.GeneratorExp):
-            if _is_lazy_genexp(curr, active_ctx):
+        if isinstance(curr, _COMPREHENSION_TYPES):
+            if curr.generators:
+                stack.append(
+                    (
+                        curr.generators[0].iter,
+                        shadowed,
+                        fn_ctx,
+                        active_ctx,
+                        in_unescaped_cls,
+                    )
+                )
+            if isinstance(curr, ast.GeneratorExp) and _is_lazy_genexp(
+                curr, active_ctx
+            ):
                 w_names = (
                     _extract_comprehension_body_walrus_names(curr) - shadowed
                 )
@@ -304,20 +318,14 @@ def _collect_unit_nonlocal_mutators(
                     mutators.append(
                         _IntraUnitMutator("", w_names, True, node=curr)
                     )
-                if curr.generators:
-                    stack.append(
-                        (
-                            curr.generators[0].iter,
-                            shadowed,
-                            fn_ctx,
-                            active_ctx,
-                            in_unescaped_cls,
-                        )
-                    )
                 continue
+            comp_exprs, comp_targets = _iter_comprehension_body_exprs_and_targets(
+                curr
+            )
+            inner_active_ctx = active_ctx.with_extra_shadowed(comp_targets)
             stack.extend(
-                (ch, shadowed, fn_ctx, active_ctx, in_unescaped_cls)
-                for ch in ast.iter_child_nodes(curr)
+                (expr, shadowed, fn_ctx, inner_active_ctx, in_unescaped_cls)
+                for expr in comp_exprs
             )
             continue
         if isinstance(curr, ast.Lambda):
@@ -504,9 +512,14 @@ def _extract_expr_closure_and_load_info(
                     stack.extend(comp_exprs)
                 else:
                     sub_calls: Set[str] = set()
+                    sub_ctx = (
+                        scope_ctx.with_extra_shadowed(comp_targets)
+                        if scope_ctx is not None
+                        else None
+                    )
                     _, _, sub_loads = _extract_expr_closure_and_load_info(
                         comp_exprs,
-                        scope_ctx,
+                        sub_ctx,
                         called_names_out=sub_calls,
                         _depth=_depth + 1,
                     )
@@ -673,6 +686,27 @@ def _iter_carrier_target_entries(
 ) -> List[Tuple[bool, Set[str], Sequence[ast.AST]]]:
     """Returns (is_rebound, target_names, value_nodes) entries for a carrier AST node."""
     entries: List[Tuple[bool, Set[str], Sequence[ast.AST]]] = []
+    if isinstance(node, (ast.With, ast.AsyncWith)):
+        for item in node.items:
+            if item.optional_vars is not None:
+                reb = _collect_target_names(item.optional_vars, mode="rebound")
+                if reb:
+                    entries.append((True, reb, (item.context_expr,)))
+                mut = _collect_target_names(item.optional_vars, mode="mutated")
+                if mut:
+                    entries.append((False, mut, (item.context_expr,)))
+        return entries
+    if is_match_node(node):
+        subject = getattr(node, "subject", None)
+        if isinstance(subject, ast.AST):
+            pat_names: Set[str] = set()
+            for case in getattr(node, "cases", ()):
+                pat_names.update(
+                    _extract_pattern_bound_names(getattr(case, "pattern", None))
+                )
+            if pat_names:
+                entries.append((True, pat_names, (subject,)))
+        return entries
     rebound = _extract_closure_carrier_targets_and_values(node)
     if rebound is not None:
         entries.append((True, rebound[0], rebound[1]))
@@ -1139,6 +1173,8 @@ def _propagate_sibling_closures(
         rev_rebind: Dict[str, Set[str]] = {}
         for tgt_name, src_names in alias_edges:
             rev_rebind.setdefault(tgt_name, set()).update(src_names)
+        for tgt_name, src_names in mutation_edges:
+            rev_rebind.setdefault(tgt_name, set()).update(src_names)
         for mut_tgt, mut_srcs in mutation_edges:
             for origin_name in _collect_reachable_names(mut_tgt, rev_rebind):
                 effective_edges.append((origin_name, mut_srcs))
@@ -1450,22 +1486,65 @@ def _extract_fn_returned_closure_refs_uncached(
         fn_node, frozenset(own_locals), scope_ctx, use_cache=use_cache
     )
     ret_exprs: List[ast.AST] = []
+    local_edges: List[Tuple[str, Set[str]]] = []
+    local_outer_loads: Dict[str, Set[str]] = {}
+    local_outer_calls: Dict[str, Set[str]] = {}
     stack: List[ast.AST] = list(fn_node.body)
     while stack:
         curr = stack.pop()
         if isinstance(curr, _INNER_SCOPE_TYPES):
             continue
+        for _is_reb, c_targets, c_values in _iter_carrier_target_entries(
+            curr, scope_ctx=local_ctx
+        ):
+            local_tgts = c_targets & own_locals
+            if not local_tgts:
+                continue
+            c_calls: Set[str] = set()
+            _, _, c_loads = _extract_carrier_value_closure_and_load_info(
+                c_values, local_ctx, called_names_out=c_calls
+            )
+            local_refs = (c_loads | c_calls) & own_locals
+            outer_l = c_loads - own_locals
+            outer_c = c_calls - own_locals
+            for t_name in local_tgts:
+                if local_refs:
+                    local_edges.append((t_name, set(local_refs)))
+                if outer_l:
+                    local_outer_loads.setdefault(t_name, set()).update(outer_l)
+                if outer_c:
+                    local_outer_calls.setdefault(t_name, set()).update(outer_c)
         if isinstance(curr, ast.Return) and curr.value is not None:
             ret_exprs.append(curr.value)
             continue
         stack.extend(ast.iter_child_nodes(curr))
     if not ret_exprs:
         return frozenset(), frozenset()
+    if local_edges and (local_outer_loads or local_outer_calls):
+        changed = True
+        while changed:
+            changed = False
+            for tgt, srcs in local_edges:
+                for src in srcs:
+                    for src_map in (local_outer_loads, local_outer_calls):
+                        src_refs = src_map.get(src)
+                        if not src_refs:
+                            continue
+                        dest = src_map.setdefault(tgt, set())
+                        before = len(dest)
+                        dest.update(src_refs)
+                        if len(dest) > before:
+                            changed = True
     ret_calls: Set[str] = set()
     _, _, ret_loads = _extract_carrier_value_closure_and_load_info(
         ret_exprs, local_ctx, called_names_out=ret_calls
     )
-    return frozenset(ret_loads - own_locals), frozenset(ret_calls - own_locals)
+    out_loads = set(ret_loads - own_locals)
+    out_calls = set(ret_calls - own_locals)
+    for local_ref in (ret_loads | ret_calls) & own_locals:
+        out_loads.update(local_outer_loads.get(local_ref, ()))
+        out_calls.update(local_outer_calls.get(local_ref, ()))
+    return frozenset(out_loads), frozenset(out_calls)
 
 
 def _extract_fn_returned_closure_refs(
@@ -1649,7 +1728,12 @@ def _extract_fn_outer_carrier_info_uncached(
                     (hdr, cur_locals, cur_nl, cur_fn_g, cur_cls_g, cur_cls_shadows)
                 )
             dec_targets = _extract_decorator_carrier_targets(sub)
-            if dec_targets:
+            binds_nonlocal_def = (
+                sub.name in cur_nl
+                and sub.name not in cur_fn_g
+                and sub.name not in cur_cls_g
+            )
+            if dec_targets or binds_nonlocal_def:
                 active_builtins = unshadowed_builtins - cur_locals - cur_cls_shadows
                 sub_reads = (
                     _extract_cached_scope_free_reads(sub, use_cache=use_cache)
@@ -1659,6 +1743,8 @@ def _extract_fn_outer_carrier_info_uncached(
                     sub, use_cache=use_cache
                 )
                 if sub_reads or sub_muts:
+                    if binds_nonlocal_def:
+                        targets.add(sub.name)
                     for d_name in dec_targets:
                         if d_name in cur_fn_g or d_name in cur_cls_g:
                             continue

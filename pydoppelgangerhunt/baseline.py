@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import logging
+import math
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
@@ -144,7 +146,7 @@ def record_baseline(
         clones,
         target_repo_rel,
         explicit_basis=clone_basis,
-        repo_root=repo_root,
+        repo_root=repo_root or (res.repo_resolved if res is not None else None),
         target=target,
     )
 
@@ -225,10 +227,11 @@ def record_baseline(
             "namespace_b": extract_unit_namespace(fb_target),
         })
 
+    target_serialized = coerce_unit_file_str(target) if isinstance(target, os.PathLike) else target
     data: Dict[str, Any] = {
         "version": "1.5.0",
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "target": target,
+        "target": target_serialized,
         "path_basis": "target_relative",
         "threshold": threshold,
         "clone_count": len(fingerprints),
@@ -295,8 +298,8 @@ def record_baseline(
                 norm_sc = normalize_lexical_posix(str(raw_sc)).strip("/")
                 calib_entry["scope"] = norm_sc if norm_sc else None
                 calib_entry["target_repo_relative"] = norm_sc if norm_sc else None
-        if target:
-            calib_entry["target"] = target
+        if target_serialized:
+            calib_entry["target"] = target_serialized
         calib_config_hash = compute_calibration_config_hash(calib_entry)
         calib_entry["config_hash"] = calib_config_hash
         if head_commit:
@@ -335,7 +338,7 @@ class BaselineFingerprints(set):  # type: ignore[type-arg]
         """Extracts a finite floating-point metric from corpus calibration, or None."""
         if isinstance(self.corpus_calibration, dict):
             val = self.corpus_calibration.get(key)
-            if isinstance(val, (int, float)):
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
                 return float(val)
         return None
 
@@ -350,16 +353,35 @@ class BaselineFingerprints(set):  # type: ignore[type-arg]
         return self._get_calibration_float("shingle_compression_ratio")
 
 
+def _split_fingerprint_endpoint(endpoint: str) -> Optional[Tuple[str, str]]:
+    """Splits a fingerprint endpoint 'path:symbol' on the first ':' after any Windows drive prefix."""
+    if ":" not in endpoint:
+        return None
+    search_start = (
+        2
+        if (
+            len(endpoint) >= 3
+            and endpoint[0].isalpha()
+            and endpoint[1] == ":"
+            and endpoint[2] in ("/", "\\")
+        )
+        else 0
+    )
+    colon_idx = endpoint.find(":", search_start)
+    if colon_idx < 0:
+        return None
+    return endpoint[:colon_idx], endpoint[colon_idx + 1 :]
+
+
 def _parse_legacy_fingerprint_record(raw_fp: str) -> Dict[str, Any]:
     """Parses a legacy string fingerprint into a baseline record dictionary."""
     rec: Dict[str, Any] = {"fingerprint": raw_fp}
     parts = raw_fp.split(" <===> ")
     if len(parts) == 2:
         for idx, suffix in enumerate(["a", "b"]):
-            if ":" in parts[idx]:
-                f_val, n_val = parts[idx].rsplit(":", 1)
-                rec[f"file_{suffix}"] = f_val
-                rec[f"name_{suffix}"] = n_val
+            split_ep = _split_fingerprint_endpoint(parts[idx])
+            if split_ep is not None:
+                rec[f"file_{suffix}"], rec[f"name_{suffix}"] = split_ep
     return rec
 
 
@@ -393,10 +415,10 @@ def load_baseline(baseline_path: str) -> BaselineFingerprints:
                 parts = fp_str.split(" <===> ")
                 if len(parts) == 2:
                     for idx, suffix in enumerate(["a", "b"]):
-                        if ":" in parts[idx]:
-                            f_val, n_val = parts[idx].rsplit(":", 1)
-                            rec.setdefault(f"file_{suffix}", f_val)
-                            rec.setdefault(f"name_{suffix}", n_val)
+                        split_ep = _split_fingerprint_endpoint(parts[idx])
+                        if split_ep is not None:
+                            rec.setdefault(f"file_{suffix}", split_ep[0])
+                            rec.setdefault(f"name_{suffix}", split_ep[1])
 
             if "structural_fingerprint" in item and item["structural_fingerprint"]:
                 fps.add(item["structural_fingerprint"])
@@ -501,7 +523,8 @@ def load_baseline(baseline_path: str) -> BaselineFingerprints:
             if target_repo_rel:
                 base_offset_inferred = target_repo_rel
             elif top_target:
-                base_offset_inferred = normalize_lexical_posix(top_target).strip("./").rstrip("/")
+                norm_top = normalize_lexical_posix(top_target).rstrip("/")
+                base_offset_inferred = "" if norm_top == "." else norm_top
             path_basis = _detect_clone_path_basis(
                 records or [],
                 base_offset_inferred,
@@ -737,9 +760,11 @@ def _get_rec_repo_data(
     rec_basis = rec.get("path_basis") or path_basis or "target_relative"
     r_repo_fa = _canonicalize_endpoint_path(r_fa, base_offset, path_basis=rec_basis)
     r_repo_fb = _canonicalize_endpoint_path(r_fb, base_offset, path_basis=rec_basis)
+    r_key_fa = canonical_path_key(r_repo_fa, strip_anchor=False)
+    r_key_fb = canonical_path_key(r_repo_fb, strip_anchor=False)
 
-    r_repo_fp = _format_paired_endpoints(f"{r_repo_fa}:{r_na}", f"{r_repo_fb}:{r_nb}")
-    r_repo_sfp = _format_paired_endpoints(f"{r_repo_fa}#{r_ha}", f"{r_repo_fb}#{r_hb}")
+    r_repo_fp = _format_paired_endpoints(f"{r_key_fa}:{r_na}", f"{r_key_fb}:{r_nb}")
+    r_repo_sfp = _format_paired_endpoints(f"{r_key_fa}#{r_ha}", f"{r_key_fb}#{r_hb}")
     r_repo_ns_a = extract_unit_namespace(r_repo_fa)
     r_repo_ns_b = extract_unit_namespace(r_repo_fb)
     r_repo_ns_sfp = _format_paired_endpoints(f"{r_repo_ns_a}#{r_ha}", f"{r_repo_ns_b}#{r_hb}")
@@ -1175,8 +1200,10 @@ def _prepare_clone_candidate_context(
             return None
 
     c_names = c_keys.get("names") or sorted([c_na, c_nb])
-    c_repo_fp = _format_paired_endpoints(f"{c_repo_fa}:{c_na}", f"{c_repo_fb}:{c_nb}")
-    c_repo_sfp = _format_paired_endpoints(f"{c_repo_fa}#{c_ha}", f"{c_repo_fb}#{c_hb}")
+    c_key_fa = canonical_path_key(c_repo_fa, strip_anchor=False)
+    c_key_fb = canonical_path_key(c_repo_fb, strip_anchor=False)
+    c_repo_fp = _format_paired_endpoints(f"{c_key_fa}:{c_na}", f"{c_key_fb}:{c_nb}")
+    c_repo_sfp = _format_paired_endpoints(f"{c_key_fa}#{c_ha}", f"{c_key_fb}#{c_hb}")
     c_repo_ns_a = extract_unit_namespace(c_repo_fa)
     c_repo_ns_b = extract_unit_namespace(c_repo_fb)
     c_repo_ns_sfp = _format_paired_endpoints(f"{c_repo_ns_a}#{c_ha}", f"{c_repo_ns_b}#{c_hb}")
@@ -1382,14 +1409,17 @@ def _resolve_baseline_coordinate_context(
         target=target,
     )
     if not raw_base_basis and sample_records:
+        norm_base_target = (
+            normalize_lexical_posix(base_target).rstrip("/") if base_target else ""
+        )
         inferred_offset = (
             base_offset
-            or (normalize_lexical_posix(base_target).strip("./").rstrip("/") if base_target else None)
+            or (norm_base_target if norm_base_target and norm_base_target != "." else None)
         )
         raw_base_basis = _detect_clone_path_basis(
             sample_records,
             inferred_offset,
-            repo_root=repo_root,
+            repo_root=repo_root or (resolver.repo_resolved if resolver is not None else None),
             target=base_target or target,
         )
     base_basis = (
@@ -1426,7 +1456,7 @@ def filter_clones_by_baseline(
             clones,
             ctx.scan_offset,
             explicit_basis=clone_basis,
-            repo_root=repo_root,
+            repo_root=repo_root or (ctx.resolver.repo_resolved if ctx.resolver is not None else None),
             target=target,
         )
         return _filter_clones_by_baseline_records(
@@ -1505,11 +1535,15 @@ def prune_baseline(
         active_clones,
         ctx.scan_offset,
         explicit_basis=clone_basis,
-        repo_root=repo_root,
+        repo_root=repo_root or (ctx.resolver.repo_resolved if ctx.resolver is not None else None),
         target=target,
     )
     indices = _build_pruning_active_clone_indices(
-        active_clones, ctx.base_offset, ctx.scan_offset, active_clone_basis
+        active_clones,
+        ctx.base_offset,
+        ctx.scan_offset,
+        active_clone_basis,
+        resolver=ctx.resolver,
     )
 
     retained: List[Dict[str, Any]] = []
@@ -1564,6 +1598,7 @@ def _build_pruning_active_clone_indices(
     base_offset: Optional[str],
     scan_offset: Optional[str],
     active_clone_basis: str,
+    resolver: Optional[CanonicalPathResolver] = None,
 ) -> _ActivePruningIndices:
     """Builds active clone index sets and lookup tables for baseline pruning."""
     active_target_fps: Set[str] = set()
@@ -1581,15 +1616,16 @@ def _build_pruning_active_clone_indices(
     ] = []
 
     for _sim, u1, u2 in active_clones:
-        u1_repo = _canonicalize_endpoint_path(
-            unit_file_str(u1), scan_offset, path_basis=active_clone_basis
+        u1_repo = _resolve_clone_endpoint_repo_path(
+            unit_file_str(u1), scan_offset, active_clone_basis, resolver
         )
-        u2_repo = _canonicalize_endpoint_path(
-            unit_file_str(u2), scan_offset, path_basis=active_clone_basis
+        u2_repo = _resolve_clone_endpoint_repo_path(
+            unit_file_str(u2), scan_offset, active_clone_basis, resolver
         )
         if base_offset:
-            rel_1 = lexical_relative_to(u1_repo, base_offset, case_fold=_CASE_FOLD_PLATFORM)
-            rel_2 = lexical_relative_to(u2_repo, base_offset, case_fold=_CASE_FOLD_PLATFORM)
+            cf = resolver.case_fold if resolver is not None else _CASE_FOLD_PLATFORM
+            rel_1 = lexical_relative_to(u1_repo, base_offset, case_fold=cf)
+            rel_2 = lexical_relative_to(u2_repo, base_offset, case_fold=cf)
             if rel_1 is None or rel_2 is None:
                 continue
 
@@ -1605,9 +1641,11 @@ def _build_pruning_active_clone_indices(
         )
         u1_ns = extract_unit_namespace(u1_repo)
         u2_ns = extract_unit_namespace(u2_repo)
+        u1_key = canonical_path_key(u1_repo, strip_anchor=False)
+        u2_key = canonical_path_key(u2_repo, strip_anchor=False)
 
-        repo_fp = _format_paired_endpoints(f"{u1_repo}:{u1_name}", f"{u2_repo}:{u2_name}")
-        repo_sfp = _format_paired_endpoints(f"{u1_repo}#{u1_hash}", f"{u2_repo}#{u2_hash}")
+        repo_fp = _format_paired_endpoints(f"{u1_key}:{u1_name}", f"{u2_key}:{u2_name}")
+        repo_sfp = _format_paired_endpoints(f"{u1_key}#{u1_hash}", f"{u2_key}#{u2_hash}")
         repo_ns_sfp = _format_paired_endpoints(f"{u1_ns}#{u1_hash}", f"{u2_ns}#{u2_hash}")
         pure_sfp = _format_paired_endpoints(u1_hash, u2_hash)
 
@@ -1673,11 +1711,11 @@ def _match_record_against_active_indices(
             str(item.get("name_b") or ""),
         ])
         for u1, u2 in indices.pure_sfp_to_clones.get(item_pure_sfp, []):
-            u1_repo = _canonicalize_endpoint_path(
-                unit_file_str(u1), scan_offset, path_basis=active_clone_basis
+            u1_repo = _resolve_clone_endpoint_repo_path(
+                unit_file_str(u1), scan_offset, active_clone_basis, resolver
             )
-            u2_repo = _canonicalize_endpoint_path(
-                unit_file_str(u2), scan_offset, path_basis=active_clone_basis
+            u2_repo = _resolve_clone_endpoint_repo_path(
+                unit_file_str(u2), scan_offset, active_clone_basis, resolver
             )
             u_ns = sorted([
                 extract_unit_namespace(u1_repo),

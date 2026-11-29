@@ -325,7 +325,9 @@ def _collect_scope_direct_bindings(
             elif isinstance(stmt, ast.AugAssign):
                 local_names.update(_extract_target_bound_names(stmt.target))
             elif isinstance(stmt, ast.AnnAssign):
-                if stmt.value is not None or include_bare_annassign:
+                if stmt.value is not None or (
+                    include_bare_annassign and bool(getattr(stmt, "simple", 1))
+                ):
                     local_names.update(_extract_target_bound_names(stmt.target))
             elif isinstance(stmt, (ast.For, ast.AsyncFor)):
                 local_names.update(_extract_target_bound_names(stmt.target))
@@ -435,6 +437,8 @@ def _is_branching_cfg_node(node: ast.AST) -> bool:
                 ast.For,
                 ast.AsyncFor,
                 ast.While,
+                ast.With,
+                ast.AsyncWith,
                 ast.Try,
                 ast.ExceptHandler,
             ),
@@ -524,6 +528,8 @@ def _block_unconditionally_terminates(
     for stmt in statements:
         if isinstance(stmt, (ast.Return, ast.Raise)):
             return True
+        if isinstance(stmt, (ast.Break, ast.Continue)):
+            return False
         if isinstance(stmt, ast.If):
             if (
                 stmt.orelse
@@ -537,14 +543,26 @@ def _block_unconditionally_terminates(
                 return True
         elif include_try and is_try_or_trystar_node(stmt):
             finalbody = getattr(stmt, "finalbody", None)
-            if finalbody and _block_unconditionally_terminates(
-                finalbody, include_try=True, _depth=_depth + 1
+            f_exits = _scan_stmts_shallow_exits(finalbody) if finalbody else None
+            f_has_loop_jump = bool(
+                f_exits is not None and (f_exits.has_break or f_exits.has_continue)
+            )
+            if (
+                finalbody
+                and not f_has_loop_jump
+                and _block_unconditionally_terminates(
+                    finalbody, include_try=True, _depth=_depth + 1
+                )
             ):
                 return True
             handlers = getattr(stmt, "handlers", ())
             body = getattr(stmt, "body", ())
-            if handlers and _block_unconditionally_terminates(
-                body, include_try=True, _depth=_depth + 1
+            if (
+                handlers
+                and not f_has_loop_jump
+                and _block_unconditionally_terminates(
+                    body, include_try=True, _depth=_depth + 1
+                )
             ):
                 if all(
                     _block_unconditionally_terminates(
@@ -662,7 +680,7 @@ def _summarize_with_header_steps(
             header_risky = True
         if step.item_may_suppress:
             after_sup = True
-        if not step.item_is_proven_non_suppressing:
+        if step.item_may_mutate_cross_scope:
             has_unproven_exit = True
         item_prov = step.post_item_prov
     return _WithHeaderSummary(

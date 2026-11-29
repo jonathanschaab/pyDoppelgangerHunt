@@ -7,6 +7,7 @@ from collections.abc import Set as AbstractSet
 import contextlib
 import contextvars
 from dataclasses import dataclass, field
+import fnmatch
 import itertools
 import keyword
 import logging
@@ -45,10 +46,10 @@ _MAX_HEURISTIC_CTX_MANAGERS: int = 16384
 _warned_closure_strictness_values: OrderedDict[str, None] = OrderedDict()
 _next_heuristic_session_id = itertools.count(1)
 _heuristic_collector_stack: contextvars.ContextVar[
-    Tuple[Tuple[Set[str], bool], ...]
+    Tuple[Tuple[Set[str], bool, bool], ...]
 ] = contextvars.ContextVar("_heuristic_collector_stack", default=())
 _wildcard_collector_stack: contextvars.ContextVar[
-    Tuple[Tuple[Set[Tuple[str, str]], bool], ...]
+    Tuple[Tuple[Set[Tuple[str, str]], bool, bool], ...]
 ] = contextvars.ContextVar("_wildcard_collector_stack", default=())
 
 
@@ -161,11 +162,34 @@ def normalize_wildcard_ctx_manager_matches(*sources: Any) -> List[Tuple[str, str
 _CONFIG_KEY_NAMES: Tuple[str, ...] = (
     "threshold",
     "min_lines",
+    "min_tokens",
     "exemptions",
     "exclude",
     "closure_strictness",
     "non_suppressing_ctx_managers",
     "top",
+    "idioms",
+    "call_sequences",
+    "notebooks",
+    "baseline",
+    "sliding_window",
+    "window_size",
+    "bag_of_tokens",
+    "tfidf",
+    "gapped_tolerance",
+    "filter_stop_shingles",
+    "max_index_frequency",
+    "min_corpus_size",
+    "cluster",
+    "linkage",
+    "min_cluster_similarity",
+    "linkage_tolerance",
+    "merge_subtrees",
+    "audit_tests",
+    "min_diff_overlap",
+    "novel_pair_budget",
+    "type_merge_strategy",
+    "cross_file_strategy",
 )
 
 
@@ -268,31 +292,48 @@ def bind_contextvar(
 
 @contextlib.contextmanager
 def _collect_ctxvar_bucket(
-    stack_var: contextvars.ContextVar[Tuple[Tuple[Set[_T], bool], ...]],
+    stack_var: contextvars.ContextVar[Tuple[Tuple[Set[_T], bool, bool], ...]],
     *,
     isolate: bool = False,
+    suppress_logs: bool = False,
 ) -> Iterator[Set[_T]]:
     """Pushes a temporary set onto *stack_var* for the duration of the context block."""
     bucket: Set[_T] = set()
     prev_stack = stack_var.get()
-    with bind_contextvar(stack_var, (*prev_stack, (bucket, isolate))):
+    with bind_contextvar(stack_var, (*prev_stack, (bucket, isolate, suppress_logs))):
         yield bucket
 
 
-def collect_heuristic_ctx_managers(*, isolate: bool = False) -> ContextManager[Set[str]]:
+def collect_heuristic_ctx_managers(
+    *, isolate: bool = False, suppress_logs: bool = False
+) -> ContextManager[Set[str]]:
     """Collects heuristic context-manager names recorded within this contextvars scope."""
-    return _collect_ctxvar_bucket(_heuristic_collector_stack, isolate=isolate)
+    return _collect_ctxvar_bucket(
+        _heuristic_collector_stack, isolate=isolate, suppress_logs=suppress_logs
+    )
 
 
 def collect_wildcard_ctx_managers(
-    *, isolate: bool = False
+    *, isolate: bool = False, suppress_logs: bool = False
 ) -> ContextManager[Set[Tuple[str, str]]]:
     """Collects (pattern, manager_name) pairs matched via wildcard allowlist entries in this scope."""
-    return _collect_ctxvar_bucket(_wildcard_collector_stack, isolate=isolate)
+    return _collect_ctxvar_bucket(
+        _wildcard_collector_stack, isolate=isolate, suppress_logs=suppress_logs
+    )
+
+
+def are_heuristic_ctx_manager_logs_suppressed() -> bool:
+    """Returns True when an active heuristic context-manager collector suppresses per-item INFO logs."""
+    return any(suppress for _, _, suppress in _heuristic_collector_stack.get())
+
+
+def are_wildcard_ctx_manager_logs_suppressed() -> bool:
+    """Returns True when an active wildcard context-manager collector suppresses per-item INFO logs."""
+    return any(suppress for _, _, suppress in _wildcard_collector_stack.get())
 
 
 def _record_ctxvar_and_thread_bucket(
-    stack_var: contextvars.ContextVar[Tuple[Tuple[Set[_T], bool], ...]],
+    stack_var: contextvars.ContextVar[Tuple[Tuple[Set[_T], bool, bool], ...]],
     entry: _T,
     record_fn: Callable[[_HeuristicSessionBucket], None],
 ) -> None:
@@ -300,7 +341,7 @@ def _record_ctxvar_and_thread_bucket(
     collector_stack = stack_var.get()
     with _warned_closure_lock:
         isolated = False
-        for bucket, is_isolated in reversed(collector_stack):
+        for bucket, is_isolated, _ in reversed(collector_stack):
             if entry not in bucket and len(bucket) < _MAX_HEURISTIC_CTX_MANAGERS:
                 bucket.add(entry)
             if is_isolated:
@@ -684,8 +725,10 @@ def resolve_unit_closure_policy(
         2. Recognized ``unit["closure_strictness"]`` field on the unit dict.
         3. ``default`` (``"strict"`` for analysis/reporting; ``"pedantic"`` for patching).
 
-    Unrecognized caller or unit ``closure_strictness`` strings log a deduplicated
-    warning and fall back down the precedence order.
+    Unrecognized unit ``closure_strictness`` strings log a deduplicated warning
+    and fall back to ``default``. Unrecognized caller ``closure_strictness``
+    strings log a deduplicated warning and fail closed monotonically to the
+    stricter of the unit's recognized mode and ``default`` (``max(unit_mode, default)``).
     """
     fallback_default = validate_closure_strictness(default)
     raw_unit_mode = unit.get("closure_strictness")
@@ -909,12 +952,16 @@ idioms = true
 """
 
 
-def normalize_path_string(path_str: Optional[str], strip_anchor: bool = True) -> str:
+def normalize_path_string(
+    path_str: Optional[Union[str, os.PathLike[str]]], strip_anchor: bool = True
+) -> str:
     """Normalizes a file path string by optionally stripping anchors, converting backslashes, and stripping leading './'."""
     return normalize_lexical_posix(path_str, strip_anchor=strip_anchor)
 
 
-def canonical_path_key(path_str: Optional[str], strip_anchor: bool = False) -> str:
+def canonical_path_key(
+    path_str: Optional[Union[str, os.PathLike[str]]], strip_anchor: bool = False
+) -> str:
     """Returns canonical normalized path key, folding case on Windows for equivalence."""
     norm = normalize_lexical_posix(path_str, strip_anchor=strip_anchor)
     if os.name == "nt" or sys.platform == "win32":
@@ -923,8 +970,8 @@ def canonical_path_key(path_str: Optional[str], strip_anchor: bool = False) -> s
 
 
 def paths_match_boundary(
-    p1: Optional[str],
-    p2: Optional[str],
+    p1: Optional[Union[str, os.PathLike[str]]],
+    p2: Optional[Union[str, os.PathLike[str]]],
     strip_anchor: bool = True,
 ) -> bool:
     """Checks whether two normalized paths refer to the same file respecting directory boundaries."""
@@ -941,17 +988,20 @@ def paths_match_boundary(
 
 
 def find_matching_path_value(
-    target_path: Optional[str],
+    target_path: Optional[Union[str, os.PathLike[str]]],
     path_map: Dict[str, Any],
 ) -> Any:
     """Finds a value in a path-keyed mapping where keys match target_path respecting directory boundaries."""
     if not target_path or not path_map:
         return None
-    direct = path_map.get(target_path)
-    if direct is not None:
-        return direct
+    if isinstance(target_path, str):
+        direct = path_map.get(target_path)
+        if direct is not None:
+            return direct
     # 1. Match exact normalized path (preserving anchors)
     norm_exact = normalize_path_string(target_path, strip_anchor=False)
+    if not norm_exact:
+        return None
     if norm_exact in path_map:
         return path_map[norm_exact]
     key_exact = canonical_path_key(norm_exact, strip_anchor=False)
@@ -964,9 +1014,8 @@ def find_matching_path_value(
             return val
 
     # 2. If target_path contains a notebook cell anchor, fallback to stripped anchor matching
-    target_raw = str(target_path)
-    if parse_notebook_cell_anchor(target_raw) is not None:
-        target_stripped = normalize_path_string(target_raw, strip_anchor=True)
+    if parse_notebook_cell_anchor(target_path) is not None:
+        target_stripped = normalize_path_string(target_path, strip_anchor=True)
         if target_stripped:
             if target_stripped in path_map:
                 return path_map[target_stripped]
@@ -979,6 +1028,30 @@ def find_matching_path_value(
                 if paths_match_boundary(target_stripped, k, strip_anchor=False):
                     return val
     return None
+
+
+def _path_matches_exclude_patterns(
+    rel_p: str,
+    patterns: Sequence[Tuple[str, Optional[Tuple[str, ...]]]],
+) -> bool:
+    """Returns True when relative POSIX path rel_p matches any component or glob exclude pattern."""
+    rel_parts = [p for p in rel_p.split("/") if p and p != "."]
+    if not rel_parts:
+        return False
+    norm_rel = "/".join(rel_parts)
+    for clean_ex, ex_parts in patterns:
+        if ex_parts is None:
+            if fnmatch.fnmatch(norm_rel, clean_ex) or any(
+                fnmatch.fnmatch(seg, clean_ex) for seg in rel_parts
+            ):
+                return True
+        else:
+            pat_len = len(ex_parts)
+            if pat_len <= len(rel_parts):
+                for idx in range(len(rel_parts) - pat_len + 1):
+                    if tuple(rel_parts[idx : idx + pat_len]) == ex_parts:
+                        return True
+    return False
 
 
 def find_python_files(
@@ -996,38 +1069,48 @@ def find_python_files(
     if target_path.is_file():
         return [target_path] if target_path.suffix.lower() in valid_suffixes else []
 
-    target_clean = str(target_path).replace("\\", "/").strip("./")
-    active_excludes = [
-        ex
-        for ex in exclude_patterns
-        if ex.strip("./\\") and ex.replace("\\", "/").strip("./") not in target_clean
-    ]
+    active_excludes = [ex for ex in exclude_patterns if isinstance(ex, str) and ex.strip()]
     if audit_tests:
         active_excludes = [ex for ex in active_excludes if "test" not in ex]
 
-    def _is_excluded(full_p: str, rel_p: str) -> bool:
-        for ex in active_excludes:
-            clean_ex = ex.replace("\\", "/").strip("/")
-            if clean_ex and (clean_ex in full_p or clean_ex in rel_p):
-                return True
-        return False
+    compiled_patterns: List[Tuple[str, Optional[Tuple[str, ...]]]] = []
+    seen_patterns: Set[str] = set()
+    for ex in active_excludes:
+        clean_ex = ex.replace("\\", "/").strip("/")
+        while clean_ex.startswith("./"):
+            clean_ex = clean_ex[2:].lstrip("/")
+        if not clean_ex or clean_ex in seen_patterns:
+            continue
+        seen_patterns.add(clean_ex)
+        if any(ch in clean_ex for ch in ("*", "?", "[")):
+            compiled_patterns.append((clean_ex, None))
+        else:
+            segs = tuple(p for p in clean_ex.split("/") if p and p != ".")
+            if segs:
+                compiled_patterns.append((clean_ex, segs))
 
     found_files: List[Path] = []
     target_str = str(target_path)
     for root, dirs, files in os.walk(target_str):
         dirs.sort()
         rel_root = os.path.relpath(root, target_str).replace("\\", "/")
-        norm_root = root.replace("\\", "/")
-        if _is_excluded(norm_root, rel_root):
+        if rel_root != "." and _path_matches_exclude_patterns(rel_root, compiled_patterns):
+            dirs[:] = []
             continue
+        dirs[:] = [
+            d
+            for d in dirs
+            if not _path_matches_exclude_patterns(
+                d if rel_root == "." else f"{rel_root}/{d}", compiled_patterns
+            )
+        ]
         for file in sorted(files):
             file_lower = file.lower()
             if not any(file_lower.endswith(sfx) for sfx in valid_suffixes):
                 continue
             path = os.path.join(root, file)
-            rel_file = os.path.relpath(path, target_str).replace("\\", "/")
-            norm_file = path.replace("\\", "/")
-            if _is_excluded(norm_file, rel_file):
+            rel_file = file if rel_root == "." else f"{rel_root}/{file}"
+            if _path_matches_exclude_patterns(rel_file, compiled_patterns):
                 continue
             found_files.append(Path(path))
 
@@ -1089,6 +1172,108 @@ def _count_bracket_depth(text: str, initial_depth: int = 0) -> int:
     return depth
 
 
+_TOML_BASIC_ESCAPES: Mapping[str, str] = {
+    '"': '"',
+    "\\": "\\",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+
+
+def _unescape_toml_basic_string(raw: str) -> str:
+    """Decodes TOML 1.0 basic-string escapes in a single pass."""
+    if "\\" not in raw:
+        return raw
+    out: List[str] = []
+    idx = 0
+    length = len(raw)
+    while idx < length:
+        ch = raw[idx]
+        if ch != "\\" or idx + 1 >= length:
+            out.append(ch)
+            idx += 1
+            continue
+        nxt = raw[idx + 1]
+        if nxt in _TOML_BASIC_ESCAPES:
+            out.append(_TOML_BASIC_ESCAPES[nxt])
+            idx += 2
+        elif nxt in ("u", "U"):
+            width = 4 if nxt == "u" else 8
+            if idx + 2 + width <= length:
+                try:
+                    out.append(chr(int(raw[idx + 2 : idx + 2 + width], 16)))
+                    idx += 2 + width
+                    continue
+                except ValueError:
+                    pass
+            out.append(ch)
+            idx += 1
+        else:
+            out.append(ch)
+            idx += 1
+    return "".join(out)
+
+
+def _advance_toml_multiline_str(line: str, active_delim: Optional[str]) -> Optional[str]:
+    """Tracks opening/closing triple-quoted TOML multiline string delimiters across lines."""
+    idx = 0
+    length = len(line)
+    in_single_line: Optional[str] = None
+    while idx < length:
+        if active_delim is not None:
+            if active_delim == '"""' and line[idx] == "\\":
+                idx += 2
+                continue
+            if line.startswith(active_delim, idx):
+                active_delim = None
+                idx += 3
+                continue
+            idx += 1
+            continue
+        ch = line[idx]
+        if in_single_line is not None:
+            if in_single_line == '"' and ch == "\\":
+                idx += 2
+                continue
+            if ch == in_single_line:
+                in_single_line = None
+            idx += 1
+            continue
+        if ch == "#":
+            break
+        if line.startswith('"""', idx) or line.startswith("'''", idx):
+            active_delim = line[idx : idx + 3]
+            idx += 3
+            continue
+        if ch in ('"', "'"):
+            in_single_line = ch
+        idx += 1
+    return active_delim
+
+
+def _parse_toml_scalar_value(v_str: str) -> Tuple[bool, Any]:
+    """Parses a TOML scalar literal, returning (parsed_ok, value)."""
+    if v_str.startswith('"') and v_str.endswith('"') and len(v_str) >= 2:
+        return True, _unescape_toml_basic_string(v_str[1:-1])
+    if v_str.startswith("'") and v_str.endswith("'") and len(v_str) >= 2:
+        return True, v_str[1:-1]
+    low = v_str.lower()
+    if low == "true":
+        return True, True
+    if low == "false":
+        return True, False
+    if v_str.startswith("{"):
+        return True, {"__inline_table__": v_str}
+    try:
+        is_float = any(ch in v_str for ch in (".", "e", "E"))
+        return True, float(v_str) if is_float else int(v_str)
+    except ValueError:
+        return False, v_str
+
+
 def _parse_toml_array_value(val_str: str) -> List[Any]:
     """Parses a TOML array string representation into a list of Python typed values."""
     elems: List[Any] = []
@@ -1134,22 +1319,9 @@ def _parse_toml_array_value(val_str: str) -> List[Any]:
             continue
         if e_str.startswith("[") and e_str.endswith("]"):
             elems.append(_parse_toml_array_value(e_str))
-        elif e_str.startswith('"') and e_str.endswith('"') and len(e_str) >= 2:
-            parsed_str = e_str[1:-1]
-            if '\\"' in parsed_str:
-                parsed_str = parsed_str.replace('\\"', '"')
-            elems.append(parsed_str)
-        elif e_str.startswith("'") and e_str.endswith("'") and len(e_str) >= 2:
-            elems.append(e_str[1:-1])
-        elif e_str.lower() == "true":
-            elems.append(True)
-        elif e_str.lower() == "false":
-            elems.append(False)
         else:
-            try:
-                elems.append(float(e_str) if "." in e_str else int(e_str))
-            except ValueError:
-                elems.append(e_str)
+            _, parsed_val = _parse_toml_scalar_value(e_str)
+            elems.append(parsed_val)
     return elems
 
 
@@ -1223,17 +1395,31 @@ def _load_raw_toml_section(target_path: Path, section_name: str) -> Dict[str, An
 
         is_headerless = True
         hdr_depth = 0
+        hdr_ml_str: Optional[str] = None
         for line in lines:
+            if hdr_ml_str is not None:
+                hdr_ml_str = _advance_toml_multiline_str(line, hdr_ml_str)
+                continue
             s_ln = _strip_toml_inline_comment(line)
             if hdr_depth == 0 and s_ln.startswith("[") and s_ln.endswith("]"):
                 is_headerless = False
                 break
-            hdr_depth = _count_bracket_depth(s_ln, hdr_depth)
+            hdr_ml_str = _advance_toml_multiline_str(line, None)
+            if hdr_ml_str is None:
+                hdr_depth = _count_bracket_depth(s_ln, hdr_depth)
         in_section = is_headerless
+        in_ml_str: Optional[str] = None
 
         for line in lines:
+            if in_ml_str is not None:
+                in_ml_str = _advance_toml_multiline_str(line, in_ml_str)
+                continue
             stripped = _strip_toml_inline_comment(line)
             if not stripped:
+                continue
+            next_ml_str = _advance_toml_multiline_str(line, None)
+            if next_ml_str is not None:
+                in_ml_str = next_ml_str
                 continue
             if in_multiline_key is not None:
                 multiline_tokens.append(stripped)
@@ -1264,11 +1450,7 @@ def _load_raw_toml_section(target_path: Path, section_name: str) -> Dict[str, An
                 k, v = stripped.split("=", 1)
                 k = k.strip().strip("\"'")
                 v = v.strip()
-                if (v.startswith('"') and v.endswith('"')) or (
-                    v.startswith("'") and v.endswith("'")
-                ):
-                    config[k] = v[1:-1]
-                elif v.startswith("["):
+                if v.startswith("["):
                     v_depth = _count_bracket_depth(v, 0)
                     if v_depth == 0:
                         config[k] = _parse_toml_array_value(v)
@@ -1276,15 +1458,10 @@ def _load_raw_toml_section(target_path: Path, section_name: str) -> Dict[str, An
                         in_multiline_key = k
                         multiline_tokens = [v]
                         multiline_depth = v_depth
-                elif v.lower() == "true":
-                    config[k] = True
-                elif v.lower() == "false":
-                    config[k] = False
                 else:
-                    try:
-                        config[k] = float(v) if "." in v else int(v)
-                    except ValueError:
-                        pass
+                    ok, parsed_val = _parse_toml_scalar_value(v)
+                    if ok:
+                        config[k] = parsed_val
         if is_headerless:
             if any(k in config for k in _CONFIG_KEY_NAMES):
                 return config

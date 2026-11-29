@@ -10,6 +10,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import sys
 from typing import (
     Any,
@@ -24,6 +25,8 @@ from typing import (
     Union,
 )
 
+from pydoppelgangerhunt.canonical_path import parse_notebook_cell_anchor
+from pydoppelgangerhunt.clustering import unit_key
 from pydoppelgangerhunt.config import (
     APP_VERSION,
     collect_heuristic_ctx_managers,
@@ -37,6 +40,8 @@ from pydoppelgangerhunt.config import (
     record_wildcard_ctx_manager_match,
 )
 from pydoppelgangerhunt.source_lines import (
+    _has_malformed_notebook_anchor,
+    coerce_unit_file_str,
     extract_unit_source_code,
     parse_unit_coord,
     resolve_safe_unit_file_path,
@@ -85,9 +90,14 @@ def _extract_unit_lines_for_report(
         preloaded
         and source_text is None
         and not _unit_has_inline_source_buffers(unit)
-        and not raw_file.lower().endswith(".ipynb")
     ):
-        if ".ipynb#" in raw_file.lower():
+        norm_clean = raw_file.replace("\\", "/").replace("\x00", "")
+        base_lower = norm_clean.rsplit("/", 1)[-1].lower()
+        if (
+            base_lower.endswith(".ipynb")
+            or parse_notebook_cell_anchor(norm_clean) is not None
+            or _has_malformed_notebook_anchor(norm_clean)
+        ):
             return []
         s_d, e_d = _unit_line_bounds(unit)
         n_d = str(unit.get("name") or "unit")
@@ -228,7 +238,7 @@ class _ReportFileCacheKey(NamedTuple):
 
 def resolve_cached_unit_source_and_tree(
     unit: Dict[str, Any],
-    repo_root: Optional[str] = None,
+    repo_root: Optional[Union[str, os.PathLike[str]]] = None,
     file_cache: Optional[
         OrderedDict[Any, Tuple[Optional[str], Optional[ast.AST]]]
     ] = None,
@@ -258,11 +268,14 @@ def resolve_cached_unit_source_and_tree(
     if not raw_file:
         return None, None
 
+    repo_root_str = coerce_unit_file_str(repo_root) if repo_root is not None else ""
+    effective_root: Optional[str] = repo_root_str or None
+
     raw_miss_key: Optional[_ReportFileCacheKey] = None
     if file_cache is not None:
         raw_miss_key = _ReportFileCacheKey(
             True,
-            repo_root or "",
+            repo_root_str,
             normalize_path_string(raw_file, strip_anchor=False),
         )
         if raw_miss_key in file_cache:
@@ -270,16 +283,20 @@ def resolve_cached_unit_source_and_tree(
             return file_cache[raw_miss_key]
 
     cache_key: Optional[_ReportFileCacheKey] = None
-    resolved_p = resolve_safe_unit_file_path(unit, repo_root=repo_root)
+    resolved_p = resolve_safe_unit_file_path(unit, repo_root=effective_root)
     if resolved_p is None:
         miss_entry: Tuple[Optional[str], Optional[ast.AST]] = (None, None)
         if file_cache is not None and raw_miss_key is not None:
             file_cache[raw_miss_key] = miss_entry
-            if len(file_cache) > _MAX_REPORT_FILE_CACHE_ENTRIES:
+            while len(file_cache) > _MAX_REPORT_FILE_CACHE_ENTRIES:
                 file_cache.popitem(last=False)
         return miss_entry
     if file_cache is not None:
-        anchor = raw_file.split("#", 1)[1] if "#" in raw_file else ""
+        anchor = (
+            f"cell:{buf.notebook_anchor[1]}"
+            if buf.notebook_anchor is not None
+            else ""
+        )
         cache_key = _ReportFileCacheKey(False, anchor, str(resolved_p))
         if cache_key in file_cache:
             file_cache.move_to_end(cache_key)
@@ -296,7 +313,7 @@ def resolve_cached_unit_source_and_tree(
             "source_lines_is_sliced",
         )
     }
-    src_text = _load_unit_file_text(disk_unit, repo_root=repo_root)
+    src_text = _load_unit_file_text(disk_unit, repo_root=effective_root)
     parsed_tree: Optional[ast.AST] = (
         _get_or_parse_tree(src_text)
         if isinstance(src_text, str) and src_text.strip()
@@ -305,7 +322,7 @@ def resolve_cached_unit_source_and_tree(
     entry = (src_text, parsed_tree)
     if file_cache is not None and cache_key is not None:
         file_cache[cache_key] = entry
-        if len(file_cache) > _MAX_REPORT_FILE_CACHE_ENTRIES:
+        while len(file_cache) > _MAX_REPORT_FILE_CACHE_ENTRIES:
             file_cache.popitem(last=False)
     return entry
 
@@ -604,8 +621,9 @@ def synthesize_refactoring_suggestion(
             shared_prefix += c1
         else:
             break
-    clean_prefix = shared_prefix.strip("_")
-    helper_name = f"_shared_{clean_prefix}" if clean_prefix else "_shared_helper"
+    clean_prefix = re.sub(r"[^a-zA-Z0-9_]", "_", shared_prefix).strip("_")
+    candidate_name = f"_shared_{clean_prefix}" if clean_prefix else "_shared_helper"
+    helper_name = candidate_name if candidate_name.isidentifier() else "_shared_helper"
 
     diff_lines = [
         line for line in difflib.ndiff(p1.lines, p2.lines)
@@ -796,10 +814,11 @@ def synthesize_refactoring_suggestion(
 
 def format_sarif_report(
     clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
-    target: str,
+    target: Union[str, os.PathLike[str]],
     threshold: float,
 ) -> Dict[str, Any]:
     """Formats detected clones into OASIS SARIF 2.1.0 standard schema for GitHub Code Scanning."""
+    target_str = coerce_unit_file_str(target)
     results: List[Dict[str, Any]] = []
     for idx, (sim, u1, u2) in enumerate(clones):
         f1_norm = normalize_path_string(unit_file_str(u1), strip_anchor=False)
@@ -900,7 +919,7 @@ def format_sarif_report(
                 },
                 "results": results,
                 "properties": {
-                    "target": target,
+                    "target": target_str,
                     "threshold": threshold,
                     "cloneCount": len(clones),
                 },
@@ -928,16 +947,17 @@ def _format_unit_json(
 
 def format_json_report(
     clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
-    target: str,
+    target: Union[str, os.PathLike[str]],
     threshold: float,
     families: Optional[List[Dict[str, Any]]] = None,
     stats: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Generates structured JSON representation of clone matches."""
+    target_str = coerce_unit_file_str(target)
     data: Dict[str, Any] = {
         "tool": "pyDoppelgangerHunt",
         "version": APP_VERSION,
-        "target": target,
+        "target": target_str,
         "threshold": threshold,
         "clone_count": len(clones),
         "clones": [
@@ -977,9 +997,9 @@ def format_json_report(
     return data
 
 
-def format_markdown_summary(stats: Dict[str, Any], target: str) -> str:
+def format_markdown_summary(stats: Dict[str, Any], target: Union[str, os.PathLike[str]]) -> str:
     """Formats GitHub Step Summary Markdown report."""
-    clean_target = str(target).replace("`", "'")
+    clean_target = coerce_unit_file_str(target).replace("`", "'")
     dry_score = float(stats.get("dry_score", 100.0))
     grade = str(stats.get("grade", "A+"))
     sloc = int(stats.get("sloc", 0))
@@ -1030,6 +1050,45 @@ def emit_structured_report(
         print(text)
 
 
+def _escape_github_command_property(value: str) -> str:
+    """Percent-escapes special characters in GitHub Actions workflow command property values."""
+    return (
+        value.replace("%", "%25")
+        .replace("\r", "%0D")
+        .replace("\n", "%0A")
+        .replace(":", "%3A")
+        .replace(",", "%2C")
+    )
+
+
+def _escape_github_command_message(value: str) -> str:
+    """Percent-escapes special characters in GitHub Actions workflow command message bodies."""
+    return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _build_single_github_annotation(
+    unit: Dict[str, Any],
+    unit_file: str,
+    unit_bounds: Tuple[int, int],
+    message: str,
+) -> str:
+    """Formats a single escaped GitHub Actions ::warning annotation command."""
+    s_line, e_line = unit_bounds
+    col_part = ""
+    sc = _safe_unit_coord(unit, "start_col")
+    if sc is not None:
+        col_part += f",col={max(1, sc + 1)}"
+        ec = _safe_unit_coord(unit, "end_col")
+        if ec is not None:
+            col_part += f",endColumn={max(1, ec + 1)}"
+    escaped_file = _escape_github_command_property(unit_file)
+    escaped_msg = _escape_github_command_message(message)
+    return (
+        f"::warning file={escaped_file},line={s_line},endLine={e_line}{col_part},"
+        f"title=pyDoppelgangerHunt Duplicate Code::{escaped_msg}"
+    )
+
+
 def format_github_annotations(
     clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]]
 ) -> List[str]:
@@ -1037,37 +1096,15 @@ def format_github_annotations(
     annotations: List[str] = []
     for sim, u1, u2 in clones:
         f1 = normalize_path_string(unit_file_str(u1), strip_anchor=True)
-        s1, e1 = _unit_line_bounds(u1)
+        b1 = _unit_line_bounds(u1)
         f2 = normalize_path_string(unit_file_str(u2), strip_anchor=True)
-        s2, e2 = _unit_line_bounds(u2)
+        b2 = _unit_line_bounds(u2)
         n1 = str(u1.get("name") or "unit1")
         n2 = str(u2.get("name") or "unit2")
-        msg1 = f"Structural clone ({sim:.1%}) matching {f2}:{s2}-{e2} ({n2})"
-        col_part1 = ""
-        sc1 = _safe_unit_coord(u1, "start_col")
-        if sc1 is not None:
-            col_part1 += f",col={max(1, sc1 + 1)}"
-            ec1 = _safe_unit_coord(u1, "end_col")
-            if ec1 is not None:
-                col_part1 += f",endColumn={max(1, ec1 + 1)}"
-        ann1 = (
-            f"::warning file={f1},line={s1},endLine={e1}{col_part1},"
-            f"title=pyDoppelgangerHunt Duplicate Code::{msg1}"
-        )
-        annotations.append(ann1)
-        msg2 = f"Structural clone ({sim:.1%}) matching {f1}:{s1}-{e1} ({n1})"
-        col_part2 = ""
-        sc2 = _safe_unit_coord(u2, "start_col")
-        if sc2 is not None:
-            col_part2 += f",col={max(1, sc2 + 1)}"
-            ec2 = _safe_unit_coord(u2, "end_col")
-            if ec2 is not None:
-                col_part2 += f",endColumn={max(1, ec2 + 1)}"
-        ann2 = (
-            f"::warning file={f2},line={s2},endLine={e2}{col_part2},"
-            f"title=pyDoppelgangerHunt Duplicate Code::{msg2}"
-        )
-        annotations.append(ann2)
+        msg1 = f"Structural clone ({sim:.1%}) matching {f2}:{b2[0]}-{b2[1]} ({n2})"
+        annotations.append(_build_single_github_annotation(u1, f1, b1, msg1))
+        msg2 = f"Structural clone ({sim:.1%}) matching {f1}:{b1[0]}-{b1[1]} ({n1})"
+        annotations.append(_build_single_github_annotation(u2, f2, b2, msg2))
     return annotations
 
 
@@ -1302,8 +1339,8 @@ def _render_html_family_cards(families: Sequence[Dict[str, Any]]) -> str:
     """Renders HTML cards for clustered clone families."""
     families_html: List[str] = []
     for fam in families:
-        medoid_name = (
-            str(fam["medoid"].get("name") or "")
+        medoid_key = (
+            unit_key(fam["medoid"])
             if isinstance(fam.get("medoid"), dict)
             else None
         )
@@ -1322,7 +1359,7 @@ def _render_html_family_cards(families: Sequence[Dict[str, Any]]) -> str:
             raw_m_name = str(m.get("name") or "member")
             medoid_tag = (
                 " <strong>[medoid]</strong>"
-                if bool(medoid_name and raw_m_name == medoid_name)
+                if bool(medoid_key is not None and unit_key(m) == medoid_key)
                 else ""
             )
             members_li_parts.append(
@@ -1343,24 +1380,31 @@ def _render_html_family_cards(families: Sequence[Dict[str, Any]]) -> str:
 
 def generate_html_report(
     clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
-    target: str,
+    target: Union[str, os.PathLike[str]],
     threshold: float,
     families: Optional[List[Dict[str, Any]]] = None,
     stats: Optional[Dict[str, Any]] = None,
-    repo_root: Optional[str] = None,
+    repo_root: Optional[Union[str, os.PathLike[str]]] = None,
     *,
     closure_strictness: Optional[str] = None,
     non_suppressing_ctx_managers: Optional[Sequence[str]] = None,
     on_diagnostic_error: Optional[Callable[[], None]] = None,
 ) -> str:
     """Generates a standalone, self-contained interactive HTML audit report."""
+    target_str = coerce_unit_file_str(target)
+    repo_root_str = coerce_unit_file_str(repo_root) if repo_root is not None else None
     effective_repo_root = (
-        repo_root
-        if repo_root is not None
-        else (target if os.path.isdir(target) else (os.path.dirname(target) or None))
+        repo_root_str
+        if repo_root_str is not None
+        else (
+            target_str
+            if os.path.isdir(target_str)
+            else (os.path.dirname(target_str) or None)
+        )
     )
     dry_score = stats["dry_score"] if stats else 100.0
     grade = stats["grade"] if stats else "A+"
+    grade_esc = html.escape(str(grade))
     sloc = stats["sloc"] if stats else 0
     dloc = stats["dloc"] if stats else 0
     duplication_pct = stats["duplication_pct"] if stats else 0.0
@@ -1400,7 +1444,7 @@ def generate_html_report(
             f"similarity &ge; {threshold:.0%}. Codebase is DRY!</p>"
         )
     )
-    target_esc = html.escape(str(target))
+    target_esc = html.escape(target_str)
     stylesheet = _HTML_REPORT_STYLESHEET_TEMPLATE.format(meter_color=meter_color)
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -1428,7 +1472,7 @@ def generate_html_report(
                                 stroke-dasharray="{circumference}" stroke-dashoffset="{dashoffset}"
                                 stroke-linecap="round" transform="rotate(-90 50 50)" />
                     </svg>
-                    <div class="gauge-text">{dry_score:.1f}%<br><span style="font-size: 0.9rem; font-weight: normal;">Grade {grade}</span></div>
+                    <div class="gauge-text">{dry_score:.1f}%<br><span style="font-size: 0.9rem; font-weight: normal;">Grade {grade_esc}</span></div>
                 </div>
                 <div class="lbl" style="margin-top: 0.5rem;">DRY Score</div>
             </div>

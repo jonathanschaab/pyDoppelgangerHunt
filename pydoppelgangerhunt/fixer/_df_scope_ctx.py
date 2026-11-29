@@ -28,12 +28,13 @@ from pydoppelgangerhunt.fixer._df_cache import (
     _is_ephemeral_unit_ast,
     _make_trusted_scope_cache_key,
     _mark_ephemeral_unit_ast,
+    _parent_map_has_ancestor,
     _tree_contains_scope_node,
     analysis_session,
 )
 from pydoppelgangerhunt.fixer._df_cfg import (
     _extract_non_name_bound_names,
-    _extract_store_names_in_node,
+    _extract_target_bound_names,
 )
 from pydoppelgangerhunt.fixer._df_closures import (
     _COMPREHENSION_TYPES,
@@ -185,6 +186,22 @@ class _FnScopeContext:
             self.has_nonempty_parent_map,
         )
 
+    def with_extra_shadowed(self, extra: AbstractSet[str]) -> _FnScopeContext:
+        """Returns a derived context with extra shadowed names merged in (or self if unchanged)."""
+        if not extra or extra <= self.shadowed_names:
+            return self
+        return _FnScopeContext(
+            fn_locals=self.fn_locals,
+            parent_map=self._stored_parent_map,
+            shadowed_names=self.shadowed_names | frozenset(extra),
+            has_star_import=self.has_star_import,
+            scope_owner=self.scope_owner,
+            mod_tree=self.mod_tree,
+            enclosing_scopes=self.enclosing_scopes,
+            precomputed_aux_nodes=self.precomputed_aux_nodes,
+            has_nonempty_parent_map=self.has_nonempty_parent_map,
+        )
+
 
 def _scope_ctx_allows_node_cache(
     owner: ast.AST,
@@ -200,9 +217,7 @@ def _scope_ctx_allows_node_cache(
         if isinstance(scope_ctx.scope_owner, ast.AST):
             if not _is_node_attached_to_tree(scope_ctx.scope_owner, scope_ctx.mod_tree):
                 return False
-            if owner is scope_ctx.scope_owner or (
-                stored_pmap is not None and owner in stored_pmap
-            ):
+            if owner is scope_ctx.scope_owner:
                 return True
         return _is_node_attached_to_tree(owner, scope_ctx.mod_tree)
     if isinstance(scope_ctx.scope_owner, ast.AST):
@@ -210,13 +225,9 @@ def _scope_ctx_allows_node_cache(
             return False
         if scope_ctx.scope_owner is owner:
             return True
-        if stored_pmap is None:
-            return _is_node_attached_to_tree(owner, scope_ctx.scope_owner)
-        if (
-            scope_ctx.scope_owner not in stored_pmap
-            and owner not in stored_pmap
-        ):
-            return False
+        if stored_pmap is not None:
+            return _parent_map_has_ancestor(stored_pmap, owner, scope_ctx.scope_owner)
+        return _is_node_attached_to_tree(owner, scope_ctx.scope_owner)
     return True
 
 
@@ -568,6 +579,52 @@ def _ensure_subtree_scope_ctx(
         return _get_fn_scope_context_uncached(wrap, cache_parent_map=False)
 
 
+def _collect_deferred_expr_closures(
+    init_stack: Sequence[Tuple[ast.AST, frozenset[str]]],
+    eff_ctx: Optional[_FnScopeContext],
+    *,
+    include_lambdas: bool,
+) -> List[Tuple[Union[ast.Lambda, ast.GeneratorExp], frozenset[str]]]:
+    """Collects lazy GeneratorExp (and optionally Lambda) sub-expressions with comprehension shadows."""
+    found: List[Tuple[Union[ast.Lambda, ast.GeneratorExp], frozenset[str]]] = []
+    stack: List[Tuple[ast.AST, frozenset[str]]] = list(init_stack)
+    while stack:
+        curr, shadowed_targets = stack.pop()
+        if isinstance(curr, _COMPREHENSION_TYPES):
+            if curr.generators:
+                stack.append((curr.generators[0].iter, shadowed_targets))
+            sub_ctx = (
+                eff_ctx.with_extra_shadowed(shadowed_targets)
+                if eff_ctx is not None
+                else None
+            )
+            if isinstance(curr, ast.GeneratorExp) and _is_lazy_genexp(
+                curr, sub_ctx
+            ):
+                found.append((curr, shadowed_targets))
+                continue
+            sub_exprs, sub_targets = _iter_comprehension_body_exprs_and_targets(
+                curr
+            )
+            inner_shadowed = shadowed_targets | frozenset(sub_targets)
+            stack.extend((expr, inner_shadowed) for expr in sub_exprs)
+            continue
+        if isinstance(
+            curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+        ):
+            if include_lambdas and isinstance(curr, ast.Lambda):
+                found.append((curr, shadowed_targets))
+            stack.extend(
+                (hdr, shadowed_targets)
+                for hdr in iter_nested_scope_header_nodes(curr)
+            )
+            continue
+        stack.extend(
+            (ch, shadowed_targets) for ch in ast.iter_child_nodes(curr)
+        )
+    return found
+
+
 def _extract_lazy_genexp_walrus_names(
     node: ast.AST,
     scope_ctx: Optional[_FnScopeContext] = None,
@@ -575,23 +632,11 @@ def _extract_lazy_genexp_walrus_names(
     """Extracts walrus target names inside lazy GeneratorExp subtrees of node."""
     eff_ctx = _ensure_subtree_scope_ctx(node, scope_ctx)
     names: Set[str] = set()
-    stack: List[ast.AST] = [node]
-    while stack:
-        curr = stack.pop()
-        if isinstance(curr, ast.GeneratorExp):
-            if _is_lazy_genexp(curr, eff_ctx):
-                names.update(_extract_comprehension_body_walrus_names(curr))
-                if curr.generators:
-                    stack.append(curr.generators[0].iter)
-                continue
-            stack.extend(ast.iter_child_nodes(curr))
-            continue
-        if isinstance(
-            curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-        ):
-            stack.extend(iter_nested_scope_header_nodes(curr))
-            continue
-        stack.extend(ast.iter_child_nodes(curr))
+    for lazy_gen, _ in _collect_deferred_expr_closures(
+        [(node, frozenset())], eff_ctx, include_lambdas=False
+    ):
+        if isinstance(lazy_gen, ast.GeneratorExp):
+            names.update(_extract_comprehension_body_walrus_names(lazy_gen))
     return names
 
 
@@ -604,7 +649,7 @@ def _iter_comprehension_body_exprs_and_targets(
     comp_targets = {
         n
         for gen in comp_node.generators
-        for n in _extract_store_names_in_node(gen.target)
+        for n in _extract_target_bound_names(gen.target)
     }
     comp_exprs: List[ast.AST] = [
         ch
@@ -614,6 +659,7 @@ def _iter_comprehension_body_exprs_and_targets(
     for idx, gen in enumerate(comp_node.generators):
         if idx > 0:
             comp_exprs.append(gen.iter)
+        comp_exprs.append(gen.target)
         comp_exprs.extend(gen.ifs)
     return comp_exprs, comp_targets
 
@@ -630,51 +676,17 @@ def _extract_comprehension_deferred_closure_info(
         comp_node
     )
     base_targets = frozenset(init_targets)
-    nested_lazy_nodes: List[
-        Tuple[Union[ast.Lambda, ast.GeneratorExp], frozenset[str]]
-    ] = []
     if is_lazy:
-        sub_stack: List[Tuple[ast.AST, frozenset[str]]] = (
+        init_stack: List[Tuple[ast.AST, frozenset[str]]] = (
             [(first_iter, frozenset())] if first_iter is not None else []
         )
     else:
-        sub_stack = [(expr, base_targets) for expr in init_exprs]
+        init_stack = [(expr, base_targets) for expr in init_exprs]
         if first_iter is not None:
-            sub_stack.append((first_iter, frozenset()))
-    while sub_stack:
-        sub, shadowed_targets = sub_stack.pop()
-        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            sub_stack.extend(
-                (hdr, shadowed_targets)
-                for hdr in iter_nested_scope_header_nodes(sub)
-            )
-            continue
-        if isinstance(sub, ast.Lambda):
-            nested_lazy_nodes.append((sub, shadowed_targets))
-            sub_stack.extend(
-                (hdr, shadowed_targets)
-                for hdr in iter_nested_scope_header_nodes(sub)
-            )
-            continue
-        if isinstance(sub, _COMPREHENSION_TYPES):
-            if isinstance(sub, ast.GeneratorExp) and _is_lazy_genexp(
-                sub, eff_ctx
-            ):
-                nested_lazy_nodes.append((sub, shadowed_targets))
-                if sub.generators:
-                    sub_stack.append((sub.generators[0].iter, shadowed_targets))
-                continue
-            sub_exprs, sub_targets = _iter_comprehension_body_exprs_and_targets(
-                sub
-            )
-            if sub.generators:
-                sub_stack.append((sub.generators[0].iter, shadowed_targets))
-            inner_shadowed = shadowed_targets | frozenset(sub_targets)
-            sub_stack.extend((expr, inner_shadowed) for expr in sub_exprs)
-            continue
-        sub_stack.extend(
-            (ch, shadowed_targets) for ch in ast.iter_child_nodes(sub)
-        )
+            init_stack.append((first_iter, frozenset()))
+    nested_lazy_nodes = _collect_deferred_expr_closures(
+        init_stack, eff_ctx, include_lambdas=True
+    )
 
     if not is_lazy and not nested_lazy_nodes:
         return set(), set()

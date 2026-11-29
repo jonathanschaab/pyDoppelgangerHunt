@@ -770,20 +770,39 @@ def test_git_diff_args_contain_double_dash_delimiter(monkeypatch: pytest.MonkeyP
     # 1. With since_ref
     get_git_modified_files(since_ref="release_branch")
     assert len(captured_cmds) == 1
-    assert captured_cmds[0] == ["diff", "--name-only", "release_branch", "--"]
+    assert captured_cmds[0] == ["diff", "--no-color", "--name-only", "release_branch", "--"]
 
     get_git_modified_line_ranges(since_ref="release_branch")
     assert len(captured_cmds) == 2
-    assert captured_cmds[1] == ["diff", "--unified=0", "--src-prefix=a/", "--dst-prefix=b/", "release_branch", "--"]
+    assert captured_cmds[1] == [
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--unified=0",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "release_branch",
+        "--",
+    ]
 
     # 2. Without since_ref (unstaged working tree diff)
     get_git_modified_files()
     assert len(captured_cmds) == 3
-    assert captured_cmds[2] == ["diff", "--name-only", "--"]
+    assert captured_cmds[2] == ["diff", "--no-color", "--name-only", "--"]
 
     get_git_modified_line_ranges()
     assert len(captured_cmds) == 4
-    assert captured_cmds[3] == ["diff", "--unified=0", "--src-prefix=a/", "--dst-prefix=b/", "--"]
+    assert captured_cmds[3] == [
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--unified=0",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--",
+    ]
 
 
 def test_run_git_command_utf8_decoding_and_replace(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1509,3 +1528,31 @@ def test_git_diff_zero_and_colon_coordinates_clamped(tmp_path: Path) -> None:
         assert mock_blame.call_count == 2
         mock_blame.assert_any_call("a.py", 1, 1, repo_root=str(tmp_path))
         mock_blame.assert_any_call("b.py", 1, 1, repo_root=str(tmp_path))
+
+
+def test_parse_git_diff_hunks_preserves_body_dashes_and_diff_range_map_case_folding() -> None:
+    """Verifies deleted '-- ' / added '++ ' lines inside hunk bodies do not reset file tracking."""
+    import os  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.git_diff import (  # pylint: disable=import-outside-toplevel
+        DiffRangeMap,
+        parse_git_diff_hunks,
+    )
+
+    diff_text = (
+        "--- a/service.py\n"
+        "+++ b/service.py\n"
+        "@@ -10,1 +10,0 @@\n"
+        "--- old SQL comment\n"
+        "@@ -30,0 +30,10 @@\n"
+        "+++ added double-plus comment\n"
+        "+def cloned():\n"
+        "+    return 1\n"
+    )
+    hunks = parse_git_diff_hunks(diff_text)
+    assert hunks == {"service.py": [(30, 39)]}
+
+    drm = DiffRangeMap(repo_ranges={"Src/Foo.py": [(1, 10)]})
+    if os.name == "nt":
+        assert drm.get_ranges_for_unit({"file": "src/foo.py"}, unit_basis="repo") == [(1, 10)]
+    else:
+        assert drm.get_ranges_for_unit({"file": "Src/Foo.py"}, unit_basis="repo") == [(1, 10)]

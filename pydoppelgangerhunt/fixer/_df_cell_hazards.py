@@ -1053,7 +1053,12 @@ def _is_safe_non_descriptor_class_body_stmt(stmt: ast.stmt) -> bool:
     if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return not stmt.decorator_list and not _node_contains_named_expr(stmt)
     if isinstance(stmt, ast.ClassDef):
-        return not stmt.decorator_list and not stmt.bases and not stmt.keywords
+        return (
+            not stmt.decorator_list
+            and not stmt.bases
+            and not stmt.keywords
+            and "__set_name__" not in _extract_single_node_local_names(stmt)
+        )
     if isinstance(stmt, ast.Assign):
         return (
             all(isinstance(t, ast.Name) for t in stmt.targets)

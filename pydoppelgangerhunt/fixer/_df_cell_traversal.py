@@ -333,7 +333,22 @@ def _handle_def_or_class_scope_node(
         and not span_in_hdr
         and _strictly_encloses_span(curr, span)
     )
-    if span_in_hdr or (enclosing_cls and is_direct_span):
+    enclosing_cls_exec_during_creation = False
+    if enclosing_cls and isinstance(curr, ast.ClassDef) and not is_direct_span:
+        enclosing_cls_exec_during_creation = bool(
+            curr.decorator_list or curr.bases or curr.keywords
+        ) or any(
+            not (
+                isinstance(s, ast.Pass)
+                or (
+                    isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and not s.decorator_list
+                )
+                or (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))
+            )
+            for s in curr.body
+        )
+    if span_in_hdr or (enclosing_cls and (is_direct_span or enclosing_cls_exec_during_creation)):
         if _can_bind_in_fn_scope(curr.name, frame.active_nonlocals, state.fn_globals):
             state.post_mutated.add(curr.name)
             if frame.in_loop:
@@ -429,12 +444,17 @@ def _collect_comprehension_carrier_edges(
             )
         )
     for c_node, c_excluded in comp_carriers:
+        c_ctx = (
+            bufs.scope_ctx.with_extra_shadowed(c_excluded)
+            if bufs.scope_ctx is not None
+            else None
+        )
         _record_carrier_closures_and_aliases(
             c_node,
             frame,
             bufs.sibling_closures,
             bufs.alias_edges,
-            bufs.scope_ctx,
+            c_ctx,
             bufs.call_edges,
             excluded_names=c_excluded,
             fn_globals=bufs.state.fn_globals,
@@ -1243,7 +1263,20 @@ def _analyze_enclosing_fn_cells_uncached(
     fn_globals = _extract_direct_nonlocals(fn_node, is_global=True)
     tp_names = set(_extract_node_type_param_names(fn_node)) - fn_globals
     fn_locals = set(scope_ctx.fn_locals) | tp_names
-    pre_bound: Set[str] = set(tp_names)
+    body_local_names = (
+        _extract_single_node_local_names(
+            fn_node,
+            include_globals=False,
+            include_nonlocals=False,
+            include_self_name=False,
+            include_bare_annotations=True,
+            ignore_stdlib_builtin_imports=False,
+            include_type_params=False,
+        )
+        if tp_names
+        else set()
+    )
+    pre_bound: Set[str] = set(tp_names - body_local_names)
     fn_args = getattr(fn_node, "args", None)
     if isinstance(fn_args, ast.arguments):
         pre_bound.update(_extract_arg_names(fn_args) - fn_globals)
@@ -1679,9 +1712,9 @@ def _build_enclosing_chain_cell_infos(
                     rev_infos[-1] = _attach_receiver_closures_to_info(
                         rev_infos[-1], rec_param, extra_sibs
                     )
-                elif idx > 0:
+                if idx > 0:
                     cls_node = _find_enclosing_method_class_node(fn_node, enc_child)
-                    if cls_node is not None and (cls_node.bases or cls_node.keywords):
+                    if cls_node is not None:
                         cross_level_receivers.append(
                             (idx, fn_node, enc_child, rec_param)
                         )

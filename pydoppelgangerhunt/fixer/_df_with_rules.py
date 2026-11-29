@@ -23,6 +23,8 @@ from typing import (
 )
 
 from pydoppelgangerhunt.config import (
+    are_heuristic_ctx_manager_logs_suppressed,
+    are_wildcard_ctx_manager_logs_suppressed,
     record_heuristic_non_suppressing_ctx_manager,
     should_warn_closure_event,
 )
@@ -449,7 +451,9 @@ def _is_proven_non_suppressing_target_expr(
                             curr_val.id,
                             chain_parts[-2],
                         }
-                        if not prov.is_factory_rebound(target_names, attr_name):
+                        if not prov.is_factory_rebound(
+                            target_names, attr_name
+                        ) and not _has_rebound_parent_package(mod_candidate, prov):
                             return True
         if isinstance(expr.value, ast.Name) and not prov.has_exit_patch:
             base_id = expr.value.id
@@ -460,7 +464,9 @@ def _is_proven_non_suppressing_target_expr(
                     )
                     if attr_name in allowed_attrs:
                         target_names = prov.module_aliases_for(mod_name) | {base_id}
-                        if not prov.is_factory_rebound(target_names, attr_name):
+                        if not prov.is_factory_rebound(
+                            target_names, attr_name
+                        ) and not _has_rebound_parent_package(mod_name, prov):
                             return True
     return False
 
@@ -831,18 +837,32 @@ def _resolve_unshadowed_stdlib_module_name(
 
 
 def _is_unshadowed_exit_base_name(name: str, prov: _SuppressProvenance) -> bool:
-    """Checks that a bare class base Name is a genuine stdlib/builtin safe base class."""
+    """Checks that a bare class base Name is a genuine, unpatched stdlib/builtin safe base class."""
     allowed_quals = _SAFE_EXIT_BASE_ALLOWED_QUALS.get(name)
     if (
         allowed_quals is None
+        or prov.has_exit_patch
         or _is_name_shadowed_or_non_suppressor_bound(name, prov)
         or any(alias == name for alias, _ in prov.stdlib_modules)
     ):
         return False
-    return not any(
-        alias == name and qual not in allowed_quals
-        for alias, qual in prov.imported_symbols
-    )
+    if name == "object":
+        if prov.is_factory_rebound(
+            prov.module_aliases_for("builtins")
+            | prov.module_aliases_for("__builtins__"),
+            "object",
+        ):
+            return False
+        return not any(
+            alias == name and qual not in allowed_quals
+            for alias, qual in prov.imported_symbols
+        )
+    matching_quals = [
+        qual for alias, qual in prov.imported_symbols if alias == name
+    ]
+    if not matching_quals or any(qual not in allowed_quals for qual in matching_quals):
+        return False
+    return not _has_rebound_imported_factory(name, prov)
 
 
 def _annotation_is_call_free(node: Optional[ast.AST]) -> bool:
@@ -1008,24 +1028,37 @@ def _is_safe_context_manager_base_expr(
     base: ast.AST,
     prov: _SuppressProvenance = _EMPTY_SUPPRESS_PROVENANCE,
 ) -> bool:
-    """Returns True if a class base expression is an unshadowed object or abstract context-manager protocol base."""
-    if prov.has_star_import:
+    """Returns True if a class base expression is an unshadowed, unpatched object or abstract context-manager base."""
+    if prov.has_star_import or prov.has_exit_patch:
         return False
     if isinstance(base, ast.Subscript):
         base = base.value
     if isinstance(base, ast.Name):
         return _is_unshadowed_exit_base_name(base.id, prov)
     if isinstance(base, ast.Attribute) and isinstance(base.value, ast.Name):
-        return (
-            _resolve_unshadowed_stdlib_module_name(
-                base.value.id,
-                _SAFE_EXIT_ATTR_MODULES,
-                prov,
-                implicit_mods=_SAFE_EXIT_ATTR_MODULES,
-            )
-            is not None
-            and base.attr in _SAFE_EXIT_BASE_CLASS_NAMES
-        )
+        if base.attr not in _SAFE_EXIT_BASE_CLASS_NAMES:
+            return False
+        base_id = base.value.id
+        if _is_name_shadowed_or_non_suppressor_bound(base_id, prov):
+            return False
+        bound_mods = {
+            mod_name
+            for alias, mod_name in prov.stdlib_modules
+            if alias == base_id
+        } | {
+            qual
+            for alias, qual in prov.imported_symbols
+            if alias == base_id
+        }
+        if len(bound_mods) != 1:
+            return False
+        mod_name = next(iter(bound_mods))
+        if mod_name not in _SAFE_EXIT_ATTR_MODULES:
+            return False
+        target_names = prov.module_aliases_for(mod_name) | {base_id}
+        return not prov.is_factory_rebound(
+            target_names, base.attr
+        ) and not _has_rebound_parent_package(mod_name, prov)
     return False
 
 
@@ -1383,20 +1416,93 @@ def _unpack_fallback_rhs_is_suspicious(
     return False
 
 
+_PURE_STDLIB_NON_MUTATING_CTX_QUALS: frozenset[str] = frozenset(
+    {
+        "contextlib.nullcontext",
+        "contextlib.redirect_stdout",
+        "contextlib.redirect_stderr",
+        "contextlib.chdir",
+        "io.StringIO",
+        "io.BytesIO",
+        "io.FileIO",
+        "tempfile.TemporaryDirectory",
+        "tempfile.NamedTemporaryFile",
+        "tempfile.SpooledTemporaryFile",
+        "tempfile.TemporaryFile",
+        "warnings.catch_warnings",
+        "threading.Lock",
+        "threading.RLock",
+        "threading.Semaphore",
+        "threading.BoundedSemaphore",
+        "asyncio.Lock",
+        "asyncio.Semaphore",
+        "asyncio.BoundedSemaphore",
+    }
+)
+
+
+def _is_pure_non_mutating_ctx_call(
+    expr: ast.AST,
+    prov: _SuppressProvenance,
+) -> bool:
+    """Returns True only when expr is a direct call to a closed C-level/stdlib context manager without user callbacks."""
+    if not isinstance(expr, ast.Call):
+        return False
+    if _is_builtin_or_io_open_target(expr.func, prov):
+        if not (expr.args or expr.keywords):
+            return False
+        if any(isinstance(a, ast.Starred) for a in expr.args) or len(expr.args) >= 8:
+            return False
+        if any(kw.arg in ("opener", None) for kw in expr.keywords):
+            return False
+        return True
+    if prov.has_exit_patch:
+        return False
+    qual = _resolve_tracked_factory_qualname(expr.func, prov)
+    if qual is None or qual not in _PURE_STDLIB_NON_MUTATING_CTX_QUALS:
+        return False
+    imp_mod, imp_attr = qual.rsplit(".", 1)
+    if prov.is_factory_rebound(
+        prov.module_aliases_for(imp_mod), imp_attr
+    ) or _has_rebound_parent_package(imp_mod, prov):
+        return False
+    return True
+
+
+def _is_pure_non_mutating_ctx_expr(
+    expr: ast.AST,
+    prov: _SuppressProvenance,
+) -> bool:
+    """Returns True when expr is a direct call or proven instance of a closed pure stdlib context manager."""
+    if isinstance(expr, ast.Call):
+        return _is_pure_non_mutating_ctx_call(expr, prov)
+    if (
+        isinstance(expr, ast.Name)
+        and expr.id in prov.non_suppressor_instances
+        and expr.id not in prov.suppressors
+        and expr.id not in prov.exit_patch_targets
+        and not prov.has_exit_patch
+    ):
+        qual = _resolve_unique_imported_qualname(expr.id, prov)
+        if qual in _PURE_STDLIB_NON_MUTATING_CTX_QUALS:
+            imp_mod, imp_attr = qual.rsplit(".", 1)
+            return not (
+                prov.is_factory_rebound(prov.module_aliases_for(imp_mod), imp_attr)
+                or _has_rebound_parent_package(imp_mod, prov)
+            )
+    return False
+
+
 def _has_shallow_unproven_call_or_await(
     nodes: Iterable[ast.AST],
     prov: _SuppressProvenance,
-    extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
+    extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),  # pylint: disable=unused-argument
 ) -> bool:
-    """Returns True if any node in nodes is an Await or an unproven Call."""
+    """Returns True if any node in nodes is an Await or a Call that may invoke cross-scope mutators."""
     for sub in nodes:
         if isinstance(sub, ast.Await):
             return True
-        if isinstance(sub, ast.Call) and not _is_proven_non_suppressing_call(
-            sub,
-            prov,
-            extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
-        ):
+        if isinstance(sub, ast.Call) and not _is_pure_non_mutating_ctx_call(sub, prov):
             return True
     return False
 
@@ -1567,6 +1673,11 @@ def _find_ctx_manager_wildcard_match(
         return None
     while isinstance(expr, ast.NamedExpr):
         expr = expr.value
+    target = expr.func if isinstance(expr, ast.Call) else expr
+    if isinstance(target, ast.Name):
+        for alias, wc_pat in sorted(prov.wildcard_aliases):
+            if alias == target.id and wc_pat in extra_non_suppressing_ctx_managers:
+                return wc_pat
     non_wildcards = frozenset(
         pat for pat in extra_non_suppressing_ctx_managers if "*" not in pat
     )
@@ -1579,7 +1690,6 @@ def _find_ctx_manager_wildcard_match(
         == "non_suppressing"
     ):
         return None
-    target = expr.func if isinstance(expr, ast.Call) else expr
     if isinstance(target, ast.Name):
         return _match_extra_non_suppressing_symbol(
             target.id, (), prov, extra_non_suppressing_ctx_managers
@@ -1605,6 +1715,7 @@ class _WithItemProvenanceStep(NamedTuple):
     item_mode: str = "unknown"
     is_invalid_ctx: bool = False
     item_looks_suppressing: bool = False
+    item_may_mutate_cross_scope: bool = True
 
 
 def _resolve_unique_imported_qualname(
@@ -1658,6 +1769,14 @@ def _format_ctx_manager_display_name(
     return "<expr>"
 
 
+def _log_deduplicated_ctx_manager_info(
+    suppressed: bool, event_key: str, msg: str, *args: object
+) -> None:
+    """Emits a deduplicated per-item INFO log when not suppressed by telemetry isolation."""
+    if not suppressed and should_warn_closure_event(event_key):
+        logger.info(msg, *args)
+
+
 def _warn_heuristic_non_suppressing_ctx_manager(
     expr: ast.AST,
     suppress_aliases: Union[
@@ -1668,14 +1787,29 @@ def _warn_heuristic_non_suppressing_ctx_manager(
     prov = _coerce_suppress_provenance(suppress_aliases)
     mgr_name = _format_ctx_manager_display_name(expr, prov)
     record_heuristic_non_suppressing_ctx_manager(mgr_name)
-    if should_warn_closure_event(f"heuristic_safe_ctx:{mgr_name}"):
-        logger.info(
-            "Treating unproven context manager %r as non-suppressing via name heuristic in "
-            "strict mode; use closure_strictness='pedantic' to fail closed on unknown context "
-            "managers or add %r to non_suppressing_ctx_managers.",
-            mgr_name,
-            mgr_name,
-        )
+    _log_deduplicated_ctx_manager_info(
+        are_heuristic_ctx_manager_logs_suppressed(),
+        f"heuristic_safe_ctx:{mgr_name}",
+        "Treating unproven context manager %r as non-suppressing via name heuristic in "
+        "strict mode; use closure_strictness='pedantic' to fail closed on unknown context "
+        "managers or add %r to non_suppressing_ctx_managers.",
+        mgr_name,
+        mgr_name,
+    )
+
+
+def _log_wildcard_non_suppressing_ctx_manager(
+    wildcard_pattern: str,
+    mgr_name: str,
+) -> None:
+    """Emits a deduplicated per-item INFO log when a wildcard allowlist entry accepts a context manager."""
+    _log_deduplicated_ctx_manager_info(
+        are_wildcard_ctx_manager_logs_suppressed(),
+        f"wildcard_safe_ctx:{wildcard_pattern}:{mgr_name}",
+        "Treating context manager %r as non-suppressing via wildcard allowlist pattern %r.",
+        mgr_name,
+        wildcard_pattern,
+    )
 
 
 def _is_non_raising_store_target(

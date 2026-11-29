@@ -3,9 +3,9 @@
 AST structural code clone detector, redundancy gate, and refactoring patch synthesizer for Python.
 
 [![CI](https://github.com/jonathanschaab/pyDoppelgangerHunt/actions/workflows/ci.yml/badge.svg)](https://github.com/jonathanschaab/pyDoppelgangerHunt/actions/workflows/ci.yml)
-[![Coverage](https://img.shields.io/badge/coverage-85.2%25-brightgreen.svg)](https://github.com/jonathanschaab/pyDoppelgangerHunt/pull/1)
-[![Code Quality](https://img.shields.io/badge/pylint-10.00%2F10-brightgreen.svg)](https://github.com/jonathanschaab/pyDoppelgangerHunt/pull/1)
-[![Clones](https://img.shields.io/badge/clones-0%20(dual--tier)-brightgreen.svg)](https://github.com/jonathanschaab/pyDoppelgangerHunt/pull/1)
+[![Coverage](https://img.shields.io/badge/coverage-%E2%89%A585%25-brightgreen.svg)](https://github.com/jonathanschaab/pyDoppelgangerHunt/actions/workflows/ci.yml)
+[![Code Quality](https://img.shields.io/badge/pylint-10.00%2F10-brightgreen.svg)](https://github.com/jonathanschaab/pyDoppelgangerHunt/actions/workflows/ci.yml)
+[![Clones](https://img.shields.io/badge/clones-0%20(dual--tier)-brightgreen.svg)](https://github.com/jonathanschaab/pyDoppelgangerHunt/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Python: 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/)
 [![Dependencies: None](https://img.shields.io/badge/dependencies-0%20(stdlib%20only)-brightgreen.svg)](https://docs.python.org/3/)
@@ -90,7 +90,7 @@ Add `pyDoppelgangerHunt` directly into your GitHub workflow:
 
 ```yaml
 - name: Run pyDoppelgangerHunt Clone Gate
-  uses: jonathanschaab/pyDoppelgangerHunt@v1
+  uses: jonathanschaab/pyDoppelgangerHunt@v2
   with:
     target: "src/"
     threshold: "0.85"
@@ -105,7 +105,7 @@ Add to your `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/jonathanschaab/pyDoppelgangerHunt
-    rev: v1.0.0
+    rev: v2.0.0
     hooks:
       - id: pydoppelgangerhunt
         args: ["--diff-only"]
@@ -198,7 +198,7 @@ from pydoppelgangerhunt import (
 - **`count_physical_newlines(text)`**: Accurately counts physical line endings (`\r\n`, `\r`, `\n`) across mixed and legacy lone-CR formats.
 - **`detect_line_ending(*sources)`**: Detects predominant line ending format across source strings or iterables via majority vote (`\n`, `\r\n`, or `\r`), breaking ties in priority order (`\n` → `\r\n` → `\r`).
 - **`intervals_overlap(s1, e1, s2, e2)`**: Fast primitive returning `True` if two half-open intervals `[s1, e1)` and `[s2, e2)` intersect; `False` otherwise.
-- **`validate_unit_schema(unit, strict=False)`**: Validates a unit dictionary against `UnitSchema`, returning unrecognized keys (or raising `ValueError` under `strict=True`). Positionally consumed fields (`source_lines`, `inputs`, `outputs`, `precomputed_outputs`, `norm_tokens`, `calls`, list-valued `tokens`) must be ordered sequences—sets are rejected because they make helper parameter order and output pairing nondeterministic—while `non_suppressing_ctx_managers` and `shingles` also accept sets. `docstring_end` and `enclosing_class_start` are 1-based and reject `0`, aliased coordinates (`start`/`lineno`, `end`/`end_lineno`, `start_col`/`col_offset`/`start_col_offset`, `end_col`/`end_col_offset`) must agree, `"file"` accepts `str` or `os.PathLike` backed by `str`, `buffer_format` (when provided) must be `"python"` or `"nbformat"`, `closure_strictness` must be `"strict"`, `"pedantic"`, or `"lenient"`, and `non_suppressing_ctx_managers` rejects degenerate wildcards (`*`, `*.*`, or malformed `*` segments). **Schema validation is explicit**: only the high-level refactoring entrypoints (`generate_refactoring_patch`, `synthesize_shared_helper_code`, and `synthesize_refactoring_suggestion`) call `validate_unit_schema` automatically at entry; lower-level helpers (`inspect_single_unit_scope`, `extract_unit_source_lines_with_state`, `analyze_unit_variable_scope`, etc.) do not auto-validate external unit payloads unless callers invoke `validate_unit_schema` first.
+- **`validate_unit_schema(unit, *, strict=False)`**: Validates a unit dictionary against `UnitSchema`, returning unrecognized keys (or raising `ValueError` under `strict=True`). Positionally consumed fields (`source_lines`, `inputs`, `outputs`, `precomputed_outputs`, `norm_tokens`, `calls`, list-valued `tokens`) must be ordered sequences—sets are rejected because they make helper parameter order and output pairing nondeterministic—while `non_suppressing_ctx_managers` and `shingles` also accept sets. `docstring_end` and `enclosing_class_start` are 1-based and reject `0`, aliased coordinates (`start`/`lineno`, `end`/`end_lineno`, `start_col`/`col_offset`/`start_col_offset`, `end_col`/`end_col_offset`) must agree, `"file"` accepts `str` or `os.PathLike` backed by `str`, `buffer_format` (when provided) must be `"python"` or `"nbformat"`, `closure_strictness` must be `"strict"`, `"pedantic"`, or `"lenient"`, and `non_suppressing_ctx_managers` rejects degenerate wildcards (`*`, `*.*`, or malformed `*` segments). **Schema validation is explicit**: only the high-level refactoring entrypoints (`generate_refactoring_patch`, `synthesize_shared_helper_code`, and `synthesize_refactoring_suggestion`) call `validate_unit_schema` automatically at entry; lower-level helpers (`inspect_single_unit_scope`, `extract_unit_source_lines_with_state`, `analyze_unit_variable_scope`, etc.) do not auto-validate external unit payloads unless callers invoke `validate_unit_schema` first.
 - **Notebook cell sources & in-memory anchors**: Code-cell `source` fragments are concatenated per nbformat before physical line splitting (line endings normalized to `\n`); cells whose `source` is missing or contains non-string fragments, and non-code cells, are skipped during harvesting and resolve to a `SourceLinesOrigin.PLACEHOLDER` (failing closed) in `extract_unit_source_lines_with_state`. Malformed `.ipynb#<fragment>` anchors (such as `#cell_0` or `#bad`) always fail closed to `PLACEHOLDER`, and in-memory buffers resolve under `source_lines > source_text > file_source` precedence with explicit format disambiguation via `UnitSchema["buffer_format"]` (`"python"` for extracted plain-Python cell source or `"nbformat"` for raw nbformat JSON, where any non-JSON, non-code, out-of-range, or malformed payload fails closed). When `buffer_format` is omitted, `file_source` buffers starting with `{` are parsed strictly as nbformat JSON, while `source_text`/`source_lines` buffers starting with `{` are parsed as nbformat JSON only when they decode cleanly to a JSON object containing `"cells"` or `"nbformat"` (valid Python dict literals such as `{"nbformat": 4, "data": x}` and non-JSON cell text pass through as plain Python unless `buffer_format="nbformat"` is set). Plain-Python in-memory buffers alongside a syntactically valid `#cell_N` anchor are treated as authoritative unsaved cell buffers and override disk `.ipynb` anchor lookup.
 - **`is_subroutine_unit(unit, source_text=None, tree=None)`**: Inspects unit metadata to
   determine if a clone unit represents an inner compound block, sliding window, or clause branch
@@ -300,11 +300,11 @@ escaping callbacks across lexical scopes.
   `unit["closure_strictness"]`, which overrides the entrypoint default (`"pedantic"` for `--patch` /
   `generate_refactoring_patch`, `"strict"` for reporting). Unrecognized `closure_strictness` values
   in `pyproject.toml`, CLI flags, or per-unit `unit["closure_strictness"]` fields validated by
-  `validate_unit_schema` (invoked automatically by `generate_refactoring_patch` and
-  `synthesize_shared_helper_code`) raise `ValueError`, whereas passing an unrecognized string to the
+  `validate_unit_schema` (invoked automatically by `generate_refactoring_patch`,
+  `synthesize_shared_helper_code`, and `synthesize_refactoring_suggestion`) raise `ValueError`, whereas passing an unrecognized string to the
   `closure_strictness=` keyword parameter (in `resolve_closure_strictness_mode()`,
   `generate_refactoring_patch()`, `synthesize_shared_helper_code()`, etc.) logs a deduplicated
-  warning and falls back to the unit's explicit mode or the entrypoint default:
+  warning and falls back monotonically to `max(unit_mode, entrypoint_default)` (`combine_closure_strictness`), so an unrecognized caller override never weakens the entrypoint default:
   - `strict` (default for reporting, `--suggest`, and `--html`): **Heuristic context-manager safety mode** with conservative closure-cell
     analysis. Treats pre-unit closures capturing candidate outputs as live escaping callbacks and
     enforces all closure-cell hazard checks. For `with` / `async with` blocks, calls to standard
@@ -469,7 +469,7 @@ strict fail-closed safety invariants:
   `# pragma: no-refactor` (which preserves clone detection and reporting visibility while
   preventing automated patch synthesis and refactoring).
 - **Strict Coordinate Validation**: In patch generation (`--patch`), unit line coordinates must
-  be strictly positive integers with `start <= end` (and `start_col <= end_col` on the same line).
+  be strictly positive integers with `start <= end` (and `start_col < end_col` on the same line).
   Units with missing, zero, or inverted coordinates fail closed and are rejected rather than
   silently collapsing multi-line definitions into single lines. Permissive coordinate clamping is
   reserved for reporting, metrics, and visual displays.

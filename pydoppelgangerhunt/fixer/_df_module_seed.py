@@ -22,8 +22,13 @@ from typing import (
     Sequence,
     Set,
     Tuple,
+    TypeVar,
 )
 
+from pydoppelgangerhunt.config import (
+    collect_heuristic_ctx_managers,
+    collect_wildcard_ctx_managers,
+)
 from pydoppelgangerhunt._ast_compat import (
     is_match_node,
     is_try_or_trystar_node,
@@ -65,6 +70,7 @@ from pydoppelgangerhunt.fixer._df_provenance_walk import (
     _ProvenanceWalkContext,
     _advance_prov_through_with_items,
     _apply_class_def_external_effects,
+    _run_loop_body_prov_fixpoint,
     _update_prov_and_term_from_stmt,
     _update_prov_and_term_from_stmts,
     _update_suppress_provenance_from_stmt,
@@ -177,6 +183,22 @@ def _apply_exit_protocol_patch_scan(
     )
 
 
+_DeltaElemT = TypeVar("_DeltaElemT")
+
+
+def _apply_mutable_set_deltas(
+    updates: Sequence[
+        Tuple[Set[_DeltaElemT], AbstractSet[_DeltaElemT], AbstractSet[_DeltaElemT]]
+    ],
+) -> None:
+    """Applies (target, removals, additions) updates to mutable sets in place."""
+    for target_set, rem_items, add_items in updates:
+        if rem_items:
+            target_set.difference_update(rem_items)
+        if add_items:
+            target_set.update(add_items)
+
+
 def _apply_forward_delta_to_sets(
     d: _ModuleStmtDelta,
     p_sup: Set[str],
@@ -194,29 +216,25 @@ def _apply_forward_delta_to_sets(
 ) -> bool:
     """Applies one forward _ModuleStmtDelta in place and returns updated p_star."""
     empty_str: frozenset[str] = frozenset()
-    for target_set, rem_items, add_items in (
-        (p_sup, d.fwd_rem_sup, d.fwd_add_sup),
-        (p_susp, d.fwd_rem_susp, d.fwd_add_susp),
-        (p_nonsup, d.fwd_rem_nonsup, d.fwd_add_nonsup),
-        (p_nonsup_inst, d.fwd_rem_nonsup_inst, d.fwd_add_nonsup_inst),
-        (p_shad_b, d.fwd_rem_shad_b, d.fwd_add_shad_b),
-        (p_shad_n, d.fwd_rem_shad_n, d.fwd_add_shad_n),
-        (p_cs_mut, empty_str, d.fwd_cs_mut),
-        (p_cs_sup, empty_str, d.fwd_cs_sup),
-        (p_cs_susp, empty_str, d.fwd_cs_susp),
-    ):
-        if rem_items:
-            target_set.difference_update(rem_items)
-        if add_items:
-            target_set.update(add_items)
-    for pair_set, rem_pairs, add_pairs in (
-        (p_mods, d.fwd_rem_mods, d.fwd_add_mods),
-        (p_imps, d.fwd_rem_imps, d.fwd_add_imps),
-    ):
-        if rem_pairs:
-            pair_set.difference_update(rem_pairs)
-        if add_pairs:
-            pair_set.update(add_pairs)
+    _apply_mutable_set_deltas(
+        (
+            (p_sup, d.fwd_rem_sup, d.fwd_add_sup),
+            (p_susp, d.fwd_rem_susp, d.fwd_add_susp),
+            (p_nonsup, d.fwd_rem_nonsup, d.fwd_add_nonsup),
+            (p_nonsup_inst, d.fwd_rem_nonsup_inst, d.fwd_add_nonsup_inst),
+            (p_shad_b, d.fwd_rem_shad_b, d.fwd_add_shad_b),
+            (p_shad_n, d.fwd_rem_shad_n, d.fwd_add_shad_n),
+            (p_cs_mut, empty_str, d.fwd_cs_mut),
+            (p_cs_sup, empty_str, d.fwd_cs_sup),
+            (p_cs_susp, empty_str, d.fwd_cs_susp),
+        )
+    )
+    _apply_mutable_set_deltas(
+        (
+            (p_mods, d.fwd_rem_mods, d.fwd_add_mods),
+            (p_imps, d.fwd_rem_imps, d.fwd_add_imps),
+        )
+    )
     return p_star or d.fwd_star
 
 
@@ -644,13 +662,30 @@ class _ModuleSeedAccumulator:
         local_all_imps = frozenset(
             (n, self.cur_all_imps[n]) for n in stmt_names if n in self.cur_all_imps
         )
+        local_mods = frozenset(
+            (n, self.cur_mods[n]) for n in stmt_names if n in self.cur_mods
+        )
+        local_shad_b = frozenset(n for n in stmt_names if n in self.cur_shad_b)
+        local_shad_n = frozenset(n for n in stmt_names if n in self.cur_shad_n)
         seed_in = _with_patch_scan_state(
             _SuppressProvenance(
                 suppressors=local_all_sup,
                 suspicious_aliases=local_all_susp,
                 imported_symbols=local_all_imps,
+                stdlib_modules=local_mods,
+                shadowed_builtins=local_shad_b,
+                shadowed_names=local_shad_n,
+                has_star_import=self.cur_star,
             )
-            if (local_all_sup or local_all_susp or local_all_imps)
+            if (
+                local_all_sup
+                or local_all_susp
+                or local_all_imps
+                or local_mods
+                or local_shad_b
+                or local_shad_n
+                or self.cur_star
+            )
             else _EMPTY_SUPPRESS_PROVENANCE,
             self.patch_scan,
         )
@@ -674,6 +709,14 @@ class _ModuleSeedAccumulator:
                             for pair in local_all_imps
                             if pair[0] not in rebound_existing
                         ),
+                        stdlib_modules=frozenset(
+                            pair
+                            for pair in local_mods
+                            if pair[0] not in rebound_existing
+                        ),
+                        shadowed_builtins=local_shad_b,
+                        shadowed_names=local_shad_n,
+                        has_star_import=self.cur_star,
                     ),
                     self.patch_scan,
                 ),
@@ -946,12 +989,16 @@ def _get_module_suppress_seed(
     """Returns the cached _ModuleSuppressSeed for eff_mod."""
     extra_f = frozenset(extra_non_suppressing_ctx_managers)
     strict_w = bool(strict_with_suppression)
-    if _is_ephemeral_unit_ast(eff_mod):
+
+    def _compute() -> _ModuleSuppressSeed:
         return _build_module_suppress_seed(
             eff_mod,
             extra_non_suppressing_ctx_managers=extra_f,
             strict_with_suppression=strict_w,
         )
+
+    if _is_ephemeral_unit_ast(eff_mod):
+        return _compute()
     seed_params: Tuple[Any, ...] = (
         (strict_w, extra_f) if (strict_w or extra_f) else ()
     )
@@ -959,13 +1006,7 @@ def _get_module_suppress_seed(
         eff_mod, "module_suppress_seed", params=seed_params
     )
     return _get_or_compute_scope_cached(
-        _SessionBucket.CELL_INFO,
-        cache_key,
-        lambda: _build_module_suppress_seed(
-            eff_mod,
-            extra_non_suppressing_ctx_managers=extra_f,
-            strict_with_suppression=strict_w,
-        ),
+        _SessionBucket.CELL_INFO, cache_key, _compute
     )
 
 
@@ -1177,6 +1218,19 @@ def _advance_enclosing_compound_stmt_seed(
         target_clause.bound_names,
         extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
     )
+    if is_loop and enclosing_clause_idx == 0:
+        loop_ctx = _ProvenanceWalkContext(
+            in_branch=True,
+            strict_with_suppression=strict_with_suppression,
+            extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+            depth=_depth + 1,
+        )
+        prov, _ = _run_loop_body_prov_fixpoint(
+            target_clause.body,
+            prov,
+            loop_ctx,
+            recheck_test=stmt.test if isinstance(stmt, ast.While) else None,
+        )
 
     prov = _advance_prov_across_stmts_until_target(
         target_clause.body,
@@ -1189,7 +1243,7 @@ def _advance_enclosing_compound_stmt_seed(
     )
 
     for c_idx, sib_clause in enumerate(clauses):
-        if c_idx == enclosing_clause_idx and not is_loop:
+        if c_idx == enclosing_clause_idx:
             continue
         if isinstance(stmt, ast.If) or is_match_node(stmt):
             continue
@@ -1558,21 +1612,24 @@ def _seed_scope_suppress_aliases(
                 for n in aux_nodes
             ):
                 can_cache = False
+        def _compute_isolated_seed() -> _SuppressProvenance:
+            with (
+                collect_heuristic_ctx_managers(isolate=True, suppress_logs=True)
+            ), collect_wildcard_ctx_managers(isolate=True, suppress_logs=True):
+                return _seed_scope_suppress_aliases_uncached(
+                    fn_node,
+                    eff_mod,
+                    enclosing_nodes,
+                    scope_ctx,
+                    int(u_start),
+                    extra_non_suppressing_ctx_managers=extra_f,
+                    strict_with_suppression=strict_w,
+                )
+
         if not can_cache:
-            return _seed_scope_suppress_aliases_uncached(
-                fn_node,
-                eff_mod,
-                enclosing_nodes,
-                scope_ctx,
-                int(u_start),
-                extra_non_suppressing_ctx_managers=extra_f,
-                strict_with_suppression=strict_w,
-            )
-        seed_params: Tuple[Any, ...] = (
-            (int(u_start), strict_w, extra_f)
-            if (strict_w or extra_f)
-            else (int(u_start),)
-        )
+            return _compute_isolated_seed()
+        ctx_fp = scope_ctx.cache_fingerprint() if scope_ctx is not None else None
+        seed_params: Tuple[Any, ...] = (int(u_start), strict_w, extra_f, ctx_fp)
         cache_key = _make_trusted_scope_cache_key(
             fn_node,
             "suppress_seed",
@@ -1582,13 +1639,5 @@ def _seed_scope_suppress_aliases(
         return _get_or_compute_scope_cached(
             _SessionBucket.CELL_INFO,
             cache_key,
-            lambda: _seed_scope_suppress_aliases_uncached(
-                fn_node,
-                eff_mod,
-                enclosing_nodes,
-                scope_ctx,
-                int(u_start),
-                extra_non_suppressing_ctx_managers=extra_f,
-                strict_with_suppression=strict_w,
-            ),
+            _compute_isolated_seed,
         )

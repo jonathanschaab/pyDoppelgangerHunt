@@ -15,8 +15,14 @@ from pydoppelgangerhunt.config import (
     resolve_closure_strictness_mode,
     should_warn_closure_event,
 )
-from pydoppelgangerhunt._ast_compat import is_try_or_trystar_node
-from pydoppelgangerhunt.fixer._df_cfg import _block_unconditionally_terminates
+from pydoppelgangerhunt._ast_compat import (
+    is_try_or_trystar_node,
+    is_trystar_node,
+)
+from pydoppelgangerhunt.fixer._df_cfg import (
+    _block_unconditionally_terminates,
+    _finally_may_suppress_active_exception,
+)
 from pydoppelgangerhunt.fixer._df_cache import (
     _MAX_DOWNSTREAM_CACHE_SIZE,
     _SessionBucket,
@@ -342,10 +348,12 @@ def _enclosing_try_reads_outputs(
 
                 in_body = _stmts_enclose_unit(body_nodes, u_start, u_end)
                 in_orelse = _stmts_enclose_unit(orelse_nodes, u_start, u_end)
-                in_handler = any(
-                    _stmts_enclose_unit(getattr(h, "body", []), u_start, u_end)
-                    for h in handlers
-                )
+                in_handler_idx: Optional[int] = None
+                for h_idx, h_node in enumerate(handlers):
+                    if _stmts_enclose_unit(getattr(h_node, "body", []), u_start, u_end):
+                        in_handler_idx = h_idx
+                        break
+                in_handler = in_handler_idx is not None
 
                 if not (in_body or in_orelse or in_handler):
                     continue
@@ -356,29 +364,50 @@ def _enclosing_try_reads_outputs(
                 if _nodes_load_any_name(finalbody_nodes, outputs):
                     return True
 
-                # If unit is inside try body, exceptions during execution jump to handlers.
-                # If handlers read needed outputs, reject.
-                if in_body:
+                all_try_stmts = (
+                    list(body_nodes)
+                    + [s for h in handlers for s in getattr(h, "body", [])]
+                    + list(orelse_nodes)
+                    + list(finalbody_nodes)
+                )
+
+                # A finally block containing break/continue/return cancels pending exceptions
+                # (including gen.throw / GeneratorExit) and can resume execution downstream.
+                if finalbody_nodes and _finally_may_suppress_active_exception(
+                    finalbody_nodes
+                ):
+                    if _compound_stmt_reads_outputs_after(
+                        scope_node, node, all_try_stmts, outputs
+                    ):
+                        return True
+
+                # If unit is inside try body (or a TryStar handler with subsequent handlers),
+                # exceptions can jump to subsequent handlers.
+                reachable_handlers = (
+                    handlers
+                    if in_body
+                    else (
+                        handlers[in_handler_idx + 1 :]
+                        if (in_handler_idx is not None and is_trystar_node(node))
+                        else []
+                    )
+                )
+                if reachable_handlers:
                     handler_nodes: List[ast.AST] = []
-                    for handler in handlers:
+                    for handler in reachable_handlers:
                         handler_nodes.extend(getattr(handler, "body", []))
                         if getattr(handler, "type", None):
                             handler_nodes.append(handler.type)
                     if _nodes_load_any_name(handler_nodes, outputs):
                         return True
 
-                    # If any handler can fall through (e.g. swallows GeneratorExit or exceptions
-                    # without re-raising or returning), check if any needed output is read
-                    # downstream of the enclosing try block.
-                    if handlers and any(
-                        not _block_definitely_terminates(h.body) for h in handlers
+                    # If any reachable handler can fall through (e.g. swallows GeneratorExit or
+                    # exceptions without re-raising or returning), check if any needed output is
+                    # read downstream of the enclosing try block.
+                    if any(
+                        not _block_definitely_terminates(h.body)
+                        for h in reachable_handlers
                     ):
-                        all_try_stmts = (
-                            list(body_nodes)
-                            + [s for h in handlers for s in getattr(h, "body", [])]
-                            + list(orelse_nodes)
-                            + list(finalbody_nodes)
-                        )
                         if _compound_stmt_reads_outputs_after(
                             scope_node, node, all_try_stmts, outputs
                         ):
@@ -502,10 +531,9 @@ def collect_downstream_read_names(
                         return set(cached)
             else:
                 sess_key = (effective_tree, cache_key)
-                sess_bucket = active_sess.get_bucket(_SessionBucket.DOWNSTREAM_READS)
-                if sess_key in sess_bucket:
-                    sess_bucket.move_to_end(sess_key)
-                    return set(sess_bucket[sess_key])
+                cached_sess = active_sess.get(_SessionBucket.DOWNSTREAM_READS, sess_key)
+                if cached_sess is not None:
+                    return set(cached_sess)
 
             if scope_node is None:
                 scope_node = _resolve_downstream_scope_node(

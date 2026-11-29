@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import copy
 import difflib
+import logging
 import re
 from typing import (
     AbstractSet,
@@ -23,6 +24,7 @@ from typing import (
 from pydoppelgangerhunt.config import (
     normalize_path_string,
     resolve_pair_closure_policy,
+    should_warn_closure_event,
 )
 from pydoppelgangerhunt.fixer._pair_eval import (
     check_pair_core_hazards,
@@ -59,8 +61,8 @@ from pydoppelgangerhunt.fixer.dataflow import (
     has_async_generator_delegation_hazard,
     resolve_clone_pair_outputs,
 )
-from pydoppelgangerhunt.fixer.source import _load_unit_file_text
 from pydoppelgangerhunt.fixer.scope import (
+    SCOPE_SCHEMA_VERSION,
     _determine_binding_kind,
     _normalize_receiver_attrs,
     _rank_param_kind,
@@ -72,20 +74,40 @@ from pydoppelgangerhunt.fixer.scope import (
 )
 from pydoppelgangerhunt.fixer.source import (
     _detect_indent_step,
+    _extract_unit_body_lines,
     _extract_unit_token_lines_with_state,
     _find_multiline_string_continuation_lines,
-    validate_unit_schema,
+    _load_unit_file_text,
     dedent_source_text,
     extract_unit_comments_and_pragmas,
+    lines_end_with_unconditional_return,
     split_source_lines,
+    validate_unit_schema,
 )
 from pydoppelgangerhunt.source_lines import unit_file_str
 from pydoppelgangerhunt.unit_boundary import END_COL_KEYS, START_COL_KEYS
+
+logger = logging.getLogger(__name__)
 
 _ASSIGN_STMT_RE = re.compile(
     r"^(?:[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*|\[[^\]]+\])*|\w+(?:\s*,\s*\w+)+)"
     r"(?:\s*:\s*[^=]+)?\s*(?<![=<>!:])=(?!=)\s*(.+)$"
 )
+
+
+def _find_unsafe_pragma_attach_lines(lines: Sequence[str]) -> Set[int]:
+    """Returns 0-based line indices where appending a trailing pragma comment is unsafe."""
+    unsafe: Set[int] = {
+        idx for idx, ln in enumerate(lines) if ln.rstrip("\r\n").endswith("\\")
+    }
+    source = "\n".join(lines)
+    if not source:
+        return unsafe
+    cont_lines = _find_multiline_string_continuation_lines(source)
+    for ln_no in cont_lines:
+        if ln_no >= 2:
+            unsafe.add(ln_no - 2)
+    return unsafe
 
 
 def _attach_pragmas(
@@ -94,12 +116,17 @@ def _attach_pragmas(
 ) -> List[str]:
     """Attaches extracted boundary pragmas (# type: ignore, # noqa) to lines if not present."""
     result = list(lines)
+    unsafe_lines = _find_unsafe_pragma_attach_lines(result)
     for p in pragmas:
         if p.get("is_pragma"):
             p_text = str(p.get("text", "")).strip()
             if p_text and not any(p_text in ln for ln in result):
                 for idx, ln in enumerate(result):
-                    if ln.strip() and not ln.strip().startswith("#"):
+                    if (
+                        idx not in unsafe_lines
+                        and ln.strip()
+                        and not ln.strip().startswith("#")
+                    ):
                         result[idx] = ln.rstrip() + f"  {p_text}"
                         break
     return result
@@ -593,6 +620,110 @@ class _ResolvedSynthesisBinding(NamedTuple):
     indent: str
     inputs: List[str]
     inputs2: List[str]
+    positional_input_map: bool = False
+
+
+def _canonical_stmts_dump(
+    stmts: Sequence[ast.stmt],
+    input_remap: Dict[str, str],
+    input_names: AbstractSet[str],
+) -> str:
+    """Returns a canonical AST dump with inputs remapped and non-input locals alpha-normalized."""
+    copied = copy.deepcopy(list(stmts))
+    local_binds: Set[str] = set()
+    for stmt in copied:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                if node.id not in input_names:
+                    local_binds.add(node.id)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.name not in input_names:
+                    local_binds.add(node.name)
+            elif isinstance(node, ast.ExceptHandler) and isinstance(node.name, str):
+                if node.name not in input_names:
+                    local_binds.add(node.name)
+    local_canon: Dict[str, str] = {}
+
+    def _canon_local(name: str) -> str:
+        if name not in local_canon:
+            local_canon[name] = f"__pdh_loc_{len(local_canon)}__"
+        return local_canon[name]
+
+    for stmt in copied:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Name):
+                if node.id in input_remap:
+                    node.id = input_remap[node.id]
+                elif node.id in local_binds:
+                    node.id = _canon_local(node.id)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.name in local_binds:
+                    node.name = _canon_local(node.name)
+            elif isinstance(node, ast.ExceptHandler) and isinstance(node.name, str):
+                if node.name in local_binds:
+                    node.name = _canon_local(node.name)
+    return ast.dump(ast.Module(body=copied, type_ignores=[]), include_attributes=False)
+
+
+def _resolve_pair_input_mapping(
+    u1: Dict[str, Any],
+    u2: Dict[str, Any],
+    inputs1: Sequence[str],
+    inputs2: Sequence[str],
+    *,
+    lines1: Optional[Sequence[str]] = None,
+    lines2: Optional[Sequence[str]] = None,
+    repo_root: Optional[str] = None,
+) -> Optional[bool]:
+    """Resolves whether permuted common inputs map positionally, by identity, or fail closed.
+
+    Returns:
+        ``False`` when no common input names are permuted or AST equivalence proves
+        identity mapping; ``True`` when AST equivalence proves positional mapping
+        (e.g. alpha-renamed swapped parameters ``f1(a, b)`` vs ``f2(b, a)``); or
+        ``None`` when common inputs are permuted and neither bijection can be proved
+        unambiguously.
+    """
+    clean1 = [name.lstrip("*") for name in inputs1]
+    clean2 = [name.lstrip("*") for name in inputs2]
+    if len(clean1) != len(clean2):
+        return False
+    common = set(clean1) & set(clean2)
+    if not any(clean1.index(name) != clean2.index(name) for name in common):
+        return False
+
+    raw1 = list(lines1) if lines1 is not None else _extract_unit_token_lines_with_state(u1, repo_root=repo_root).lines
+    raw2 = list(lines2) if lines2 is not None else _extract_unit_token_lines_with_state(u2, repo_root=repo_root).lines
+    if not raw1 or not raw2:
+        return None
+    if u1.get("kind") in ("comprehension", "complex_expr"):
+        body1 = _strip_stmt_target_lines(raw1)
+    else:
+        body1 = _extract_unit_body_lines(u1, raw1)
+    if u2.get("kind") in ("comprehension", "complex_expr"):
+        body2 = _strip_stmt_target_lines(raw2)
+    else:
+        body2 = _extract_unit_body_lines(u2, raw2)
+    stmts1 = _parse_dedented_stmts("\n".join(body1))
+    stmts2 = _parse_dedented_stmts("\n".join(body2))
+    if not stmts1 or not stmts2:
+        return None
+    try:
+        dump1 = _canonical_stmts_dump(stmts1, {}, set(clean1))
+        pos_map = dict(zip(clean2, clean1))
+        dump2_pos = _canonical_stmts_dump(stmts2, pos_map, set(clean2))
+        pos_matches = dump1 == dump2_pos
+        id_matches = (
+            set(clean1) == set(clean2)
+            and dump1 == _canonical_stmts_dump(stmts2, {}, set(clean2))
+        )
+    except RecursionError:
+        return None
+    if pos_matches and not id_matches:
+        return True
+    if id_matches and not pos_matches:
+        return False
+    return None
 
 
 def _prepare_synthesis_lines(
@@ -736,27 +867,39 @@ def _resolve_synthesis_scopes(
         closure_strictness=closure_strictness,
         non_suppressing_ctx_managers=non_suppressing_ctx_managers,
     )
-    eff_non_sup1 = pair_policy.unit1.non_suppressing_ctx_managers
-    eff_non_sup2 = pair_policy.unit2.non_suppressing_ctx_managers
-    effective_strictness = pair_policy.effective_mode
+    pair_scope_valid = scope is not None and scope_matches_closure_mode(
+        scope,
+        pair_policy.effective_mode,
+        non_suppressing_ctx_managers=sorted(
+            set(pair_policy.unit1.non_suppressing_ctx_managers)
+            & set(pair_policy.unit2.non_suppressing_ctx_managers)
+        ),
+    )
+    if scope is not None and not pair_scope_valid:
+        if should_warn_closure_event("precomputed_scope_discarded"):
+            discard_reason = (
+                f"missing scope_schema_version={SCOPE_SCHEMA_VERSION}"
+                if scope.get("scope_schema_version") != SCOPE_SCHEMA_VERSION
+                else "closure mode or allowlist mismatch"
+            )
+            logger.warning(
+                "Discarding caller-supplied precomputed scope (%s) and recomputing from source "
+                "(further occurrences suppressed for this run)",
+                discard_reason,
+            )
     has_precomputed_scopes = (
         scope1 is not None
         and scope2 is not None
-        and scope is not None
+        and pair_scope_valid
         and scope_matches_closure_mode(
             scope1,
-            effective_strictness,
-            non_suppressing_ctx_managers=eff_non_sup1,
+            pair_policy.effective_mode,
+            non_suppressing_ctx_managers=pair_policy.unit1.non_suppressing_ctx_managers,
         )
         and scope_matches_closure_mode(
             scope2,
-            effective_strictness,
-            non_suppressing_ctx_managers=eff_non_sup2,
-        )
-        and scope_matches_closure_mode(
-            scope,
-            effective_strictness,
-            non_suppressing_ctx_managers=sorted(set(eff_non_sup1) & set(eff_non_sup2)),
+            pair_policy.effective_mode,
+            non_suppressing_ctx_managers=pair_policy.unit2.non_suppressing_ctx_managers,
         )
     )
     if has_precomputed_scopes and scope1 is not None and scope2 is not None:
@@ -829,7 +972,7 @@ def _resolve_synthesis_scopes(
             tree2=resolved_tree2,
             scope1=resolved_s1,
             scope2=resolved_s2,
-            closure_strictness=effective_strictness,
+            closure_strictness=pair_policy.effective_mode,
             non_suppressing_ctx_managers=non_suppressing_ctx_managers,
         )
     if _has_blocking_synthesis_hazards(
@@ -848,7 +991,7 @@ def _resolve_synthesis_scopes(
         scope=resolved_pair,
         tree1=resolved_tree1,
         tree2=resolved_tree2,
-        effective_strictness=effective_strictness,
+        effective_strictness=pair_policy.effective_mode,
         is_sub=is_sub1,
     )
 
@@ -891,12 +1034,14 @@ def _resolve_synthesis_binding(
     is_static: bool,
     receiver_kind: Optional[str],
     repo_root: Optional[str],
+    lines1: Optional[Sequence[str]] = None,
+    lines2: Optional[Sequence[str]] = None,
 ) -> Optional[_ResolvedSynthesisBinding]:
     """Validates pair semantic compatibility and resolves method/module binding + inputs."""
     scope1, scope2, scope = scopes.scope1, scopes.scope2, scopes.scope
     enc1, enc2 = u1.get("enclosing_class"), u2.get("enclosing_class")
-    f1 = normalize_path_string(unit_file_str(u1))
-    f2 = normalize_path_string(unit_file_str(u2))
+    f1 = normalize_path_string(unit_file_str(u1), strip_anchor=False)
+    f2 = normalize_path_string(unit_file_str(u2), strip_anchor=False)
     enc1_start = u1.get("enclosing_class_start")
     enc2_start = u2.get("enclosing_class_start")
     same_file = _is_same_file_path(f1, f2, repo_root=repo_root)
@@ -986,6 +1131,17 @@ def _resolve_synthesis_binding(
         inputs2 = _prune_unshared_receivers(
             inputs2, u2, u1, scope2, scope1, repo_root=repo_root
         )
+    resolved_pos_map = _resolve_pair_input_mapping(
+        u1,
+        u2,
+        inputs,
+        inputs2,
+        lines1=lines1,
+        lines2=lines2,
+        repo_root=repo_root,
+    )
+    if resolved_pos_map is None:
+        return None
     resolved_indent = "    " if (effective_binding == "method" and not indent) else indent
     return _ResolvedSynthesisBinding(
         effective_binding=effective_binding,
@@ -994,6 +1150,7 @@ def _resolve_synthesis_binding(
         indent=resolved_indent,
         inputs=inputs,
         inputs2=inputs2,
+        positional_input_map=resolved_pos_map,
     )
 
 
@@ -1091,15 +1248,7 @@ def _normalize_synthesis_body_lines(
     if prefix_stmts:
         lines = prefix_stmts + lines
 
-    has_trailing_return = any(
-        ln.strip() == "return"
-        or (
-            ln.strip().startswith("return")
-            and len(ln.strip()) > 6
-            and ln.strip()[6] in (" ", "\t", "(", "#")
-        )
-        for ln in lines[-3:]
-    )
+    has_trailing_return = lines_end_with_unconditional_return(lines)
     final_outputs = list(helper_outputs)
     if is_expr_unit:
         if not has_trailing_return:
@@ -1353,6 +1502,8 @@ def synthesize_shared_helper_code(
         is_static=is_static,
         receiver_kind=receiver_kind,
         repo_root=repo_root,
+        lines1=prep.orig_lines1,
+        lines2=prep.orig_lines2,
     )
     if binding is None:
         return ""
@@ -1384,7 +1535,7 @@ def synthesize_shared_helper_code(
         type_merge_strategy=type_merge_strategy,
         inputs2=binding.inputs2 if len(binding.inputs2) == len(binding.inputs) else None,
         receiver_param=rec_param,
-        positional_target_map=prep.is_expr_unit,
+        positional_target_map=prep.is_expr_unit or binding.positional_input_map,
     )
     resolved_ret = _merge_types(
         scopes.scope1.get("return_type"),

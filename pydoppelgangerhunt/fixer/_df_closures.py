@@ -312,6 +312,8 @@ def _extract_single_node_local_names(
     include_nonlocals: bool = True,
     include_self_name: bool = True,
     include_bare_annotations: Optional[bool] = None,
+    ignore_stdlib_builtin_imports: bool = True,
+    include_type_params: bool = True,
 ) -> Set[str]:
     """Extracts parameters and locally assigned/imported/defined symbols in scope_node."""
     names: Set[str] = set()
@@ -324,7 +326,8 @@ def _extract_single_node_local_names(
     ):
         names.add(node_name)
 
-    names.update(_extract_node_type_param_names(scope_node))
+    if include_type_params:
+        names.update(_extract_node_type_param_names(scope_node))
 
     node_args = getattr(scope_node, "args", None)
     if isinstance(node_args, ast.arguments):
@@ -339,6 +342,7 @@ def _extract_single_node_local_names(
                     names.add(t_node.id)
         return names
 
+    is_fn_like_scope = not isinstance(scope_node, (ast.ClassDef, ast.Module))
     body = getattr(scope_node, "body", [])
     stack: List[ast.AST] = (
         list(body) if isinstance(body, list)
@@ -354,6 +358,8 @@ def _extract_single_node_local_names(
         if isinstance(curr, _COMPREHENSION_TYPES):
             if not isinstance(scope_node, ast.ClassDef):
                 names.update(_extract_comprehension_walrus_names(curr))
+            elif curr.generators:
+                stack.append(curr.generators[0].iter)
             continue
         if isinstance(curr, _INNER_SCOPE_TYPES):
             stack.extend(iter_nested_scope_header_nodes(curr))
@@ -364,18 +370,25 @@ def _extract_single_node_local_names(
                 stack.append(curr.value)
                 stack.append(curr.target)
             elif (
-                include_bare_annotations
-                if include_bare_annotations is not None
-                else not isinstance(scope_node, (ast.ClassDef, ast.Module))
-            ) and isinstance(curr.target, ast.Name):
+                (
+                    include_bare_annotations
+                    if include_bare_annotations is not None
+                    else is_fn_like_scope
+                )
+                and isinstance(curr.target, ast.Name)
+                and bool(getattr(curr, "simple", 1))
+            ):
                 names.add(curr.target.id)
             elif not isinstance(curr.target, ast.Name):
                 stack.append(curr.target)
             continue
-        if isinstance(curr, ast.Name) and isinstance(curr.ctx, ast.Store):
+        if isinstance(curr, ast.Name) and (
+            isinstance(curr.ctx, ast.Store)
+            or (is_fn_like_scope and isinstance(curr.ctx, ast.Del))
+        ):
             names.add(curr.id)
         elif isinstance(curr, ast.Import):
-            skip_builtins = any(
+            skip_builtins = ignore_stdlib_builtin_imports and any(
                 alias.name == "builtins" and alias.asname in (None, "builtins")
                 for alias in curr.names
             )
@@ -385,7 +398,11 @@ def _extract_single_node_local_names(
                 names.add(bound)
             continue
         elif isinstance(curr, ast.ImportFrom):
-            if curr.module in ("builtins", "__builtins__"):
+            if (
+                ignore_stdlib_builtin_imports
+                and getattr(curr, "level", 0) == 0
+                and curr.module in ("builtins", "__builtins__")
+            ):
                 for alias in curr.names:
                     if alias.asname and alias.asname != alias.name:
                         names.add(alias.asname)
@@ -429,6 +446,7 @@ def _extract_strict_fn_local_names(scope_node: ast.AST) -> Set[str]:
         include_nonlocals=False,
         include_self_name=False,
         include_bare_annotations=True,
+        ignore_stdlib_builtin_imports=False,
     )
 
 
@@ -759,7 +777,10 @@ def _node_has_star_import_uncached(root: ast.AST) -> bool:
     """Checks whether an AST subtree contains a non-builtin wildcard star import."""
     return any(
         isinstance(node, ast.ImportFrom)
-        and node.module not in ("builtins", "__builtins__")
+        and not (
+            getattr(node, "level", 0) == 0
+            and node.module in ("builtins", "__builtins__")
+        )
         and any(alias.name == "*" for alias in node.names)
         for node in ast.walk(root)
     )
@@ -927,10 +948,15 @@ class _ExprClosureCollector(_BaseScopeVisitor):
         self._record_closure_node(node, include_header=False)
 
     def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+        eff_shadowed = (
+            self.active_shadowed.union(*self._comp_targets)
+            if self._comp_targets
+            else self.active_shadowed
+        )
         if _is_eagerly_consumed_genexp(
             node,
             self._parent_map,
-            self.active_shadowed,
+            eff_shadowed,
             has_star_import=self._has_star_import,
         ):
             self._visit_comprehension(node)
@@ -1045,17 +1071,11 @@ def _walk_scope_closure_stmts(
             eff_shadowed,
         )
 
-        # Intentional precision trade-off: treat ExceptHandler.name and match_case
-        # pattern bindings as locally bound inside their respective blocks so closures
-        # referencing them are not misreported as capturing prior outer variables.
+        # Neither ExceptHandler.name nor match_case bindings create a nested lexical scope:
+        # they live in the enclosing function's cell table, so keep cur_bound unchanged.
         # Push lowered clauses in reverse traversal order so DFS source order is preserved.
         pending_children: List[Tuple[ast.AST, AbstractSet[str], AbstractSet[str]]] = []
         for clause in _lower_compound_clauses(stmt):
-            clause_bound = (
-                cur_bound | frozenset(clause.bound_names)
-                if clause.bound_names
-                else cur_bound
-            )
             if clause.kind == "case":
                 if clause.pattern is not None:
                     _record_exprs(
@@ -1066,11 +1086,11 @@ def _walk_scope_closure_stmts(
                         (clause.guard_or_header,),
                         stmt_start,
                         stmt_col,
-                        clause_bound,
+                        cur_bound,
                         eff_shadowed,
                     )
             for sub_s in clause.body:
-                pending_children.append((sub_s, clause_bound, cur_cls_shadowed))
+                pending_children.append((sub_s, cur_bound, cur_cls_shadowed))
 
         if pending_children:
             work.extend(reversed(pending_children))
@@ -1561,12 +1581,44 @@ def _has_escaped_intra_unit_global_declarations(
         u_stack: List[ast.AST] = list(body)
         while u_stack:
             u_curr = u_stack.pop()
-            if isinstance(u_curr, _INNER_SCOPE_TYPES):
-                continue
-            if _is_ast_node_within_unit_bounds(
+            in_unit = _is_ast_node_within_unit_bounds(
                 u_curr, u_start, u_end, u_end_col=u_end_col, u_start_col=u_start_col
-            ) and isinstance(u_curr, ast.Name) and isinstance(u_curr.ctx, (ast.Store, ast.Del)):
-                if u_curr.id in shared_globals:
+            )
+            if isinstance(u_curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if in_unit and u_curr.name in shared_globals:
+                    return True
+                u_stack.extend(iter_nested_scope_header_nodes(u_curr))
+                continue
+            if isinstance(u_curr, _COMPREHENSION_TYPES):
+                if in_unit and (
+                    _extract_comprehension_walrus_names(u_curr) & shared_globals
+                ):
+                    return True
+                if u_curr.generators:
+                    u_stack.append(u_curr.generators[0].iter)
+                continue
+            if isinstance(u_curr, ast.Lambda):
+                u_stack.extend(iter_nested_scope_header_nodes(u_curr))
+                continue
+            if in_unit:
+                if (
+                    isinstance(u_curr, ast.Name)
+                    and isinstance(u_curr.ctx, (ast.Store, ast.Del))
+                    and u_curr.id in shared_globals
+                ):
+                    return True
+                if isinstance(u_curr, (ast.Import, ast.ImportFrom)) and (
+                    set(_extract_import_bound_names(u_curr)) & shared_globals
+                ):
+                    return True
+                if (
+                    isinstance(u_curr, ast.ExceptHandler)
+                    and isinstance(u_curr.name, str)
+                    and u_curr.name in shared_globals
+                ):
+                    return True
+                bound_sym = _extract_type_alias_or_pattern_name(u_curr)
+                if bound_sym is not None and bound_sym in shared_globals:
                     return True
             u_stack.extend(ast.iter_child_nodes(u_curr))
     intra_globals -= outer_globals

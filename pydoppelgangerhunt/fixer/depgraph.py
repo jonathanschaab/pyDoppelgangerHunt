@@ -52,20 +52,34 @@ def _rejected_outside_root_path(root: Path) -> Path:
 
 
 def _has_symlink_component(path: Path, root: Optional[Path] = None) -> bool:
-    """Checks whether a path or any ancestor component below root is a symbolic link."""
+    """Checks whether a path or any component below root is a symbolic link."""
     try:
         if path.is_symlink():
             return True
         if root is not None:
             resolved_root = _resolve_root_path(root)
-            check_path = path if path.is_absolute() else (resolved_root / path)
-            if check_path.is_symlink():
-                return True
-            for parent in check_path.parents:
+            rel_part: Optional[Path] = None
+            if not path.is_absolute():
+                rel_part = path
+            else:
+                for base in (resolved_root, root):
+                    try:
+                        rel_part = path.relative_to(base)
+                        break
+                    except ValueError:
+                        continue
+            if rel_part is not None:
+                cur = resolved_root
+                for part in rel_part.parts:
+                    cur = cur / part
+                    if cur.is_symlink():
+                        return True
+                return False
+            for parent in path.parents:
+                if parent in (resolved_root, root):
+                    break
                 if parent.is_symlink():
                     return True
-                if parent == resolved_root:
-                    break
         return False
     except (OSError, RuntimeError, ValueError):
         return True
@@ -906,7 +920,8 @@ class ModuleDependencyGraph:
             ignored = {
                 (u, v)
                 for (u, v) in self._ancestor_edges
-                if v == from_canon or from_canon.startswith(f"{v}.")
+                if (u == to_canon or to_canon.startswith(f"{u}."))
+                and (v == from_canon or from_canon.startswith(f"{v}."))
             }
 
         existing_path = self.find_cycle_path(

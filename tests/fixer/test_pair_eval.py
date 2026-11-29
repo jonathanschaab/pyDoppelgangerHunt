@@ -17,7 +17,7 @@ from pydoppelgangerhunt.reporters import synthesize_refactoring_suggestion
 
 
 @pytest.mark.parametrize(
-    ("s1_patch", "s2_patch", "is_same_file", "allow_u2_ph", "stage", "expected_reason"),
+    ("s1_patch", "s2_patch", "is_same_file", "allow_u2_ph", "stage", "expected_reason", "expected_detail"),
     [
         pytest.param(
             {"control_flow_hazards": ["unavailable_source_placeholder"]},
@@ -26,6 +26,7 @@ from pydoppelgangerhunt.reporters import synthesize_refactoring_suggestion
             True,
             "terminal",
             "unavailable source placeholder",
+            None,
             id="u1_placeholder_always_blocked",
         ),
         pytest.param(
@@ -35,7 +36,18 @@ from pydoppelgangerhunt.reporters import synthesize_refactoring_suggestion
             True,
             "terminal",
             None,
+            None,
             id="u2_placeholder_allowed_when_permitted",
+        ),
+        pytest.param(
+            {},
+            {"control_flow_hazards": ["unavailable_source_placeholder"]},
+            True,
+            False,
+            "terminal",
+            "unavailable source placeholder",
+            None,
+            id="u2_placeholder_blocked_when_disallowed",
         ),
         pytest.param(
             {"control_flow_hazards": ["stale_source_code"]},
@@ -44,6 +56,7 @@ from pydoppelgangerhunt.reporters import synthesize_refactoring_suggestion
             False,
             "terminal",
             "stale source code",
+            None,
             id="stale_source_code_blocked",
         ),
         pytest.param(
@@ -53,6 +66,7 @@ from pydoppelgangerhunt.reporters import synthesize_refactoring_suggestion
             False,
             "compatibility",
             "mismatched async state",
+            None,
             id="async_mismatch_blocked",
         ),
         pytest.param(
@@ -62,6 +76,7 @@ from pydoppelgangerhunt.reporters import synthesize_refactoring_suggestion
             False,
             "compatibility",
             "cross-file global variables",
+            None,
             id="cross_file_globals_blocked",
         ),
         pytest.param(
@@ -71,6 +86,7 @@ from pydoppelgangerhunt.reporters import synthesize_refactoring_suggestion
             False,
             "post_compat",
             "severed closure cell",
+            "late mutation",
             id="severed_closure_cell_with_detail",
         ),
     ],
@@ -82,6 +98,7 @@ def test_check_pair_core_hazards_stages(
     allow_u2_ph: bool,
     stage: str,
     expected_reason: str | None,
+    expected_detail: str | None,
 ) -> None:
     """Verifies check_pair_core_hazards enforces shared blocking hazards across stages."""
     base: Dict[str, Any] = {
@@ -100,6 +117,11 @@ def test_check_pair_core_hazards_stages(
         check_stage=stage,
     )
     assert res.skip_reason == expected_reason
+    if expected_detail is None:
+        assert res.detail is None
+    else:
+        assert res.detail is not None
+        assert expected_detail in res.detail
 
 
 def test_preview_and_patch_share_pair_scope_evaluation_parity(tmp_path: Path) -> None:

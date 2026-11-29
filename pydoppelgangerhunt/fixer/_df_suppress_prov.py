@@ -290,6 +290,7 @@ class _SuppressProvenance:
     exit_patch_targets: frozenset[str] = frozenset()
     has_exit_patch: bool = False
     rebound_factory_targets: frozenset[Tuple[Optional[str], Optional[str]]] = frozenset()
+    wildcard_aliases: frozenset[Tuple[str, str]] = frozenset()
 
     @property
     def suppress_names(self) -> frozenset[str]:
@@ -323,6 +324,7 @@ class _SuppressProvenance:
                     (t or "", a or "") for t, a in self.rebound_factory_targets
                 )
             ),
+            tuple(sorted(self.wildcard_aliases)),
         )
 
     def __bool__(self) -> bool:
@@ -337,8 +339,10 @@ class _SuppressProvenance:
             or self.non_suppressor_instances
             or self.suspicious_aliases
             or self.cross_scope_mutated
+            or self.exit_patch_targets
             or self.has_exit_patch
             or self.rebound_factory_targets
+            or self.wildcard_aliases
         )
 
     def module_aliases_for(self, mod_name: str) -> Set[str]:
@@ -383,6 +387,7 @@ class _SuppressProvenance:
         new_susp = self.suspicious_aliases - {name}
         new_mods = frozenset(pair for pair in self.stdlib_modules if pair[0] != name)
         new_imps = frozenset(pair for pair in self.imported_symbols if pair[0] != name)
+        new_wc = frozenset(pair for pair in self.wildcard_aliases if pair[0] != name)
         new_shadow = (
             (self.shadowed_builtins | {name})
             if (mark_shadow and name in _SHADOWABLE_BUILTIN_CTX_NAMES)
@@ -413,6 +418,7 @@ class _SuppressProvenance:
             and new_susp == self.suspicious_aliases
             and new_mods == self.stdlib_modules
             and new_imps == self.imported_symbols
+            and new_wc == self.wildcard_aliases
             and new_shadow == self.shadowed_builtins
             and new_shadow_names == self.shadowed_names
             and new_cs_mut == self.cross_scope_mutated
@@ -433,6 +439,7 @@ class _SuppressProvenance:
             cross_scope_mutated=new_cs_mut,
             cross_scope_suppressors=new_cs_sup,
             cross_scope_suspicious=new_cs_susp,
+            wildcard_aliases=new_wc,
         )
 
     def _bind_provenance_entry(
@@ -446,6 +453,7 @@ class _SuppressProvenance:
         is_suspicious_alias: bool = False,
         stdlib_mod: Optional[str] = None,
         imported_qualname: Optional[str] = None,
+        wildcard_pattern: Optional[str] = None,
     ) -> _SuppressProvenance:
         """Clears prior bindings for name and optionally records a new provenance entry."""
         if not is_suppressor and (
@@ -512,6 +520,11 @@ class _SuppressProvenance:
                 if is_suspicious_alias
                 else cleared.suspicious_aliases
             ),
+            wildcard_aliases=(
+                cleared.wildcard_aliases | {(name, wildcard_pattern)}
+                if (allow_positive and has_pos_binding and wildcard_pattern)
+                else cleared.wildcard_aliases
+            ),
         )
 
     def with_suppressor(
@@ -550,6 +563,7 @@ class _SuppressProvenance:
         *,
         allow_positive: bool = True,
         imported_qualname: Optional[str] = None,
+        wildcard_pattern: Optional[str] = None,
     ) -> _SuppressProvenance:
         """Returns provenance after binding name to a proven non-suppressing context manager factory."""
         return self._bind_provenance_entry(
@@ -557,6 +571,7 @@ class _SuppressProvenance:
             allow_positive=allow_positive,
             is_non_suppressor=True,
             imported_qualname=imported_qualname,
+            wildcard_pattern=wildcard_pattern,
         )
 
     def with_non_suppressor_instance(
@@ -565,6 +580,7 @@ class _SuppressProvenance:
         *,
         allow_positive: bool = True,
         imported_qualname: Optional[str] = None,
+        wildcard_pattern: Optional[str] = None,
     ) -> _SuppressProvenance:
         """Returns provenance after binding name to a proven non-suppressing context manager instance."""
         return self._bind_provenance_entry(
@@ -572,6 +588,7 @@ class _SuppressProvenance:
             allow_positive=allow_positive,
             is_non_suppressor_instance=True,
             imported_qualname=imported_qualname,
+            wildcard_pattern=wildcard_pattern,
         )
 
     def with_stdlib_module(
@@ -612,6 +629,9 @@ class _SuppressProvenance:
             ),
             shadowed_names=self.shadowed_names | valid,
             non_suppressor_instances=self.non_suppressor_instances - valid,
+            wildcard_aliases=frozenset(
+                pair for pair in self.wildcard_aliases if pair[0] not in valid
+            ),
         )
 
     def _positive_binding_names(self) -> frozenset[str]:
@@ -634,6 +654,7 @@ class _SuppressProvenance:
             non_suppressor_instances=frozenset(),
             stdlib_modules=frozenset(),
             imported_symbols=frozenset(),
+            wildcard_aliases=frozenset(),
             suspicious_aliases=self.suspicious_aliases | prior_positive_names,
             has_star_import=True,
         )
@@ -740,6 +761,9 @@ class _SuppressProvenance:
                 (self.suspicious_aliases - frozenset(suppressor_targets))
                 | frozenset(suspicious_targets)
             ),
+            wildcard_aliases=frozenset(
+                pair for pair in self.wildcard_aliases if pair[0] not in cleared_pos
+            ),
         )
 
     def apply_cross_scope_invalidation(self) -> _SuppressProvenance:
@@ -806,6 +830,9 @@ class _SuppressProvenance:
             has_exit_patch=self.has_exit_patch or branch_prov.has_exit_patch,
             rebound_factory_targets=(
                 self.rebound_factory_targets | branch_prov.rebound_factory_targets
+            ),
+            wildcard_aliases=(
+                self.wildcard_aliases | branch_prov.wildcard_aliases
             ),
         )
 
@@ -941,7 +968,6 @@ def _has_rebound_imported_factory(
             eff_untargeted = include_untargeted and qual not in (
                 "builtins.open",
                 "__builtins__.open",
-                "io.open",
             )
             mod_targets = (
                 {qual} if not imp_mod.strip(".") else prov.module_aliases_for(imp_mod)

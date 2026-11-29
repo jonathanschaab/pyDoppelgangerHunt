@@ -74,8 +74,8 @@ class UnitSchema(TypedDict, total=False):
             ``"compound_block"``, ``"sliding_window"``, ``"clause_branch"``,
             ``"comprehension"``, ``"complex_expr"``, ``"class"``, ``"data_table"``).
         type: Legacy alias for ``kind`` in report payloads.
-        start: 1-based inclusive start line number (or ``"line:col"`` string).
-        end: 1-based inclusive end line number (or ``"line:col"`` string).
+        start: 1-based inclusive start line number (positive integer).
+        end: 1-based inclusive end line number (positive integer).
         lineno: Alias for ``start`` on AST-derived unit payloads.
         end_lineno: Alias for ``end`` on AST-derived unit payloads.
         start_col: 0-based UTF-8 byte start column offset on ``start`` line.
@@ -548,36 +548,53 @@ def is_valid_unit_coordinates(u: Any, strict: bool = False) -> bool:
     """
     if not isinstance(u, dict):
         return False
-    if "start" not in u or u.get("start") is None:
+    has_start = any(u.get(k) is not None for k in _START_LINE_KEYS)
+    has_end = any(u.get(k) is not None for k in _END_LINE_KEYS)
+    if not has_start:
         return False
-    if strict and ("end" not in u or u.get("end") is None):
+    if strict and not has_end:
         return False
     try:
-        start_val = parse_unit_coord(u, "start", default=None, strict=strict)
+        def _parse_and_validate_coord(
+            keys: Tuple[str, ...], *, min_val: int, require_agreement: bool
+        ) -> Optional[int]:
+            first_val: Optional[int] = None
+            for key in keys:
+                if u.get(key) is not None:
+                    val = parse_unit_coord(u, key, default=None, strict=strict)
+                    if val is None or val < min_val:
+                        raise ValueError
+                    if first_val is None:
+                        first_val = val
+                    elif require_agreement and val != first_val:
+                        raise ValueError
+            return first_val
+
+        start_val = _parse_and_validate_coord(
+            _START_LINE_KEYS, min_val=1, require_agreement=True
+        )
         if start_val is None or start_val <= 0:
             return False
 
-        end_val: Optional[int] = None
-        if "end" in u and u.get("end") is not None:
-            end_val = parse_unit_coord(u, "end", default=None, strict=strict)
+        end_val = (
+            _parse_and_validate_coord(
+                _END_LINE_KEYS, min_val=1, require_agreement=True
+            )
+            if has_end
+            else None
+        )
+        if has_end:
             if end_val is None or end_val <= 0 or end_val < start_val:
                 return False
         elif strict:
             return False
 
-        def _parse_and_validate_cols(keys: Tuple[str, ...]) -> Optional[int]:
-            first_val: Optional[int] = None
-            for key in keys:
-                if u.get(key) is not None:
-                    c_val = parse_unit_coord(u, key, default=None, strict=strict)
-                    if c_val is None or c_val < 0:
-                        raise ValueError
-                    if first_val is None:
-                        first_val = c_val
-            return first_val
-
-        start_col = _parse_and_validate_cols(_START_COL_KEYS)
-        end_col = _parse_and_validate_cols(_END_COL_KEYS)
+        start_col = _parse_and_validate_coord(
+            _START_COL_KEYS, min_val=0, require_agreement=False
+        )
+        end_col = _parse_and_validate_coord(
+            _END_COL_KEYS, min_val=0, require_agreement=False
+        )
 
         effective_end = end_val if end_val is not None else start_val
         if (

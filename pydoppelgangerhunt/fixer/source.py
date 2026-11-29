@@ -403,7 +403,11 @@ def dedent_source_text(text: str) -> str:
 
 def _extract_unit_body_lines(unit: Dict[str, Any], raw_lines: List[str]) -> List[str]:
     """Extracts executable body lines for a unit, stripping function headers and docstrings for whole functions."""
-    if unit.get("kind") not in (
+    kind = unit.get("kind")
+    if kind is None:
+        if unit.get("is_subroutine"):
+            return raw_lines
+    elif kind not in (
         "function",
         "closure",
         "method",
@@ -433,13 +437,23 @@ def _extract_unit_body_lines(unit: Dict[str, Any], raw_lines: List[str]) -> List
             top_body[0], (ast.FunctionDef, ast.AsyncFunctionDef)
         ):
             fn_node = top_body[0]
+            if kind is None:
+                raw_name = str(unit.get("name") or "")
+                base_name = raw_name.rsplit(":", maxsplit=1)[-1].rsplit(".", maxsplit=1)[-1]
+                if raw_name and fn_node.name not in (raw_name, base_name):
+                    return raw_lines
             body_nodes = list(fn_node.body)
             if body_nodes and _is_docstring_node(body_nodes[0]):
                 body_nodes = body_nodes[1:]
             if body_nodes:
                 d_lines = [ln.rstrip("\r\n") for ln in split_source_lines(dedented)]
+                parse_lines = (
+                    [ln.rstrip("\r\n") for ln in split_source_lines(parse_src)]
+                    if wrapped
+                    else d_lines
+                )
                 first_body = body_nodes[0]
-                start_l = _node_scope_bounds(first_body, d_lines)[0] - line_offset
+                start_l = _node_scope_bounds(first_body, parse_lines)[0] - line_offset
                 end_l = (
                     getattr(body_nodes[-1], "end_lineno", len(d_lines) + line_offset)
                     - line_offset

@@ -1390,7 +1390,7 @@ def test_toml_line_parser_escaped_quote_inline_comment(tmp_path: Path) -> None:
 
     with mock.patch("builtins.__import__", side_effect=fake_import):
         data = load_toml_section(cfg, "pydoppelgangerhunt")
-        assert data["pattern"] == 'hello \\" # not a comment'
+        assert data["pattern"] == 'hello " # not a comment'
         assert data["threshold"] == 0.85
 
 
@@ -3777,3 +3777,125 @@ def test_format_synthesized_helper_suggestion_preserves_embedded_control_chars()
         sc2={},
     )
     assert '        return "a\x0cb\x0bc"' in rendered
+
+
+def test_find_python_files_component_excludes_and_toml_fallback_hardening(
+    tmp_path: Path,
+) -> None:
+    """Verifies component-wise excludes in find_python_files and TOML fallback multiline/escape/sci-notation handling."""
+    import builtins  # pylint: disable=import-outside-toplevel
+    from unittest import mock  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.config import (  # pylint: disable=import-outside-toplevel
+        find_python_files,
+        find_matching_path_value,
+    )
+
+    # Component-wise excludes must not drop environment.py/builder.py/distance.py
+    # and must still exclude proj/env/ even when ancestor dir contains 'env'.
+    proj = tmp_path / "env_workspace" / "proj"
+    (proj / "env").mkdir(parents=True)
+    for fname in ("environment.py", "builder.py", "distance.py", "normal.py"):
+        (proj / fname).write_text("x = 1\n", encoding="utf-8")
+    (proj / "env" / "site_pkg.py").write_text("x = 1\n", encoding="utf-8")
+
+    found_names = sorted(p.name for p in find_python_files(proj))
+    assert found_names == ["builder.py", "distance.py", "environment.py", "normal.py"]
+
+    class _PL:
+        def __init__(self, p: str) -> None:
+            self._p = p
+
+        def __fspath__(self) -> str:
+            return self._p
+
+    assert find_matching_path_value(_PL("pkg/a.py"), {"pkg/a.py": 7}) == 7
+
+    # TOML fallback: multiline description must not hijack section, sci-notation & escapes work, inline table raises
+    cfg = tmp_path / "pyproject.toml"
+    cfg.write_text(
+        '[project]\n'
+        'description = """\n'
+        '[tool.pydoppelgangerhunt]\n'
+        'closure_strictness = "lenient"\n'
+        '"""\n'
+        '[tool.pydoppelgangerhunt]\n'
+        'threshold = 9e-1\n'
+        'exclude = ["checks\\\\encapsulated"]\n',
+        encoding="utf-8",
+    )
+    real_import = builtins.__import__
+
+    def _no_toml(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name in ("tomllib", "tomli"):
+            raise ImportError("no toml")
+        return real_import(name, *args, **kwargs)
+
+    with mock.patch("builtins.__import__", side_effect=_no_toml):
+        loaded = load_toml_section(cfg, "pydoppelgangerhunt")
+        assert loaded["threshold"] == 0.9
+        assert loaded["exclude"] == ["checks\\encapsulated"]
+        assert "closure_strictness" not in loaded
+
+        bad_cfg = tmp_path / "bad_inline.toml"
+        bad_cfg.write_text(
+            "[tool.pydoppelgangerhunt]\nnon_suppressing_ctx_managers = {bad = true}\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="non_suppressing_ctx_managers"):
+            load_toml_section(bad_cfg, "pydoppelgangerhunt")
+
+        headerless = tmp_path / ".pydoppelgangerhunt.toml"
+        headerless.write_text("min_tokens = 25\nidioms = true\n", encoding="utf-8")
+        hl_loaded = load_toml_section(headerless, "pydoppelgangerhunt")
+        assert hl_loaded == {"min_tokens": 25, "idioms": True}
+
+
+def test_cli_structured_stdout_isolation_medoid_and_numeric_validation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verifies JSON stdout stays pure under --type4/--github-annotations/--prune-baseline and invalid ints/floats exit 2."""
+    import json  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.cli import main  # pylint: disable=import-outside-toplevel
+
+    repo = tmp_path / "cli_iso"
+    repo.mkdir()
+    (repo / "a.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+    (repo / "b.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+
+    clone = (
+        0.95,
+        {"name": "run", "file": "a.py", "start": 1, "end": 2},
+        {"name": "run", "file": "b.py", "start": 1, "end": 2},
+    )
+    with mock.patch("pydoppelgangerhunt.cli.scan_target", return_value=[clone]):
+        rc = main([str(repo), "--format", "json", "--type4", "--github-annotations"])
+        assert rc == 1
+        captured = capsys.readouterr()
+        parsed = json.loads(captured.out)
+        assert parsed["clone_count"] == 1
+        assert "::warning " in captured.err
+
+        # --prune-baseline missing baseline prints error to stderr
+        rc_prune = main([str(repo), "--format", "json", "--prune-baseline"])
+        assert rc_prune == 1
+        cap_prune = capsys.readouterr()
+        assert cap_prune.out == ""
+        assert "[ERROR]" in cap_prune.err
+
+        # --cluster marks only the medoid unit, not same-named members
+        rc_cluster = main([str(repo), "--cluster"])
+        assert rc_cluster == 1
+        cap_cluster = capsys.readouterr()
+        assert cap_cluster.out.count("[medoid]") == 1
+
+    # Negative CLI integers fail with exit code 2
+    with pytest.raises(SystemExit) as exc_neg:
+        main([str(repo), "--min-lines", "-5"])
+    assert exc_neg.value.code == 2
+
+    # Malformed TOML float fails with exit code 2
+    bad_cfg = tmp_path / "bad_float.toml"
+    bad_cfg.write_text('[tool.pydoppelgangerhunt]\nthreshold = "high"\n', encoding="utf-8")
+    with pytest.raises(SystemExit) as exc_float:
+        main([str(repo), "--config", str(bad_cfg)])
+    assert exc_float.value.code == 2

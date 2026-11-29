@@ -844,8 +844,10 @@ def test_windows_path_case_insensitivity_and_unicode_resilience(tmp_path: Any, m
     assert val_rel == 42
     assert find_matching_path_value("experiments/run#1.ipynb#cell_3", {"experiments/run#1.ipynb": 100}) == 100
 
-    # 3. _is_same_file_path using boundary matching
-    assert _is_same_file_path("./Sub/Module.ipynb#cell1", "sub/module.ipynb")
+    # 3. _is_same_file_path using boundary matching and notebook cell anchor equality
+    assert _is_same_file_path("./Sub/Module.ipynb#cell1", "sub/module.ipynb#cell_1")
+    assert not _is_same_file_path("./Sub/Module.ipynb#cell1", "sub/module.ipynb#cell_2")
+    assert not _is_same_file_path("./Sub/Module.ipynb#cell1", "sub/module.ipynb")
     assert _is_same_file_path("C:/Repo/Sub/Module.py", "sub/module.py")
 
     # 4. UnicodeDecodeError resilience across file reading

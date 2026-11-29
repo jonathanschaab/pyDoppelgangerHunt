@@ -221,3 +221,34 @@ exclude = ["venv", "build#dir", ".git"] # Exclude patterns
     assert stats["dloc"] == 0
     assert stats["dry_score"] == 100.0
     assert "script.py" in stats["package_sloc"]
+
+
+def test_read_coverage_data_handles_real_numbits_schema_pathlike_and_hash_dir(
+    tmp_path: Path,
+) -> None:
+    """Verifies coverage.py numbits schema decoding, PathLike inputs, and '#' paths in SQLite URI mode."""
+    import sqlite3  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.coverage import read_coverage_data  # pylint: disable=import-outside-toplevel
+
+    hash_dir = tmp_path / "run#1"
+    hash_dir.mkdir()
+    db_file = hash_dir / "real.coverage"
+    conn = sqlite3.connect(str(db_file))
+    conn.execute("CREATE TABLE file (id INTEGER PRIMARY KEY, path TEXT)")
+    conn.execute("CREATE TABLE line_bits (file_id INTEGER, context_id INTEGER, numbits BLOB)")
+    conn.execute("INSERT INTO file VALUES (1, 'app.py')")
+    # coverage.py numbits: lines {1, 2, 3} -> bits 1, 2, 3 set -> 0b00001110 == b"\x0e"
+    conn.execute("INSERT INTO line_bits VALUES (1, 1, ?)", (b"\x0e",))
+    conn.commit()
+    conn.close()
+
+    cov = read_coverage_data(db_file)
+    assert cov == {"app.py": {1, 2, 3}}
+
+    xml_file = hash_dir / "COVERAGE.XML"
+    xml_file.write_text(
+        '<coverage><packages><package><classes><class filename="mod.py">'
+        '<lines><line number="5" hits="1"/></lines></class></classes></package></packages></coverage>',
+        encoding="utf-8",
+    )
+    assert read_coverage_data(xml_file) == {"mod.py": {5}}

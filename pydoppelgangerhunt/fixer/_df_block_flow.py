@@ -38,6 +38,7 @@ from pydoppelgangerhunt.fixer._df_cfg import (
     _apply_with_exit_invalidation,
     _extract_store_names_in_node,
     _extract_type_alias_name,
+    _iter_target_leaves,
     _lower_compound_clauses,
     _merge_surviving_branches,
     _run_match_cfg,
@@ -79,7 +80,10 @@ from pydoppelgangerhunt.fixer._df_with_rules import (
     _extract_shallow_deleted_names,
     _walrus_assignment_in_expr,
 )
-from pydoppelgangerhunt.parser import iter_nested_scope_header_nodes
+from pydoppelgangerhunt.parser import (
+    iter_func_def_annotation_nodes,
+    iter_nested_scope_header_nodes,
+)
 
 
 def _demote_deletions_to_conditional(
@@ -1333,7 +1337,15 @@ def _analyze_try_stmt_assignment(
     else:
         local_prov = h_res.post_try_prov
 
-    return _StmtFlowResult(f_term or h_res.pre_finally_term, local_prov, try_mid_prov)
+    f_suppresses_via_loop_jump = False
+    if f_body and not ctx.loop_control_terminates:
+        f_exits = _scan_stmts_shallow_exits(f_body)
+        f_suppresses_via_loop_jump = f_exits.has_break or f_exits.has_continue
+    return _StmtFlowResult(
+        f_term or (h_res.pre_finally_term and not f_suppresses_via_loop_jump),
+        local_prov,
+        try_mid_prov,
+    )
 
 
 def _analyze_match_stmt_assignment(
@@ -1483,6 +1495,7 @@ def _merge_loop_carried_suppress_provenance(
     *,
     strict_with_suppression: bool = False,
     extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
+    recheck_test: Optional[ast.AST] = None,
     _depth: int = 0,
 ) -> _SuppressProvenance:
     """Conservatively merges loop-body provenance hazards back into loop-entry provenance via bounded fixed point."""
@@ -1497,7 +1510,9 @@ def _merge_loop_carried_suppress_provenance(
     with (
         collect_heuristic_ctx_managers(isolate=True)
     ), collect_wildcard_ctx_managers(isolate=True):
-        loop_fixed, _ = _run_loop_body_prov_fixpoint(body_stmts, entry_prov, loop_ctx)
+        loop_fixed, _ = _run_loop_body_prov_fixpoint(
+            body_stmts, entry_prov, loop_ctx, recheck_test=recheck_test
+        )
     return loop_fixed
 
 
@@ -1513,6 +1528,7 @@ def _analyze_loop_stmt_assignment(
     local_prov: _SuppressProvenance,
     *,
     body_prov: Optional[_SuppressProvenance] = None,
+    recheck_test: Optional[ast.AST] = None,
     ctx: _TryFlowContext,
 ) -> _StmtFlowResult:
     """Analyzes a While/For/AsyncFor loop with break/continue jump tracking and orelse composition."""
@@ -1538,6 +1554,7 @@ def _analyze_loop_stmt_assignment(
         eff_body_prov,
         strict_with_suppression=ctx.strict_with_suppression,
         extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
+        recheck_test=recheck_test,
         _depth=ctx.depth + 1,
     )
     b_res = _run_child_block(
@@ -1554,10 +1571,14 @@ def _analyze_loop_stmt_assignment(
         known_safe_names=d_in | set(ctx.known_safe_names) | target_raw_names,
     )
     live_in_del.update((b_live - target_raw_names) - d_in)
-    merged_prov = local_prov.merge_branch_conservative(b_res.prov)
-    loop_mid_prov = local_prov.merge_branch_conservative(
-        b_res.mid_prov
+    merged_prov = local_prov.merge_branch_conservative(
+        loop_entry_prov
     ).merge_branch_conservative(b_res.prov)
+    loop_mid_prov = (
+        local_prov.merge_branch_conservative(loop_entry_prov)
+        .merge_branch_conservative(b_res.mid_prov)
+        .merge_branch_conservative(b_res.prov)
+    )
 
     iter_dels = (b_may - may_in) | body_jumps.may_deleted
     iter_bounds = target_filt | b_res.definite | b_res.conditional | body_jumps.may_bound
@@ -1647,24 +1668,25 @@ def _analyze_simple_non_terminating_stmt(
         apply_expr_effects(stmt.value)
     elif isinstance(stmt, ast.Delete):
         for target in stmt.targets:
-            apply_expr_effects(target)
-            for node in ast.walk(target):
-                if (
-                    isinstance(node, ast.Name)
-                    and isinstance(node.ctx, ast.Del)
-                    and _can_bind_in_fn_scope(
-                        node.id, ctx.active_nonlocals, ctx.fn_globals
-                    )
-                ):
-                    if node.id not in definite:
-                        live_in_del.add(node.id)
-                    definite.discard(node.id)
-                    conditional.discard(node.id)
-                    may_del.add(node.id)
-                    must_del.add(node.id)
+            for leaf in _iter_target_leaves(target):
+                if isinstance(leaf, ast.Name) and isinstance(leaf.ctx, ast.Del):
+                    if _can_bind_in_fn_scope(
+                        leaf.id, ctx.active_nonlocals, ctx.fn_globals
+                    ):
+                        if leaf.id not in definite:
+                            live_in_del.add(leaf.id)
+                        definite.discard(leaf.id)
+                        conditional.discard(leaf.id)
+                        may_del.add(leaf.id)
+                        must_del.add(leaf.id)
+                else:
+                    apply_expr_effects(leaf)
     elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-        for hdr in iter_nested_scope_header_nodes(stmt):
+        for hdr in iter_nested_scope_header_nodes(stmt, include_annotations=False):
             apply_expr_effects(hdr)
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for ann in iter_func_def_annotation_nodes(stmt):
+                apply_expr_effects(ann, is_cond=True)
         bind_def_cond((stmt.name,), ())
     elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
         imp_names: Set[str] = set()
@@ -1746,6 +1768,7 @@ def _analyze_compound_stmt_assignment(
             live_in_del,
             local_prov,
             body_prov=loop_body_prov,
+            recheck_test=stmt.test if isinstance(stmt, ast.While) else None,
             ctx=ctx,
         )
 

@@ -92,11 +92,16 @@ def _normalize_matcher_file(file_str: Any) -> str:
 
 
 def _split_exemption_endpoint(ep: str) -> Tuple[str, Optional[str]]:
-    """Splits an exemption endpoint into (file_path, symbol_name), accounting for Windows drive letters."""
+    """Splits an exemption endpoint into (file_path, symbol_name), accounting for Windows drive letters and colon-containing unit names."""
     if ":" not in ep:
         return ep, None
-    f_part, sym_part = ep.rsplit(":", 1)
-    if "/" in sym_part or "\\" in sym_part or (len(f_part) == 1 and f_part.isalpha()):
+    search_start = 2 if (len(ep) >= 3 and ep[0].isalpha() and ep[1] == ":" and ep[2] in ("/", "\\")) else 0
+    colon_idx = ep.find(":", search_start)
+    if colon_idx < 0:
+        return ep, None
+    f_part = ep[:colon_idx]
+    sym_part = ep[colon_idx + 1 :]
+    if not f_part or not sym_part or "/" in sym_part or "\\" in sym_part:
         return ep, None
     return f_part, sym_part
 
@@ -234,10 +239,17 @@ def compute_pair_similarity(
 
     len1 = u1.get("token_count", len(u1.get("tokens", [])))
     len2 = u2.get("token_count", len(u2.get("tokens", [])))
-    if threshold is not None and len1 > 0 and len2 > 0:
-        max_possible = (2.0 * min(len1, len2)) / (len1 + len2)
-        if max_possible < threshold:
-            return 0.0
+    if threshold is not None and not tfidf:
+        if (gapped_tolerance or bag_of_tokens) and len1 > 0 and len2 > 0:
+            max_possible = (2.0 * min(len1, len2)) / (len1 + len2)
+            if max_possible < threshold:
+                return 0.0
+        elif not gapped_tolerance and not bag_of_tokens:
+            s1_len = len(u1.get("shingles") or ())
+            s2_len = len(u2.get("shingles") or ())
+            if s1_len > 0 and s2_len > 0:
+                if (min(s1_len, s2_len) / max(s1_len, s2_len)) < threshold:
+                    return 0.0
 
     if tfidf and idf_weights is not None:
         if bag_of_tokens:
@@ -327,6 +339,7 @@ def merge_adjacent_clones(
     tfidf: bool = False,
     idf_weights: Optional[Dict[Any, float]] = None,
     gapped_tolerance: bool = False,
+    call_sequences: bool = False,
 ) -> List[Tuple[float, Dict[str, Any], Dict[str, Any]]]:
     """Merges adjacent and overlapping clone pairs into maximal continuous clone regions."""
     if not clones:
@@ -403,13 +416,21 @@ def merge_adjacent_clones(
                 current_u1["shingles"] = set(current_u1.get("shingles") or set()).union(
                     u1_b.get("shingles") or set()
                 )
-                current_u1["token_count"] = max(
-                    int(current_u1.get("token_count") or 0),
-                    int(u1_b.get("token_count") or 0),
-                )
                 current_u1["tokens"] = list(current_u1.get("tokens") or []) + list(
                     u1_b.get("tokens") or []
                 )
+                current_u1["token_count"] = (
+                    len(current_u1["tokens"])
+                    if current_u1["tokens"]
+                    else max(
+                        int(current_u1.get("token_count") or 0),
+                        int(u1_b.get("token_count") or 0),
+                    )
+                )
+                if "calls" in current_u1 or "calls" in u1_b:
+                    current_u1["calls"] = list(current_u1.get("calls") or []) + list(
+                        u1_b.get("calls") or []
+                    )
                 current_u1["name"] = f"{fn1_a}:merged_{current_u1['start']}-{current_u1['end']}"
                 v1_a = current_u1.get("vector", {})
                 v1_b = u1_b.get("vector", {})
@@ -424,13 +445,21 @@ def merge_adjacent_clones(
                 current_u2["shingles"] = set(current_u2.get("shingles") or set()).union(
                     u2_b.get("shingles") or set()
                 )
-                current_u2["token_count"] = max(
-                    int(current_u2.get("token_count") or 0),
-                    int(u2_b.get("token_count") or 0),
-                )
                 current_u2["tokens"] = list(current_u2.get("tokens") or []) + list(
                     u2_b.get("tokens") or []
                 )
+                current_u2["token_count"] = (
+                    len(current_u2["tokens"])
+                    if current_u2["tokens"]
+                    else max(
+                        int(current_u2.get("token_count") or 0),
+                        int(u2_b.get("token_count") or 0),
+                    )
+                )
+                if "calls" in current_u2 or "calls" in u2_b:
+                    current_u2["calls"] = list(current_u2.get("calls") or []) + list(
+                        u2_b.get("calls") or []
+                    )
                 current_u2["name"] = f"{fn2_a}:merged_{current_u2['start']}-{current_u2['end']}"
                 v2_a = current_u2.get("vector", {})
                 v2_b = u2_b.get("vector", {})
@@ -446,6 +475,7 @@ def merge_adjacent_clones(
                 bag_of_tokens=bag_of_tokens,
                 tfidf=tfidf,
                 gapped_tolerance=gapped_tolerance,
+                call_sequences=call_sequences,
                 idf_weights=idf_weights,
             )
             if not merged_with_any:
@@ -712,9 +742,12 @@ def _find_calibration_mode_mismatch(
         for x in (excludes or [])
         if str(x).strip()
     })
+    hash_tampered = False
     if calib_hash:
         persisted_calib_hash = compute_calibration_config_hash(calib)
-        if calib_hash == persisted_calib_hash:
+        if calib_hash != persisted_calib_hash:
+            hash_tampered = True
+        else:
             effective_mcs = min_corpus_size if min_corpus_size is not None else calib.get("min_corpus_size")
             active_cfg = dict(kwargs)
             active_cfg.update({
@@ -820,7 +853,7 @@ def _find_calibration_mode_mismatch(
     if norm_calib_scope != norm_target_scope:
         return f"scope (calibrated: '{norm_calib_scope}', scan: '{norm_target_scope}')"
 
-    if calib_hash:
+    if hash_tampered:
         return f"config_hash mismatch (calibrated: {calib_hash})"
 
     return None
@@ -1294,7 +1327,7 @@ def _score_and_filter_candidate_pairs(
     normalized_exemptions, basename_exemptions = _build_exemption_sets(
         exemptions, effective_repo_root
     )
-    target_norm = str(target_dir).replace("\\", "/").strip("./").rstrip("/")
+    target_norm = normalize_lexical_posix(str(target_dir)).rstrip("/")
     target_pfx = f"{target_norm}/" if target_norm and target_norm != "." else ""
     target_prefixes = (
         (target_pfx, "src/", "pydoppelgangerhunt/")
@@ -1326,11 +1359,19 @@ def _score_and_filter_candidate_pairs(
 
         t_count1 = u1["token_count"]
         t_count2 = u2["token_count"]
-        if t_count1 > 2.5 * t_count2 or t_count2 > 2.5 * t_count1:
-            continue
-        if not call_sequences and t_count1 > 0 and t_count2 > 0:
-            if (2.0 * min(t_count1, t_count2)) / (t_count1 + t_count2) < threshold:
-                continue
+        if not call_sequences and not tfidf:
+            if gapped_tolerance or bag_of_tokens:
+                if t_count1 > 2.5 * t_count2 or t_count2 > 2.5 * t_count1:
+                    continue
+                if t_count1 > 0 and t_count2 > 0:
+                    if (2.0 * min(t_count1, t_count2)) / (t_count1 + t_count2) < threshold:
+                        continue
+            else:
+                s1_len = len(u1.get("shingles") or ())
+                s2_len = len(u2.get("shingles") or ())
+                if s1_len > 0 and s2_len > 0:
+                    if (min(s1_len, s2_len) / max(s1_len, s2_len)) < threshold:
+                        continue
 
         f1_pkg, f2_pkg = f1, f2
         for pfx in target_prefixes:
@@ -1623,6 +1664,7 @@ def scan_target(
             tfidf=tfidf,
             idf_weights=idf_weights if tfidf else None,
             gapped_tolerance=gapped_tolerance,
+            call_sequences=call_sequences,
         )
     if nms:
         clones = suppress_subclones(clones)

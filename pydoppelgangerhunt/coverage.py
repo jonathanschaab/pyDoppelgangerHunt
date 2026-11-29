@@ -3,12 +3,31 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import sqlite3
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Dict, Optional, Set, Tuple, Union
 import xml.etree.ElementTree as ET
 
 from pydoppelgangerhunt.config import find_matching_path_value, normalize_path_string
-from pydoppelgangerhunt.source_lines import resolve_unit_line_bounds, unit_file_str
+from pydoppelgangerhunt.source_lines import (
+    coerce_unit_file_str,
+    resolve_unit_line_bounds,
+    unit_file_str,
+)
+
+
+def _decode_numbits(bit_blob: bytes, covered_lines: Set[int], max_bits: Optional[int] = None, one_based: bool = False) -> None:
+    """Decodes packed coverage bitfield bytes into covered_lines."""
+    offset = 1 if one_based else 0
+    for byte_idx, byte_val in enumerate(bit_blob):
+        if not byte_val:
+            continue
+        for bit_idx in range(8):
+            line_num = byte_idx * 8 + bit_idx + offset
+            if max_bits is not None and line_num > max_bits:
+                return
+            if line_num > 0 and ((byte_val >> bit_idx) & 1):
+                covered_lines.add(line_num)
 
 
 def _read_sqlite_coverage(coverage_path: str) -> Dict[str, Set[int]]:
@@ -19,8 +38,9 @@ def _read_sqlite_coverage(coverage_path: str) -> Dict[str, Set[int]]:
     conn = None
     try:
         try:
-            conn = sqlite3.connect(f"file:{os.path.abspath(coverage_path)}?mode=ro", uri=True)
-        except (sqlite3.Error, OSError):
+            ro_uri = f"{Path(coverage_path).resolve().as_uri()}?mode=ro"
+            conn = sqlite3.connect(ro_uri, uri=True)
+        except (sqlite3.Error, OSError, ValueError):
             conn = sqlite3.connect(coverage_path)
         cursor = conn.cursor()
 
@@ -31,30 +51,41 @@ def _read_sqlite_coverage(coverage_path: str) -> Dict[str, Set[int]]:
         }
 
         try:
-            cursor.execute("SELECT file_id, num_bits, bits FROM line_bits")
-            for file_id, num_bits, bit_blob in cursor.fetchall():
+            cursor.execute("SELECT file_id, numbits FROM line_bits")
+            for file_id, bit_blob in cursor.fetchall():
                 fpath = file_map.get(file_id)
-                if not fpath:
+                if not fpath or not isinstance(bit_blob, (bytes, bytearray)):
                     continue
-                covered_lines = coverage_map.setdefault(fpath, set())
-                if isinstance(bit_blob, (bytes, bytearray)):
-                    for byte_idx, byte_val in enumerate(bit_blob):
-                        for bit_idx in range(8):
-                            line_num = byte_idx * 8 + bit_idx + 1
-                            if line_num > num_bits:
-                                break
-                            if (byte_val >> bit_idx) & 1:
-                                covered_lines.add(line_num)
+                _decode_numbits(bytes(bit_blob), coverage_map.setdefault(fpath, set()))
         except sqlite3.OperationalError:
-            pass
+            try:
+                cursor.execute("SELECT file_id, num_bits, bits FROM line_bits")
+                for file_id, num_bits, bit_blob in cursor.fetchall():
+                    fpath = file_map.get(file_id)
+                    if not fpath or not isinstance(bit_blob, (bytes, bytearray)):
+                        continue
+                    _decode_numbits(
+                        bytes(bit_blob),
+                        coverage_map.setdefault(fpath, set()),
+                        max_bits=num_bits,
+                        one_based=True,
+                    )
+            except sqlite3.OperationalError:
+                pass
 
         if not any(coverage_map.values()):
             try:
-                cursor.execute("SELECT file_id, fromno FROM arc WHERE fromno > 0")
-                for file_id, line_num in cursor.fetchall():
+                cursor.execute(
+                    "SELECT file_id, fromno, tono FROM arc WHERE fromno > 0 OR tono > 0"
+                )
+                for file_id, fromno, tono in cursor.fetchall():
                     fpath = file_map.get(file_id)
                     if fpath:
-                        coverage_map.setdefault(fpath, set()).add(line_num)
+                        lines = coverage_map.setdefault(fpath, set())
+                        if isinstance(fromno, int) and fromno > 0:
+                            lines.add(fromno)
+                        if isinstance(tono, int) and tono > 0:
+                            lines.add(tono)
             except sqlite3.OperationalError:
                 pass
     except (sqlite3.Error, OSError):
@@ -98,11 +129,14 @@ def _read_xml_coverage(xml_path: str) -> Dict[str, Set[int]]:
     return coverage_map
 
 
-def read_coverage_data(coverage_path: str) -> Dict[str, Set[int]]:
+def read_coverage_data(coverage_path: Union[str, os.PathLike[str]]) -> Dict[str, Set[int]]:
     """Dispatches to SQLite or XML coverage reader based on file format."""
-    if coverage_path.endswith(".xml"):
-        return _read_xml_coverage(coverage_path)
-    return _read_sqlite_coverage(coverage_path)
+    path_str = coerce_unit_file_str(coverage_path)
+    if not path_str:
+        return {}
+    if path_str.lower().endswith(".xml"):
+        return _read_xml_coverage(path_str)
+    return _read_sqlite_coverage(path_str)
 
 
 def compute_unit_coverage(

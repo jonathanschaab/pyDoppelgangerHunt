@@ -126,6 +126,9 @@ def _source_has_pathological_parser_nesting(source: Union[str, bytes]) -> bool:
     bracket_depth = 0
     indent_depth = 0
     expr_frames: List[int] = [0]
+    lambda_frames: List[int] = [0]
+    elif_counts: Dict[int, int] = {}
+    at_stmt_start = True
     reader = io.StringIO(text).readline
     try:
         for tok in tokenize.generate_tokens(reader):
@@ -138,11 +141,19 @@ def _source_has_pathological_parser_nesting(source: Union[str, bytes]) -> bool:
                     or len(tok_str.expandtabs(8)) >= _MAX_PARSER_INDENT_COLS
                 ):
                     return True
+                at_stmt_start = True
             elif tok_type == tokenize.DEDENT:
+                elif_counts.pop(indent_depth, None)
                 indent_depth = max(0, indent_depth - 1)
+                at_stmt_start = True
             elif tok_type == tokenize.NEWLINE:
                 expr_frames[-1] = 0
+                lambda_frames[-1] = 0
+                at_stmt_start = True
+            elif tok_type in (tokenize.NL, tokenize.COMMENT, tokenize.ENCODING):
+                continue
             elif tok_type == tokenize.OP:
+                at_stmt_start = False
                 if tok_str in "([{":
                     expr_frames[-1] += 1
                     if expr_frames[-1] >= _MAX_PARSER_FRAME_OPS:
@@ -151,20 +162,41 @@ def _source_has_pathological_parser_nesting(source: Union[str, bytes]) -> bool:
                     if bracket_depth >= _MAX_PARSER_BRACKET_DEPTH:
                         return True
                     expr_frames.append(0)
+                    lambda_frames.append(0)
                 elif tok_str in ")]}":
                     bracket_depth = max(0, bracket_depth - 1)
                     if len(expr_frames) > 1:
                         expr_frames.pop()
-                elif tok_str in (",", ":", ";"):
+                    if len(lambda_frames) > 1:
+                        lambda_frames.pop()
+                elif tok_str in (",", ";"):
+                    expr_frames[-1] = 0
+                    lambda_frames[-1] = 0
+                elif tok_str == ":":
                     expr_frames[-1] = 0
                 else:
                     expr_frames[-1] += 1
                     if expr_frames[-1] >= _MAX_PARSER_FRAME_OPS:
                         return True
-            elif tok_type == tokenize.NAME and tok_str in _EXPR_OP_KEYWORDS:
-                expr_frames[-1] += 1
-                if expr_frames[-1] >= _MAX_PARSER_FRAME_OPS:
-                    return True
+            elif tok_type == tokenize.NAME:
+                if at_stmt_start:
+                    if tok_str == "elif":
+                        elif_counts[indent_depth] = elif_counts.get(indent_depth, 0) + 1
+                        if elif_counts[indent_depth] >= _MAX_PARSER_FRAME_OPS:
+                            return True
+                    else:
+                        elif_counts[indent_depth] = 0
+                    at_stmt_start = False
+                if tok_str == "lambda":
+                    lambda_frames[-1] += 1
+                    if lambda_frames[-1] >= _MAX_PARSER_FRAME_OPS:
+                        return True
+                elif tok_str in _EXPR_OP_KEYWORDS:
+                    expr_frames[-1] += 1
+                    if expr_frames[-1] >= _MAX_PARSER_FRAME_OPS:
+                        return True
+            else:
+                at_stmt_start = False
     except IndentationError as exc:
         return "too many levels of indentation" in str(exc).lower()
     except tokenize.TokenError:
@@ -272,6 +304,10 @@ class SourceLinesOrigin(enum.Enum):
         return self is not SourceLinesOrigin.PLACEHOLDER
 
 _COORD_KEY_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "start": ("start", "lineno"),
+    "lineno": ("lineno", "start"),
+    "end": ("end", "end_lineno"),
+    "end_lineno": ("end_lineno", "end"),
     "start_col": ("start_col", "start_col_offset", "col_offset"),
     "start_col_offset": ("start_col_offset", "start_col", "col_offset"),
     "col_offset": ("col_offset", "start_col", "start_col_offset"),
@@ -281,10 +317,14 @@ _COORD_KEY_ALIASES: Dict[str, Tuple[str, ...]] = {
 
 
 def normalize_unit_coordinates(unit: Dict[str, Any]) -> Dict[str, Any]:
-    """Populates canonical 'start_col' and 'end_col' keys from offset aliases if missing."""
+    """Populates canonical line and column coordinate keys from supported aliases if missing."""
     if not isinstance(unit, dict):
         return unit
     res = dict(unit)
+    if res.get("start") is None and res.get("lineno") is not None:
+        res["start"] = res["lineno"]
+    if res.get("end") is None and res.get("end_lineno") is not None:
+        res["end"] = res["end_lineno"]
     if res.get("start_col") is None:
         if res.get("start_col_offset") is not None:
             res["start_col"] = res["start_col_offset"]
@@ -468,17 +508,21 @@ def resolve_unit_line_bounds(
             raise ValueError("Invalid unit: expected dictionary")
         return 1, 1
     if strict:
-        if "start" not in unit or unit.get("start") is None:
+        has_start = any(unit.get(k) is not None for k in ("start", "lineno"))
+        if not has_start:
             raise ValueError("Missing unit start coordinate")
-        if "end" not in unit or unit.get("end") is None:
+        has_end = any(unit.get(k) is not None for k in ("end", "end_lineno"))
+        if not has_end:
             raise ValueError("Missing unit end coordinate")
         raw_s = parse_unit_coord(unit, "start", default=None, strict=True)
         if raw_s is None or raw_s < 1:
-            raise ValueError(f"Invalid unit start coordinate: {unit.get('start')!r}")
+            raise ValueError(
+                f"Invalid unit start coordinate: {unit.get('start', unit.get('lineno'))!r}"
+            )
         raw_e = parse_unit_coord(unit, "end", default=None, strict=True)
         if raw_e is None or raw_e < raw_s:
             raise ValueError(
-                f"Invalid unit line bounds: start={raw_s!r}, end={unit.get('end')!r}"
+                f"Invalid unit line bounds: start={raw_s!r}, end={unit.get('end', unit.get('end_lineno'))!r}"
             )
         return raw_s, raw_e
     try:
@@ -796,14 +840,14 @@ class _InMemoryNotebookResolution(NamedTuple):
 
 def _has_malformed_notebook_anchor(unit_file: str) -> bool:
     """Returns True when unit_file has an `.ipynb#<fragment>` anchor suffix that is not a valid 1-based cell anchor."""
-    raw = str(unit_file or "").rstrip("\r\n")
+    raw = coerce_unit_file_str(unit_file).rstrip("\r\n")
     if "#" not in raw:
         return False
     cleaned = raw.replace("\x00", "").replace("\\", "/")
     cleaned_lower = cleaned.lower()
     if cleaned_lower.endswith(".ipynb"):
         return False
-    if cleaned_lower.endswith(".py"):
+    if cleaned_lower.endswith((".py", ".pyi", ".pyw")):
         basename = cleaned_lower.rsplit("/", 1)[-1]
         return ".ipynb#" in basename and parse_notebook_cell_anchor(raw) is None
     return ".ipynb#" in cleaned_lower and parse_notebook_cell_anchor(raw) is None
@@ -901,9 +945,13 @@ def resolve_in_memory_notebook_unit(
             is_invalid=True, cell_lines=None, source_key=None
         )
     parsed_nb = parse_notebook_cell_anchor(u_file)
-    if parsed_nb is None or norm_fmt == "python":
+    if norm_fmt == "python":
         return _InMemoryNotebookResolution(
             is_invalid=False, cell_lines=None, source_key=None
+        )
+    if parsed_nb is None:
+        return _InMemoryNotebookResolution(
+            is_invalid=norm_fmt == "nbformat", cell_lines=None, source_key=None
         )
     cell_idx = parsed_nb[1]
     force_nb = norm_fmt == "nbformat"
@@ -1000,14 +1048,21 @@ def resolve_in_memory_unit_full_text(
     unit_lines = unit.get("source_lines")
     non_sliced_lines_text: Optional[str] = None
     has_blocking_lines = False
-    if unit_lines is not None and is_non_string_sequence(unit_lines):
+    if unit_lines is not None:
+        if not is_non_string_sequence(unit_lines):
+            return _InMemoryFullTextResolution(
+                is_invalid=False, text=None, blocked_by_lines=True
+            )
+        if unit_lines and not all(isinstance(ln, str) for ln in unit_lines):
+            return _InMemoryFullTextResolution(
+                is_invalid=False, text=None, blocked_by_lines=True
+            )
         if nb_state.cell_lines is not None and nb_state.source_key == "source_lines":
             non_sliced_lines_text = "".join(nb_state.cell_lines)
         elif not slice_check(unit, unit_lines):
-            if all(isinstance(ln, str) for ln in unit_lines):
-                non_sliced_lines_text = "".join(
-                    _ensure_trailing_lf(ln) for ln in unit_lines
-                )
+            non_sliced_lines_text = "".join(
+                _ensure_trailing_lf(ln) for ln in unit_lines
+            )
             if unit_lines:
                 has_blocking_lines = True
 

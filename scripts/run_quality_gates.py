@@ -17,8 +17,145 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 
+def _strip_toml_comment(line: str) -> str:
+    """Strips an inline TOML comment outside single/double quotes."""
+    in_quote: Optional[str] = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_quote == '"' and ch == "\\":
+            escaped = True
+            continue
+        if in_quote is not None:
+            if ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch == "#":
+            return line[:idx]
+    return line
+
+
+def _parse_toml_string_literal(raw: str) -> str:
+    """Unquotes a TOML basic or literal string."""
+    text = raw.strip()
+    if len(text) >= 2 and text[0] == "'" and text[-1] == "'":
+        return text[1:-1]
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        inner = text[1:-1]
+        out: List[str] = []
+        idx = 0
+        escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
+        while idx < len(inner):
+            ch = inner[idx]
+            if ch == "\\" and idx + 1 < len(inner) and inner[idx + 1] in escapes:
+                out.append(escapes[inner[idx + 1]])
+                idx += 2
+            else:
+                out.append(ch)
+                idx += 1
+        return "".join(out)
+    return text
+
+
+def _split_toml_array_items(array_body: str) -> List[str]:
+    """Splits comma-separated TOML array items while honoring quoted strings."""
+    items: List[str] = []
+    buf: List[str] = []
+    in_quote: Optional[str] = None
+    escaped = False
+    for ch in array_body:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if in_quote == '"' and ch == "\\":
+            buf.append(ch)
+            escaped = True
+            continue
+        if in_quote is not None:
+            buf.append(ch)
+            if ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            buf.append(ch)
+        elif ch == ",":
+            tok = "".join(buf).strip()
+            if tok:
+                items.append(_parse_toml_string_literal(tok))
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(_parse_toml_string_literal(tail))
+    return items
+
+
+def _fallback_parse_gates_toml(text: str) -> Dict[str, Any]:
+    """Zero-dependency fallback TOML parser for gates.toml supporting multiline arrays."""
+    data: Dict[str, Any] = {"gates": {}}
+    current_section: Optional[str] = None
+    lines = text.splitlines()
+    idx = 0
+
+    while idx < len(lines):
+        line = _strip_toml_comment(lines[idx]).strip()
+        idx += 1
+        if not line:
+            continue
+
+        section_match = re.match(r"^\[([a-zA-Z0-9_\.]+)\]$", line)
+        if section_match:
+            current_section = section_match.group(1)
+            cursor = data
+            for part in current_section.split("."):
+                if part not in cursor:
+                    cursor[part] = {}
+                cursor = cursor[part]
+            continue
+
+        if current_section and "=" in line:
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+
+            if val.startswith("[") and not val.endswith("]"):
+                parts = [val]
+                while idx < len(lines):
+                    next_line = _strip_toml_comment(lines[idx]).strip()
+                    idx += 1
+                    if next_line:
+                        parts.append(next_line)
+                    if next_line.endswith("]"):
+                        break
+                val = " ".join(parts)
+
+            parsed_val: Any
+            if val.lower() == "true":
+                parsed_val = True
+            elif val.lower() == "false":
+                parsed_val = False
+            elif val.startswith("[") and val.endswith("]"):
+                parsed_val = _split_toml_array_items(val[1:-1])
+            else:
+                parsed_val = _parse_toml_string_literal(val)
+
+            cursor = data
+            for part in current_section.split("."):
+                cursor = cursor[part]
+            cursor[key] = parsed_val
+
+    return data
+
+
 def _load_gates_toml(path: Path) -> Dict[str, Any]:
-    """Parse gates.toml using tomllib/tomli or fallback line parser."""
+    """Parse gates.toml using tomllib/tomli or fallback parser."""
     if not path.is_file():
         raise FileNotFoundError(f"Gate specification not found: {path}")
 
@@ -38,49 +175,8 @@ def _load_gates_toml(path: Path) -> Dict[str, Any]:
     except ModuleNotFoundError:
         pass
 
-    # 3. Robust fallback line-by-line parser
-    data: Dict[str, Any] = {"gates": {}}
-    current_section: Optional[str] = None
-    lines = path.read_text(encoding="utf-8").splitlines()
-
-    for raw_line in lines:
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-
-        section_match = re.match(r"^\[([a-zA-Z0-9_\.]+)\]$", line)
-        if section_match:
-            current_section = section_match.group(1)
-            parts = current_section.split(".")
-            cursor = data
-            for part in parts:
-                if part not in cursor:
-                    cursor[part] = {}
-                cursor = cursor[part]
-            continue
-
-        if current_section and "=" in line:
-            key, val = line.split("=", 1)
-            key = key.strip()
-            val = val.strip()
-
-            parsed_val: Any = val.strip('"\'')
-            if val.lower() == "true":
-                parsed_val = True
-            elif val.lower() == "false":
-                parsed_val = False
-            elif val.startswith("[") and val.endswith("]"):
-                items = val[1:-1].split(",")
-                parsed_val = [item.strip().strip('"\'') for item in items if item.strip()]
-
-            # Navigate to current section dict
-            parts = current_section.split(".")
-            cursor = data
-            for part in parts:
-                cursor = cursor[part]
-            cursor[key] = parsed_val
-
-    return data
+    # 3. Fallback parser supporting multiline arrays
+    return _fallback_parse_gates_toml(path.read_text(encoding="utf-8"))
 
 
 def _colorize(text: str, color_code: str) -> str:
@@ -115,7 +211,6 @@ def run_gates(
     spec_path: Path,
     target_gate: Optional[str] = None,
     list_only: bool = False,
-    fast: bool = False,
 ) -> int:
     """Execute quality gates defined in gates.toml specification."""
     try:
@@ -213,6 +308,13 @@ def run_gates(
         print(_green(f"[PASSED] Gate {gate_num}: {name}\n"))
         passed_count += 1
 
+    if total_selected == 0:
+        print(
+            _red(f"Error: No quality gate matched '--gate {target_gate}'."),
+            file=sys.stderr,
+        )
+        return 1
+
     elapsed = time.time() - start_all
     print(_green("========================================================"))
     print(_green(f" ALL {passed_count} EXECUTED GATES PASSED CLEANLY in {elapsed:.1f}s! ({skipped_count} skipped)"))
@@ -225,7 +327,6 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="pyDoppelgangerHunt Quality Gates Runner")
     parser.add_argument("--gate", "-g", default=None, help="Run specific gate by ID or number")
     parser.add_argument("--list", "-l", action="store_true", help="List all available gates")
-    parser.add_argument("--fast", action="store_true", help="Fast execution mode")
     parser.add_argument(
         "--spec",
         default="gates.toml",
@@ -242,7 +343,6 @@ def main() -> None:
         spec_path=spec_path,
         target_gate=args.gate,
         list_only=args.list,
-        fast=args.fast,
     )
     sys.exit(exit_code)
 

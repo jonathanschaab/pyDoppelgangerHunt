@@ -2974,3 +2974,255 @@ def test_neutral_with_exit_still_invalidates_cross_scope_mutated_provenance(
     )
     assert ("cm" not in res.prov.non_suppressors) is expect_cm_invalidated
     assert ("cm" in res.prov.suppressors) is expect_cm_invalidated
+
+
+@pytest.mark.parametrize(
+    ("src", "expect_pedantic_safe"),
+    [
+        pytest.param(
+            (
+                "from contextlib import nullcontext, suppress\n"
+                "def outer(may_raise):\n"
+                "    cm = nullcontext\n"
+                "    class Guard:\n"
+                "        def __enter__(self):\n"
+                "            nonlocal cm\n"
+                "            cm = suppress\n"
+                "            return self\n"
+                "        def __exit__(self, *args):\n"
+                "            return False\n"
+                "    with Guard():\n"
+                "        with cm(ValueError):\n"
+                "            v = may_raise()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            False,
+            id="local_proven_class_enter_invalidates_cross_scope_cm",
+        ),
+        pytest.param(
+            (
+                "from contextlib import nullcontext, suppress\n"
+                "def outer(may_raise):\n"
+                "    cm = suppress\n"
+                "    with cm((cm := nullcontext) and ValueError):\n"
+                "        v = may_raise()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            False,
+            id="with_call_func_classified_before_argument_walrus",
+        ),
+        pytest.param(
+            (
+                "import builtins\n"
+                "from contextlib import suppress\n"
+                "_ = [None for builtins.open in (suppress,)]\n"
+                "def outer(may_raise):\n"
+                "    with open(ValueError):\n"
+                "        v = may_raise()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            False,
+            id="comprehension_target_rebinds_builtins_open",
+        ),
+        pytest.param(
+            (
+                "import builtins\n"
+                "from contextlib import suppress\n"
+                "builtins.object.__setattr__(builtins, 'open', suppress)\n"
+                "def outer(may_raise):\n"
+                "    with open(ValueError):\n"
+                "        v = may_raise()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            False,
+            id="qualified_object_setattr_rebinds_builtins_open",
+        ),
+        pytest.param(
+            (
+                "from contextlib import suppress\n"
+                "def outer():\n"
+                "    with suppress(ZeroDivisionError):\n"
+                "        (1 // 0).attr: None\n"
+                "        v = 1\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            False,
+            id="bare_attribute_annassign_not_proven_non_raising",
+        ),
+        pytest.param(
+            (
+                "from __future__ import annotations\n"
+                "from contextlib import nullcontext, suppress\n"
+                "def outer(may_raise):\n"
+                "    cm = suppress\n"
+                "    def g(a: (cm := nullcontext)):\n"
+                "        pass\n"
+                "    with cm(ValueError):\n"
+                "        v = may_raise()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            False,
+            id="function_annotation_walrus_is_conditional",
+        ),
+        pytest.param(
+            (
+                "from contextlib import nullcontext, suppress\n"
+                "def outer(a, may_raise):\n"
+                "    cm = nullcontext\n"
+                "    with nullcontext(1) as a[(cm := suppress)]:\n"
+                "        with cm(ValueError):\n"
+                "            v = may_raise()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            False,
+            id="with_optional_vars_subscript_walrus_advances_provenance",
+        ),
+        pytest.param(
+            (
+                "from contextlib import nullcontext, suppress\n"
+                "def outer(a, may_raise):\n"
+                "    cm = nullcontext\n"
+                "    a[(cm := nullcontext)] += (cm := suppress) and 1\n"
+                "    with cm(ValueError):\n"
+                "        v = may_raise()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            False,
+            id="augassign_evaluates_target_before_value",
+        ),
+        pytest.param(
+            (
+                "import unittest.mock\n"
+                "from types import SimpleNamespace\n"
+                "from contextlib import suppress\n"
+                "unittest.mock = SimpleNamespace(patch=suppress)\n"
+                "def outer(may_raise):\n"
+                "    with unittest.mock.patch(ValueError):\n"
+                "        v = may_raise()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            False,
+            id="rebound_parent_package_invalidates_submodule_factory",
+        ),
+        pytest.param(
+            (
+                "from contextlib import nullcontext, suppress\n"
+                "def outer(flag):\n"
+                "    with suppress(UnboundLocalError):\n"
+                "        with nullcontext():\n"
+                "            pass\n"
+                "        v = 1\n"
+                "    cb = lambda: v\n"
+                "    if flag:\n"
+                "        del nullcontext\n"
+                "    return cb()\n"
+            ),
+            False,
+            id="del_only_local_shadows_nullcontext_in_non_raising_proof",
+        ),
+        pytest.param(
+            (
+                "from contextlib import nullcontext, suppress\n"
+                "def outer(may_raise):\n"
+                "    cm = nullcontext\n"
+                "    def mutate():\n"
+                "        nonlocal cm\n"
+                "        s = suppress\n"
+                "        cm = s\n"
+                "    mutate()\n"
+                "    with cm(ValueError):\n"
+                "        v = may_raise()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            False,
+            id="nested_cross_scope_mutation_tracks_local_suppressor_alias",
+        ),
+        pytest.param(
+            (
+                "import typing\n"
+                "class Guard(typing.ContextManager):\n"
+                "    def __enter__(self):\n"
+                "        return self\n"
+                "    def __exit__(self, *args):\n"
+                "        return False\n"
+                "def outer(may_raise):\n"
+                "    with Guard():\n"
+                "        v = may_raise()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            True,
+            id="control_typing_context_manager_base_is_proven_non_suppressing",
+        ),
+    ],
+)
+def test_pedantic_with_provenance_evaluation_order_and_invalidation_invariants(
+    src: str,
+    expect_pedantic_safe: bool,
+) -> None:
+    """Verifies pedantic with-provenance soundness across eval order, exit patches, annotations, and cross-scope mutations."""
+    safety = _late_bound_capture_safety_by_mode(src, "    cb = lambda: v")
+    assert safety["pedantic"] is expect_pedantic_safe
+
+
+def test_wildcard_alias_and_module_seeding_isolation_with_info_logging(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verifies aliased wildcard allowlist managers log INFO and record matches without leaking from unrelated module functions."""
+    import logging
+
+    from pydoppelgangerhunt.config import (
+        clear_closure_warning_cache,
+        collect_wildcard_ctx_managers,
+    )
+
+    src = (
+        "import mylib.sub\n"
+        "def unrelated_fn():\n"
+        "    with other_pkg.sub.guard():\n"
+        "        pass\n"
+        "def target(compute):\n"
+        "    g = mylib.sub.guard\n"
+        "    with g():\n"
+        "        v = compute()\n"
+        "    cb = lambda: v\n"
+        "    return cb()\n"
+    )
+    tree = ast.parse(src)
+    cb_ln = next(
+        idx for idx, ln in enumerate(src.splitlines(), start=1) if "cb = lambda: v" in ln
+    )
+    clear_dataflow_cache()
+    clear_closure_warning_cache()
+    caplog.clear()
+    with caplog.at_level(logging.INFO), collect_wildcard_ctx_managers() as wc_matches:
+        sc = inspect_single_unit_scope(
+            {
+                "start": cb_ln,
+                "end": cb_ln,
+                "kind": "basic_block",
+                "source_text": src,
+                "source_code": "    cb = lambda: v\n",
+                "closure_strictness": "pedantic",
+                "non_suppressing_ctx_managers": ["mylib.*.guard", "other_pkg.*.guard"],
+            },
+            tree=tree,
+        )
+    assert sc["is_control_flow_safe"] is True
+    assert ("mylib.*.guard", "mylib.sub.guard") in wc_matches
+    assert not any(pat == "other_pkg.*.guard" for pat, _ in wc_matches)
+    assert any(
+        "mylib.*.guard" in rec.getMessage() and rec.levelno == logging.INFO
+        for rec in caplog.records
+    )
+    assert not any("other_pkg.*.guard" in rec.getMessage() for rec in caplog.records)

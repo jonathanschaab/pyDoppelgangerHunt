@@ -52,7 +52,11 @@ from pydoppelgangerhunt.source_lines import (
     resolve_in_memory_notebook_unit,
     resolve_safe_unit_file_path,
 )
-from pydoppelgangerhunt.unit_boundary import unit_has_inline_source_buffers
+from pydoppelgangerhunt.unit_boundary import (
+    END_LINE_KEYS as _END_LINE_KEYS,
+    START_LINE_KEYS as _START_LINE_KEYS,
+    unit_has_inline_source_buffers,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -531,7 +535,7 @@ def resolve_clone_generator_subroutine_outputs(
     before unit exit to prevent runtime UnboundLocalError at exhaustion.
     """
     for u_chk, side_lbl in ((u1, "u1"), (u2, "u2")):
-        if "start" in u_chk or "end" in u_chk:
+        if any(k in u_chk for k in (*_START_LINE_KEYS, *_END_LINE_KEYS)):
             if _get_valid_unit_bounds(u_chk) is None:
                 logger.debug(
                     "Rejecting generator subroutine pair: invalid unit bounds on %s: %r",
@@ -829,6 +833,7 @@ def resolve_clone_pair_outputs(
         and isinstance(u2["outputs"], (list, tuple, set, frozenset))
     )
     strict_pairing = (is_sub or has_precomputed) if require_pairing is None else require_pairing
+    requires_u2_edit = is_sub if require_pairing is None else bool(require_pairing)
 
     if any(_has_unordered_multiset_outputs(u) for u in (u1, u2)):
         logger.debug(
@@ -897,7 +902,7 @@ def resolve_clone_pair_outputs(
                 hazard_key != "unavailable_source_placeholder"
                 or not allows_u2_source_placeholder(
                     is_subroutine=is_sub,
-                    requires_u2_edit=strict_pairing,
+                    requires_u2_edit=requires_u2_edit,
                     source_text2=source_text2,
                     u2=u2,
                     repo_root=repo_root,
@@ -927,31 +932,34 @@ def resolve_clone_pair_outputs(
         res: Tuple[List[str], List[str]] = ([], [])
         return CloneOutputResolution(res, None) if return_details else res
 
+    if is_sub:
+        for side_idx, (u_item, s_text, tr, s_digest, outs) in enumerate([
+            (u1, source_text1, tree1, source_digest1, outs1),
+            (u2, source_text2, tree2, source_digest2, outs2),
+        ]):
+            if not outs:
+                continue
+            eff_src = (
+                s_text
+                if s_text is not None
+                else _load_unit_file_text(u_item, repo_root=repo_root)
+            )
+            eff_tr = tr if tr is not None else (
+                _get_or_parse_tree(eff_src, source_digest=s_digest)
+                if eff_src is not None
+                else None
+            )
+            hazard_res = _validate_try_cleanup_hazard(
+                u_item, outs, eff_src, eff_tr,
+                side_idx=side_idx, context="clone pair output resolution",
+            )
+            if hazard_res is not None:
+                return hazard_res if return_details else None
+
     pairs = _pair_clone_outputs(
         outs1, outs2, allow_permuted_outputs=allow_permuted_outputs
     )
     if len(pairs) == len(outs1) == len(outs2):
-        if is_sub and outs1:
-            for side_idx, (u_item, s_text, tr, s_digest, outs) in enumerate([
-                (u1, source_text1, tree1, source_digest1, outs1),
-                (u2, source_text2, tree2, source_digest2, outs2),
-            ]):
-                eff_src = (
-                    s_text
-                    if s_text is not None
-                    else _load_unit_file_text(u_item, repo_root=repo_root)
-                )
-                eff_tr = tr if tr is not None else (
-                    _get_or_parse_tree(eff_src, source_digest=s_digest)
-                    if eff_src is not None
-                    else None
-                )
-                hazard_res = _validate_try_cleanup_hazard(
-                    u_item, outs, eff_src, eff_tr,
-                    side_idx=side_idx, context="clone pair output resolution",
-                )
-                if hazard_res is not None:
-                    return hazard_res if return_details else None
         paired_res = ([p[0] for p in pairs], [p[1] for p in pairs])
         return CloneOutputResolution(paired_res, None) if return_details else paired_res
 

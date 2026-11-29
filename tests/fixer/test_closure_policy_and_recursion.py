@@ -189,13 +189,19 @@ def test_clear_closure_warning_cache_preserves_other_threads_and_sessions() -> N
     cleared_main = threading.Barrier(2)
     session_flushed: list[str] = []
     thread_default_flushed: list[str] = []
+    session_errors: list[BaseException] = []
 
     def _session_worker() -> None:
-        with heuristic_ctx_manager_session(warn=False):
-            record_heuristic_non_suppressing_ctx_manager("WorkerSessionMgr")
-            entered_session.wait(timeout=5)
-            cleared_main.wait(timeout=5)
-            session_flushed.extend(log_heuristic_ctx_manager_summary())
+        try:
+            with heuristic_ctx_manager_session(warn=False):
+                record_heuristic_non_suppressing_ctx_manager("WorkerSessionMgr")
+                entered_session.wait(timeout=5)
+                cleared_main.wait(timeout=5)
+                session_flushed.extend(log_heuristic_ctx_manager_summary())
+        except BaseException as exc:  # pylint: disable=broad-exception-caught
+            session_errors.append(exc)
+            entered_session.abort()
+            cleared_main.abort()
 
     t_sess = threading.Thread(target=_session_worker)
     t_sess.start()
@@ -204,20 +210,36 @@ def test_clear_closure_warning_cache_preserves_other_threads_and_sessions() -> N
         record_heuristic_non_suppressing_ctx_manager("MainDefaultMgr")
         clear_closure_warning_cache()
         assert log_heuristic_ctx_manager_summary() == ()
+    except BaseException:
+        entered_session.abort()
+        cleared_main.abort()
+        raise
     finally:
-        cleared_main.wait(timeout=5)
+        if not cleared_main.broken:
+            try:
+                cleared_main.wait(timeout=5)
+            except threading.BrokenBarrierError:
+                pass
         t_sess.join(timeout=5)
-
+    if session_errors:
+        raise session_errors[0]
+    assert not t_sess.is_alive()
     assert session_flushed == ["WorkerSessionMgr"]
 
     entered_default = threading.Barrier(2)
     cleared_default_main = threading.Barrier(2)
+    default_errors: list[BaseException] = []
 
     def _default_bucket_worker() -> None:
-        record_heuristic_non_suppressing_ctx_manager("WorkerDefaultMgr")
-        entered_default.wait(timeout=5)
-        cleared_default_main.wait(timeout=5)
-        thread_default_flushed.extend(log_heuristic_ctx_manager_summary())
+        try:
+            record_heuristic_non_suppressing_ctx_manager("WorkerDefaultMgr")
+            entered_default.wait(timeout=5)
+            cleared_default_main.wait(timeout=5)
+            thread_default_flushed.extend(log_heuristic_ctx_manager_summary())
+        except BaseException as exc:  # pylint: disable=broad-exception-caught
+            default_errors.append(exc)
+            entered_default.abort()
+            cleared_default_main.abort()
 
     t_def = threading.Thread(target=_default_bucket_worker)
     t_def.start()
@@ -226,10 +248,20 @@ def test_clear_closure_warning_cache_preserves_other_threads_and_sessions() -> N
         record_heuristic_non_suppressing_ctx_manager("MainSecondDefaultMgr")
         clear_closure_warning_cache()
         assert log_heuristic_ctx_manager_summary() == ()
+    except BaseException:
+        entered_default.abort()
+        cleared_default_main.abort()
+        raise
     finally:
-        cleared_default_main.wait(timeout=5)
+        if not cleared_default_main.broken:
+            try:
+                cleared_default_main.wait(timeout=5)
+            except threading.BrokenBarrierError:
+                pass
         t_def.join(timeout=5)
-
+    if default_errors:
+        raise default_errors[0]
+    assert not t_def.is_alive()
     assert thread_default_flushed == ["WorkerDefaultMgr"]
 
 
@@ -566,8 +598,34 @@ def test_end_to_end_pipeline_handles_deep_ast_without_recursion_error(
     assert isinstance(sc1["definite_stores"], list)
     helper = synthesize_shared_helper_code(u1, u2, repo_root=str(tmp_path))
     patch = generate_refactoring_patch([(1.0, u1, u2)], repo_root=str(tmp_path), replace_clones=False)
-    assert isinstance(helper, str)
-    assert isinstance(patch, str)
+    assert "pathological_ast" in sc1["control_flow_hazards"]
+    assert sc1["is_control_flow_safe"] is False
+    assert helper == ""
+    assert patch == ""
+
+    # Positive control: moderate-depth nesting succeeds without tripping pathological_ast
+    if shape == "ternary_chain":
+        ok_body = "def {fn}(c):\n    res = " + ("1 if c else " * 20 + "2") + "\n    return res + 1\n"
+    elif shape == "binop_chain":
+        ok_body = "def {fn}(x):\n    total = " + " + ".join(["x"] * 20) + "\n    return total * 2\n"
+    else:
+        ok_elifs = "".join("    elif c:\n        res = 1\n" for _ in range(20))
+        ok_body = f"def {{fn}}(c):\n    if c:\n        res = 0\n{ok_elifs}    else:\n        res = 2\n    return res\n"
+    ok_lines = ok_body.format(fn="ok_a").splitlines()
+    ok_src = ok_body.format(fn="ok_a") + "\n" + ok_body.format(fn="ok_b")
+    ok_p = tmp_path / f"moderate_{shape}.py"
+    ok_p.write_text(ok_src, encoding="utf-8")
+    ok_u1 = {"name": "ok_a", "file": ok_p.name, "start": 1, "end": len(ok_lines), "kind": "function"}
+    ok_u2 = {
+        "name": "ok_b",
+        "file": ok_p.name,
+        "start": len(ok_lines) + 2,
+        "end": len(ok_lines) * 2 + 1,
+        "kind": "function",
+    }
+    ok_sc1 = inspect_single_unit_scope(ok_u1, repo_root=str(tmp_path))
+    assert "pathological_ast" not in ok_sc1["control_flow_hazards"]
+    assert "def _shared_ok_a_ok_b" in synthesize_shared_helper_code(ok_u1, ok_u2, repo_root=str(tmp_path))
 
 
 def test_deep_ast_expression_and_target_walkers() -> None:
@@ -592,6 +650,8 @@ def test_deep_ast_expression_and_target_walkers() -> None:
     assert d_bool == set()
     assert c_bool == {"w_deep"}
 
+    assert _is_non_raising_expr(_build_nested_ifexp(5, ast.Constant(value=1))) is True
+    assert _is_non_raising_expr(_build_nested_boolop(5, ast.Constant(value=True))) is True
     assert _is_non_raising_expr(_build_nested_ifexp(420, ast.Constant(value=1))) is False
     assert _is_non_raising_expr(_build_nested_boolop(420, ast.Constant(value=True))) is False
 
@@ -856,10 +916,10 @@ def test_cli_config_closure_strictness_skip_warning_and_ctx_manager_help(
     assert sc_rel["is_control_flow_safe"] is True
 
 
-def test_unrecognized_caller_strictness_preview_mode_enforces_strict_over_lenient_unit(
+def test_unrecognized_caller_strictness_preview_mode_enforces_pedantic_over_lenient_unit(
     tmp_path: Path,
 ) -> None:
-    """Verifies unrecognized caller closure_strictness in replace_clones=False enforces 'strict' fallback over unit 'lenient'."""
+    """Verifies unrecognized caller closure_strictness in replace_clones=False enforces 'pedantic' fallback over unit 'lenient'."""
     src_closure = (
         "def g1(items: list[int]):\n"
         "    cb = lambda: extra\n"

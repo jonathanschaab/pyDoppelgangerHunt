@@ -52,6 +52,7 @@ class _ScopeFrame:
     nonlocals: Set[str] = field(default_factory=set)
     globals: Set[str] = field(default_factory=set)
     is_class: bool = False
+    is_eager_comp: bool = False
 
 
 def _is_mangled_name(name: str) -> bool:
@@ -142,6 +143,7 @@ class _ScopeVisitor(ast.NodeVisitor):
         self.return_type: Optional[str] = None
         self.nonlocals: List[str] = []
         self.globals: List[str] = []
+        self.nested_globals: List[str] = []
         self.attrs_read: List[str] = []
         self.attrs_written: List[str] = []
         self.except_vars: Set[str] = set()
@@ -218,13 +220,21 @@ class _ScopeVisitor(ast.NodeVisitor):
         finally:
             self._ancestors.pop()
 
+    def _check_mangled_ident(self, name: Optional[str]) -> None:
+        """Marks has_mangled_names when name is a class-private mangled identifier at outer scope."""
+        if self.class_depth == 0 and isinstance(name, str) and _is_mangled_name(name):
+            self.has_mangled_names = True
+
     def _record_arg(
         self,
         arg_node: Optional[ast.arg],
         default_node: Optional[ast.expr],
         kind: str,
     ) -> None:
-        if arg_node is None or arg_node.arg in BUILTIN_NAMES:
+        if arg_node is None:
+            return
+        self._check_mangled_ident(arg_node.arg)
+        if arg_node.arg in BUILTIN_NAMES:
             return
         arg_name = arg_node.arg
         if arg_name not in self.params:
@@ -403,6 +413,7 @@ class _ScopeVisitor(ast.NodeVisitor):
                         self.visit(arg.annotation)
                 if node.returns is not None:
                     self.visit(node.returns)
+                self._check_mangled_ident(node.name)
                 self._record_store_name(node.name)
                 if not self._scope_stack:
                     self._scope_stack.append(_ScopeFrame(names=set(self.unit_top_locals)))
@@ -467,7 +478,7 @@ class _ScopeVisitor(ast.NodeVisitor):
         self._process_func(node)
 
     def visit_Await(self, node: ast.Await) -> None:
-        if (len(self._scope_stack) - self._comprehension_depth) <= 1:
+        if self._deferred_scope_depth() <= 1:
             self.is_async = True
         self.generic_visit(node)
 
@@ -484,6 +495,7 @@ class _ScopeVisitor(ast.NodeVisitor):
                 self.visit(base)
             for keyword in node.keywords:
                 self.visit(keyword)
+            self._check_mangled_ident(node.name)
             self._record_store_name(node.name)
             created_outer = False
             if not self._scope_stack:
@@ -511,6 +523,7 @@ class _ScopeVisitor(ast.NodeVisitor):
             else (name_node if isinstance(name_node, str) else None)
         )
         if isinstance(alias_name, str):
+            self._check_mangled_ident(alias_name)
             is_nested = (
                 len(self._scope_stack) > 0
                 if self.is_subroutine
@@ -522,6 +535,11 @@ class _ScopeVisitor(ast.NodeVisitor):
         tp_names = _extract_type_param_names(node)
         if tp_names:
             self._type_param_scopes.append(tp_names)
+        created_outer = False
+        if not self._scope_stack:
+            self._scope_stack.append(_ScopeFrame(names=set(self.unit_top_locals)))
+            created_outer = True
+        self._scope_stack.append(_ScopeFrame(names=set(tp_names)))
         try:
             for tp in getattr(node, "type_params", []):
                 self.visit(tp)
@@ -529,6 +547,9 @@ class _ScopeVisitor(ast.NodeVisitor):
             if isinstance(val_node, ast.AST):
                 self.visit(val_node)
         finally:
+            self._scope_stack.pop()
+            if created_outer:
+                self._scope_stack.pop()
             if tp_names:
                 self._type_param_scopes.pop()
 
@@ -546,35 +567,41 @@ class _ScopeVisitor(ast.NodeVisitor):
                 and node.func.value.id == "builtins"
             ):
                 self.has_super = True
+        for kw in node.keywords:
+            self._check_mangled_ident(kw.arg)
         self.generic_visit(node)
+
+    def visit_MatchClass(self, node: ast.AST) -> None:  # pragma: no cover (py310+)
+        for attr in getattr(node, "kwd_attrs", ()):
+            self._check_mangled_ident(attr)
+        self.generic_visit(node)
+
+    def _visit_match_binding_name(self, node: ast.AST, attr: str = "name") -> None:  # pragma: no cover (py310+)
+        self.generic_visit(node)
+        bound = getattr(node, attr, None)
+        if bound and isinstance(bound, str) and bound != "_":
+            self._check_mangled_ident(bound)
+            self._record_store_name(bound)
 
     def visit_MatchAs(self, node: ast.AST) -> None:  # pragma: no cover (py310+)
-        name = getattr(node, "name", None)
-        if name and isinstance(name, str) and name != "_":
-            self._record_store_name(name)
-        self.generic_visit(node)
+        self._visit_match_binding_name(node)
 
     def visit_MatchStar(self, node: ast.AST) -> None:  # pragma: no cover (py310+)
-        name = getattr(node, "name", None)
-        if name and isinstance(name, str) and name != "_":
-            self._record_store_name(name)
-        self.generic_visit(node)
+        self._visit_match_binding_name(node)
 
     def visit_MatchMapping(self, node: ast.AST) -> None:  # pragma: no cover (py310+)
-        rest = getattr(node, "rest", None)
-        if rest and isinstance(rest, str) and rest != "_":
-            self._record_store_name(rest)
-        self.generic_visit(node)
+        self._visit_match_binding_name(node, "rest")
 
     def _deferred_scope_depth(self) -> int:
-        return (
-            sum(1 for frame in self._scope_stack if not frame.is_class)
-            - self._comprehension_depth
+        return sum(
+            1
+            for frame in self._scope_stack
+            if not frame.is_class and not frame.is_eager_comp
         )
 
     def _is_inner_bound(self, name: str) -> bool:
         return any(
-            name in frame.names
+            name in frame.names or name in frame.globals
             for frame in self._scope_stack[1:]
             if not frame.is_class or frame is self._scope_stack[-1]
         )
@@ -636,6 +663,7 @@ class _ScopeVisitor(ast.NodeVisitor):
         if node.type is not None:
             self.visit(node.type)
         if node.name and isinstance(node.name, str):
+            self._check_mangled_ident(node.name)
             self.except_vars.add(node.name)
             self._record_store_name(node.name)
         for stmt in node.body:
@@ -649,6 +677,7 @@ class _ScopeVisitor(ast.NodeVisitor):
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
         # AugAssign both loads and stores the target
         if isinstance(node.target, ast.Name):
+            self._check_mangled_ident(node.target.id)
             self._record_load_name(node.target.id)
             self._record_store_name(node.target.id)
         elif isinstance(node.target, ast.Attribute):
@@ -663,6 +692,14 @@ class _ScopeVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if isinstance(node.target, ast.Name):
+            self._check_mangled_ident(node.target.id)
+        if (
+            self._scope_stack
+            and self._scope_stack[-1].is_class
+            and node.annotation is not None
+        ):
+            self.visit(node.annotation)
         if node.value is not None:
             self.visit(node.value)
             if isinstance(node.target, ast.Name):
@@ -675,6 +712,7 @@ class _ScopeVisitor(ast.NodeVisitor):
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
         self.visit(node.value)
         if isinstance(node.target, ast.Name):
+            self._check_mangled_ident(node.target.id)
             self._record_store_name(
                 node.target.id, comp_depth=self._comprehension_depth
             )
@@ -690,10 +728,12 @@ class _ScopeVisitor(ast.NodeVisitor):
         if not self._scope_stack:
             self._scope_stack.append(_ScopeFrame(names=set(self.unit_top_locals)))
             created_outer = True
-        self._scope_stack.append(_ScopeFrame())
+        is_eager = not isinstance(node, ast.GeneratorExp)
+        self._scope_stack.append(_ScopeFrame(is_eager_comp=is_eager))
         if (
-            any(getattr(g, "is_async", False) for g in node.generators)
-            and (len(self._scope_stack) - self._comprehension_depth) <= 1
+            is_eager
+            and any(getattr(g, "is_async", False) for g in node.generators)
+            and self._deferred_scope_depth() <= 1
         ):
             self.is_async = True
         try:
@@ -729,6 +769,7 @@ class _ScopeVisitor(ast.NodeVisitor):
         eff_len = len(self._scope_stack) - self._comprehension_depth
         enclosing_frames = self._scope_stack[: -1 - self._comprehension_depth]
         for name in node.names:
+            self._check_mangled_ident(name)
             is_unit_bound = (
                 any(
                     name in frame.names and not frame.is_class
@@ -747,11 +788,14 @@ class _ScopeVisitor(ast.NodeVisitor):
     def visit_Global(self, node: ast.Global) -> None:
         eff_len = len(self._scope_stack) - self._comprehension_depth
         for name in node.names:
+            self._check_mangled_ident(name)
             if eff_len <= 1:
                 if name not in self.globals:
                     self.globals.append(name)
             else:
                 self._scope_stack[-1 - self._comprehension_depth].globals.add(name)
+                if name not in self.nested_globals:
+                    self.nested_globals.append(name)
         self.generic_visit(node)
 
     def _visit_loop(self, node: Union[ast.For, ast.AsyncFor, ast.While]) -> None:
@@ -764,10 +808,10 @@ class _ScopeVisitor(ast.NodeVisitor):
                 self.visit(node.test)
             for stmt in node.body:
                 self.visit(stmt)
-            for stmt in node.orelse:
-                self.visit(stmt)
         finally:
             self.loop_depth -= 1
+        for stmt in node.orelse:
+            self.visit(stmt)
 
     def visit_For(self, node: ast.For) -> None:
         self._visit_loop(node)
@@ -887,7 +931,32 @@ class _ScopeVisitor(ast.NodeVisitor):
             end_lineno = getattr(node, "end_lineno", lineno)
             if lineno is not None and end_lineno is not None:
                 if 1 <= lineno <= len(self.source_lines) and 1 <= end_lineno <= len(self.source_lines):
-                    raw_slice = self.source_lines[lineno - 1 : end_lineno]
+                    raw_slice = list(self.source_lines[lineno - 1 : end_lineno])
+                    s_col = getattr(node, "col_offset", None)
+                    e_col = getattr(node, "end_col_offset", None)
+                    if len(raw_slice) == 1:
+                        line_b = raw_slice[0].encode("utf-8", errors="surrogatepass")
+                        lo = s_col if isinstance(s_col, int) and s_col >= 0 else 0
+                        hi = e_col if isinstance(e_col, int) and e_col >= lo else len(line_b)
+                        stmt_part = line_b[lo:hi].decode("utf-8", errors="surrogatepass")
+                        tail_part = line_b[hi:].decode("utf-8", errors="surrogatepass")
+                        if tail_part.lstrip().startswith("#"):
+                            raw_slice[0] = stmt_part + tail_part
+                        else:
+                            raw_slice[0] = stmt_part
+                    else:
+                        if isinstance(s_col, int) and s_col > 0:
+                            first_b = raw_slice[0].encode("utf-8", errors="surrogatepass")
+                            raw_slice[0] = first_b[s_col:].decode("utf-8", errors="surrogatepass")
+                        if isinstance(e_col, int) and e_col >= 0:
+                            last_b = raw_slice[-1].encode("utf-8", errors="surrogatepass")
+                            stmt_last = last_b[:e_col].decode("utf-8", errors="surrogatepass")
+                            tail_last = last_b[e_col:].decode("utf-8", errors="surrogatepass")
+                            raw_slice[-1] = (
+                                stmt_last + tail_last
+                                if tail_last.lstrip().startswith("#")
+                                else stmt_last
+                            )
                     raw_str = "".join(raw_slice).strip()
                     if raw_str:
                         stmt = raw_str
@@ -907,6 +976,7 @@ class _ScopeVisitor(ast.NodeVisitor):
         if not is_nested and stmt not in self.local_imports:
             self.local_imports.append(stmt)
         for bound_name in _extract_import_bound_names(node):
+            self._check_mangled_ident(bound_name)
             if not is_nested:
                 self.imported_names[bound_name] = stmt
             self._record_store_name(bound_name)

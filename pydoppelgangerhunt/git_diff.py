@@ -8,7 +8,11 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
-from pydoppelgangerhunt.config import find_matching_path_value, normalize_path_string
+from pydoppelgangerhunt.config import (
+    canonical_path_key,
+    find_matching_path_value,
+    normalize_path_string,
+)
 from pydoppelgangerhunt.source_lines import resolve_unit_line_bounds, unit_file_str
 
 logger = logging.getLogger(__name__)
@@ -35,6 +39,18 @@ class DiffRangeMap(Dict[str, List[Tuple[int, int]]]):
         self.target_ranges: Dict[str, List[Tuple[int, int]]] = dict(target_ranges or {})
         self.repo_ranges: Dict[str, List[Tuple[int, int]]] = dict(repo_ranges or {})
 
+    def _lookup_case_aware(
+        self, mapping: Dict[str, List[Tuple[int, int]]], f_norm: str
+    ) -> Optional[List[Tuple[int, int]]]:
+        """Looks up f_norm in mapping with Windows case-folding fallback."""
+        if f_norm in mapping:
+            return mapping[f_norm]
+        f_key = canonical_path_key(f_norm, strip_anchor=True)
+        for k, val in mapping.items():
+            if canonical_path_key(k, strip_anchor=True) == f_key:
+                return val
+        return None
+
     def get_ranges_for_unit(
         self,
         unit: Dict[str, Any],
@@ -48,16 +64,26 @@ class DiffRangeMap(Dict[str, List[Tuple[int, int]]]):
 
         # 1. Coordinate-isolated lookup based on unit_basis
         if unit_basis == "repo" and self.repo_ranges:
-            if f_norm in self.repo_ranges:
-                return self.repo_ranges[f_norm]
+            hit = self._lookup_case_aware(self.repo_ranges, f_norm)
+            if hit is not None:
+                return hit
         elif unit_basis == "target" and self.target_ranges:
-            if f_norm in self.target_ranges:
-                return self.target_ranges[f_norm]
+            hit = self._lookup_case_aware(self.target_ranges, f_norm)
+            if hit is not None:
+                return hit
 
         # 2. Tagged lookup fallback (e.g. repo:<path> or target:<path>)
         tagged_key = f"{unit_basis}:{f_norm}"
         if tagged_key in self:
             return self[tagged_key]
+        tagged_folded = f"{unit_basis}:{canonical_path_key(f_norm, strip_anchor=True)}"
+        if tagged_folded != tagged_key:
+            for k, val in self.items():
+                if k.startswith(f"{unit_basis}:") and (
+                    f"{unit_basis}:{canonical_path_key(k[len(unit_basis) + 1:], strip_anchor=True)}"
+                    == tagged_folded
+                ):
+                    return val
 
         # 3. Direct un-tagged dict key lookup
         # Do not fall back to un-tagged dictionary keys if the requested coordinate
@@ -67,7 +93,7 @@ class DiffRangeMap(Dict[str, List[Tuple[int, int]]]):
         if unit_basis == "target" and self.target_ranges:
             return None
 
-        return self.get(f_norm)
+        return self._lookup_case_aware(self, f_norm)
 
 _GIT_C_ESCAPES: Dict[int, int] = {
     ord(b"a"): 0x07,
@@ -182,8 +208,47 @@ def parse_git_diff_hunks(
     modified_ranges: Dict[str, List[Tuple[int, int]]] = {}
     current_file: Optional[str] = None
     last_source_file: Optional[str] = None
+    old_rem = 0
+    new_rem = 0
+    lines = diff_text.splitlines()
+    num_lines = len(lines)
 
-    for line in diff_text.splitlines():
+    for idx, line in enumerate(lines):
+        if line.startswith("diff --git "):
+            current_file = None
+            last_source_file = None
+            old_rem = 0
+            new_rem = 0
+            continue
+        if old_rem > 0 or new_rem > 0:
+            is_next_file_header = (
+                line.startswith("--- ")
+                and idx + 1 < num_lines
+                and lines[idx + 1].startswith("+++ ")
+                and (
+                    idx + 2 >= num_lines
+                    or lines[idx + 2].startswith(("@@ ", "--- ", "diff --git "))
+                )
+            )
+            if is_next_file_header:
+                old_rem = 0
+                new_rem = 0
+            else:
+                if line.startswith("\\"):
+                    continue
+                if line.startswith("-") and old_rem > 0:
+                    old_rem -= 1
+                    continue
+                if line.startswith("+") and new_rem > 0:
+                    new_rem -= 1
+                    continue
+                if line.startswith(" ") and old_rem > 0 and new_rem > 0:
+                    old_rem -= 1
+                    new_rem -= 1
+                    continue
+                old_rem = 0
+                new_rem = 0
+
         if line.startswith("--- "):
             current_file = None
             last_source_file = _extract_diff_header_path(line[4:])
@@ -224,7 +289,16 @@ def parse_git_diff_hunks(
                 current_file = normalize_path_string(dst, strip_anchor=False)
         elif line.startswith("@@ ") and current_file:
             parts = line.split(" ")
+            minus_parts = [p for p in parts if p.startswith("-")]
             plus_parts = [p for p in parts if p.startswith("+")]
+            old_rem = 0
+            new_rem = 0
+            if minus_parts:
+                old_spec = minus_parts[0][1:]
+                try:
+                    old_rem = int(old_spec.split(",", 1)[1]) if "," in old_spec else 1
+                except ValueError:
+                    old_rem = 0
             if plus_parts:
                 hunk_spec = plus_parts[0][1:]
                 try:
@@ -235,10 +309,11 @@ def parse_git_diff_hunks(
                     else:
                         start = int(hunk_spec)
                         count = 1
+                    new_rem = max(0, count)
                     if count > 0:
                         modified_ranges.setdefault(current_file, []).append((start, start + count - 1))
                 except ValueError:
-                    pass
+                    new_rem = 0
 
     return modified_ranges
 
@@ -267,7 +342,14 @@ def get_git_modified_line_ranges(
 ) -> Dict[str, List[Tuple[int, int]]]:
     """Extracts modified line ranges for files using git diff --unified=0."""
     diff_output = _run_git_diff(
-        ["--unified=0", "--src-prefix=a/", "--dst-prefix=b/"],
+        [
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--unified=0",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ],
         since_ref=since_ref,
         cwd=repo_root or cwd,
     )
@@ -284,7 +366,7 @@ def get_git_modified_files(
 ) -> List[str]:
     """Extracts normalized file paths of modified files from git diff."""
     diff_output = _run_git_diff(
-        ["--name-only"],
+        ["--no-color", "--name-only"],
         since_ref=since_ref,
         cwd=repo_root or cwd,
     )

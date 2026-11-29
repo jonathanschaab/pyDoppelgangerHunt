@@ -5,7 +5,11 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from pydoppelgangerhunt.config import canonical_path_key
-from pydoppelgangerhunt.source_lines import resolve_unit_line_bounds, unit_file_str
+from pydoppelgangerhunt.source_lines import (
+    parse_unit_coord,
+    resolve_unit_line_bounds,
+    unit_file_str,
+)
 
 
 class UnionFind:
@@ -51,6 +55,14 @@ def unit_key(unit: Dict[str, Any]) -> str:
     norm_file = canonical_path_key(unit_file_str(unit), strip_anchor=False)
     s, e = resolve_unit_line_bounds(unit)
     name = str(unit.get("name") or "unit")
+    if unit.get("kind") in ("comprehension", "complex_expr"):
+        try:
+            sc = parse_unit_coord(unit, "start_col", default=None)
+            ec = parse_unit_coord(unit, "end_col", default=None)
+        except (ValueError, TypeError):
+            sc, ec = None, None
+        if sc is not None and ec is not None:
+            return f"{norm_file}:{s}:{sc}-{e}:{ec}:{name}"
     return f"{norm_file}:{s}-{e}:{name}"
 
 
@@ -152,6 +164,8 @@ def cluster_clone_families(
     for sim, u1, u2 in clones:
         k1 = unit_key(u1)
         k2 = unit_key(u2)
+        if k1 == k2:
+            continue
         unit_map[k1] = u1
         unit_map[k2] = u2
         sim_matrix[(k1, k2)] = max(sim_matrix.get((k1, k2), 0.0), sim)
@@ -189,8 +203,9 @@ def cluster_clone_families(
 
     if linkage == "single":
         uf = UnionFind()
-        for _, k1, k2 in sorted_pairs:
-            uf.union(k1, k2)
+        for sim, k1, k2 in sorted_pairs:
+            if sim >= floor:
+                uf.union(k1, k2)
 
         groups: Dict[str, List[str]] = {}
         for k in all_keys:

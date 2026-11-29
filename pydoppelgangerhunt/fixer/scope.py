@@ -41,6 +41,7 @@ from pydoppelgangerhunt.fixer._df_block_flow import (  # pylint: disable=unused-
     _block_terminates,
 )
 from pydoppelgangerhunt.fixer._df_cfg import (
+    _collect_scope_direct_bindings,
     _extract_arg_names as _extract_arg_names_tuple,
     _extract_non_name_bound_names,
     _extract_type_alias_name,
@@ -238,8 +239,6 @@ def _rank_param_kind(
         if receiver_names is not None
         else ("self", "cls", "this", "klass")
     )
-    if clean in valid_receivers:
-        return 0
     kind = param_map.get(clean, "pos")
     if var_name.startswith("**") or kind == "kwarg":
         return 4
@@ -247,6 +246,8 @@ def _rank_param_kind(
         return 3
     if var_name.startswith("*") or kind == "vararg":
         return 2
+    if clean in valid_receivers:
+        return 0
     return 1
 
 
@@ -767,7 +768,7 @@ def _analyze_subroutine_conditional_live_ins(
         _register_tree_source_lines(mod_tree, full_mod_lines)
     if mod_tree is not None and u_start > 0:
         u_start_col, u_end_col = resolved_s_col, resolved_e_col
-        pre_bound, _ = _find_enclosing_pre_bound_names(
+        pre_bound, in_loop = _find_enclosing_pre_bound_names(
             mod_tree,
             u_start,
             u_end,
@@ -890,12 +891,27 @@ def _analyze_subroutine_conditional_live_ins(
                         visitor.read_before_write.append(v)
                 elif in_enclosing_class_body or v not in def_pre_bound:
                     rejected_escaping_vars.add(v)
+            enclosing_chain_locals: Set[str] = set()
+            for _cs, _ce, c_node in enclosing_chain:
+                if isinstance(c_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    enclosing_chain_locals.update(_extract_strict_fn_local_names(c_node))
+                    enclosing_chain_locals.update(_extract_arg_names_tuple(c_node.args))
+                elif isinstance(c_node, ast.ClassDef) and in_enclosing_class_body:
+                    enclosing_chain_locals.update(
+                        _collect_scope_direct_bindings(c_node.body).locals
+                    )
+            enclosing_scope_vars = (
+                enclosing_chain_locals | enc_nonlocals | set(visitor.stores)
+            )
             for v in cond_live_ins:
+                if v not in enclosing_scope_vars:
+                    rejected_escaping_vars.add(v)
+                    continue
                 if v not in def_pre_bound or (
                     in_enclosing_class_body and v not in enc_escaping
                 ):
                     rejected_escaping_vars.add(v)
-                    if v in pre_bound:
+                    if v in pre_bound or in_loop:
                         if "severed_closure_cell" not in hazards:
                             hazards.append("severed_closure_cell")
                         if "conditional_live_in" not in closure_hazard_reasons:
@@ -1114,39 +1130,37 @@ def _resolve_unit_effective_async(
     get_full_source: Callable[[], Optional[str]],
 ) -> Optional[bool]:
     """Resolves whether a unit executes inside an async context."""
+    if visitor.is_async or unit.get("kind") in ("async_function", "async_method"):
+        return True
+    if "is_async" in unit and unit.get("is_async") is not None:
+        return bool(unit.get("is_async"))
+    if getattr(visitor, "_has_processed_top_func", False):
+        return False
     is_sub_or_inner = is_subroutine or unit.get("kind") in (
         "comprehension",
         "complex_expr",
         "class",
         "data_table",
     )
-    unit_is_async = unit.get("is_async")
-    if unit_is_async is None:
-        if is_sub_or_inner and not visitor.has_yield:
-            unit_is_async = visitor.is_async
-        else:
-            s_line = parse_unit_coord(unit, "start", default=1)
-            e_line = parse_unit_coord(unit, "end", default=s_line)
-            full_src = get_full_source()
-            if full_src:
-                unit_is_async = find_enclosing_function_is_async(
-                    full_src, s_line, e_line, tree=file_tree
-                )
-            else:
-                unit_is_async = None
-    if visitor.is_async or unit.get("kind") in ("async_function", "async_method"):
-        return True
-    if "is_async" in unit and unit.get("is_async") is not None:
-        return bool(unit.get("is_async"))
-    if visitor.has_yield:
-        return bool(unit_is_async) if unit_is_async is not None else None
-    if not is_sub_or_inner and unit.get("kind") not in (
+    if not is_sub_or_inner and unit.get("kind") in (
         "function",
         "method",
-        "async_function",
-        "async_method",
+        "closure",
     ):
-        return bool(unit_is_async)
+        return False
+    if is_sub_or_inner and not visitor.has_yield:
+        return False
+    s_line = parse_unit_coord(unit, "start", default=1)
+    e_line = parse_unit_coord(unit, "end", default=s_line)
+    full_src = get_full_source()
+    if full_src or file_tree is not None:
+        return bool(
+            find_enclosing_function_is_async(
+                full_src or "", s_line, e_line, tree=file_tree
+            )
+        )
+    if visitor.has_yield:
+        return None
     return False
 
 
@@ -1340,6 +1354,7 @@ def _build_unit_scope_result_dict(
         "free_vars": io_info.free_vars,
         "nonlocals": visitor.nonlocals,
         "globals": visitor.globals,
+        "nested_globals": list(visitor.nested_globals),
         "attrs_read": visitor.attrs_read,
         "attrs_written": visitor.attrs_written,
         "param_details": visitor.param_details,
@@ -2083,6 +2098,7 @@ def _combine_unit_scope_dicts(
         "free_vars": _merge_list("free_vars"),
         "nonlocals": _merge_list("nonlocals"),
         "globals": _merge_list("globals"),
+        "nested_globals": _merge_list("nested_globals"),
         "attrs_read": _merge_list("attrs_read"),
         "attrs_written": _merge_list("attrs_written"),
         "param_details": info1["param_details"],

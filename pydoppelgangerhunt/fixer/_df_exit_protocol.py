@@ -384,9 +384,13 @@ def _handle_dunder_setattr_call(
     has_starred_or_kwargs = any(isinstance(a, ast.Starred) for a in call.args) or any(
         kw.arg is None for kw in call.keywords
     )
-    is_unbound_builtin_type = (
-        isinstance(func.value, ast.Name)
-        and func.value.id in _UNBOUND_ATTR_DUNDER_ROOTS
+    is_unbound_builtin_type = bool(
+        _direct_builtin_call_name(
+            func.value, _UNBOUND_ATTR_DUNDER_ROOTS, import_aliases
+        )
+        or any(kw.arg == "object" for kw in call.keywords)
+        or (func.attr == "__setattr__" and len(call.args) >= 3)
+        or (func.attr == "__delattr__" and len(call.args) >= 2)
     )
     if is_unbound_builtin_type:
         target_expr = _extract_call_arg(call, 0, "object")
@@ -427,6 +431,8 @@ def _scan_exit_protocol_patches_uncached(tree: ast.AST) -> ExitProtocolPatchScan
                 for item in node.items
                 if item.optional_vars is not None
             )
+        elif isinstance(node, ast.comprehension):
+            targets = (node.target,)
         elif isinstance(node, ast.Call):
             if _direct_builtin_call_name(
                 node.func, _DYNAMIC_CODE_BUILTINS, import_aliases

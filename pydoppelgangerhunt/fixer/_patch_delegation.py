@@ -8,6 +8,7 @@ import hashlib
 import logging
 from pathlib import Path
 from typing import (
+    AbstractSet,
     Any,
     Dict,
     List,
@@ -22,6 +23,8 @@ from typing import (
 from pydoppelgangerhunt.config import normalize_path_string
 from pydoppelgangerhunt._ast_compat import safe_parse_ast
 from pydoppelgangerhunt.fixer._df_cache import _get_or_parse_tree
+from pydoppelgangerhunt.fixer._df_cfg import _collect_scope_direct_bindings
+from pydoppelgangerhunt.fixer._df_visitors import _OuterExprVisitor
 from pydoppelgangerhunt.fixer.binding import (
     _extract_child_indentation,
     _get_enclosing_receiver_kind,
@@ -44,6 +47,7 @@ from pydoppelgangerhunt.fixer.source import (
     col_offset_to_char_offset,
     compute_line_offsets,
     count_physical_newlines,
+    dedent_source_text,
     detect_line_ending,
     extract_unit_comments_and_pragmas,
     is_valid_unit_coordinates,
@@ -60,6 +64,7 @@ from pydoppelgangerhunt.fixer.synthesis import (
     _order_inputs_by_rhs_loads,
     _parse_dedented_stmts,
 )
+from pydoppelgangerhunt.parser import iter_func_def_annotation_nodes
 from pydoppelgangerhunt.source_lines import (
     normalize_unit_coordinates,
     resolve_unit_line_bounds,
@@ -152,8 +157,8 @@ def check_units_overlap(
         raise TypeError(
             f"Units must be dictionaries, got {type(u1).__name__} and {type(u2).__name__}"
         )
-    f1 = normalize_path_string(unit_file_str(u1))
-    f2 = normalize_path_string(unit_file_str(u2))
+    f1 = normalize_path_string(unit_file_str(u1), strip_anchor=False)
+    f2 = normalize_path_string(unit_file_str(u2), strip_anchor=False)
     if not f1 or not f2 or not _is_same_file_path(f1, f2, repo_root=repo_root):
         return False
 
@@ -516,6 +521,28 @@ def validate_module_unit_replacements(
     )
 
 
+def _choose_async_gen_loop_var(used_names: AbstractSet[str]) -> str:
+    """Selects a collision-free loop variable name for async generator delegation."""
+    if "_item" not in used_names:
+        return "_item"
+    if "_pdh_item" not in used_names:
+        return "_pdh_item"
+    idx = 1
+    while f"_pdh_item_{idx}" in used_names:
+        idx += 1
+    return f"_pdh_item_{idx}"
+
+
+def _earliest_stmt_line(stmt: ast.stmt, default: int) -> int:
+    """Returns the earliest source line of stmt, including any leading decorators."""
+    stmt_line = int(getattr(stmt, "lineno", default) or default)
+    decs = getattr(stmt, "decorator_list", ()) or ()
+    return min(
+        [stmt_line]
+        + [int(getattr(d, "lineno", stmt_line) or stmt_line) for d in decs]
+    )
+
+
 def _build_whole_method_delegation(
     source_text: str,
     unit: Dict[str, Any],
@@ -526,6 +553,8 @@ def _build_whole_method_delegation(
     has_return: bool = True,
     is_async: bool = False,
     has_yield: bool = False,
+    *,
+    loop_var: str = "_item",
 ) -> str:
     """Builds a delegated method replacement body preserving method signature and docstring."""
     lines = split_source_lines(source_text)
@@ -573,8 +602,27 @@ def _build_whole_method_delegation(
                 if found_indent is not None:
                     body_indent = found_indent
                 first_body = matched_node.body[0]
-                fn_def_line = getattr(matched_node, "lineno", u_start)
-                if first_body.lineno == fn_def_line:
+                fn_def_line = int(getattr(matched_node, "lineno", u_start) or u_start)
+                first_body_start = _earliest_stmt_line(first_body, fn_def_line)
+                sig_colon_line: Optional[int] = None
+                sig_colon_col = -1
+                curr_depth = 0
+                for l_num in range(fn_def_line, min(first_body_start, len(lines)) + 1):
+                    c_pos, curr_depth = _scan_sig_line(
+                        lines[l_num - 1], initial_paren_depth=curr_depth
+                    )
+                    if c_pos != -1:
+                        sig_colon_line = l_num
+                        sig_colon_col = c_pos
+                        break
+                if sig_colon_line == first_body_start and sig_colon_col != -1:
+                    colon_ln = lines[sig_colon_line - 1]
+                    header = (
+                        "".join(lines[u_start - 1 : sig_colon_line - 1])
+                        + colon_ln[: sig_colon_col + 1]
+                        + "\n"
+                    )
+                elif first_body_start == fn_def_line:
                     def_line_text = lines[fn_def_line - 1]
                     b_col_raw = getattr(first_body, "col_offset", None)
                     b_char = (
@@ -589,12 +637,34 @@ def _build_whole_method_delegation(
                             same_line = def_line_text[: colon_pos + 1]
                     header = "".join(lines[u_start - 1 : fn_def_line - 1]) + same_line + "\n"
                 else:
-                    sig_end_line = first_body.lineno - 1
+                    sig_end_line = first_body_start - 1
                     if _is_docstring_node(first_body):
-                        docstring_end_line = (
+                        docstring_end_line = int(
                             getattr(first_body, "end_lineno", None)
                             or getattr(first_body, "lineno", 0)
+                            or 0
                         )
+                        if len(matched_node.body) >= 2:
+                            second_start = _earliest_stmt_line(
+                                matched_node.body[1], docstring_end_line + 1
+                            )
+                            if (
+                                second_start == docstring_end_line
+                                and 1 <= docstring_end_line <= len(lines)
+                            ):
+                                doc_end_col = getattr(first_body, "end_col_offset", None)
+                                if doc_end_col is not None:
+                                    doc_last = lines[docstring_end_line - 1]
+                                    doc_char = col_offset_to_char_offset(
+                                        doc_last, doc_end_col
+                                    )
+                                    header = (
+                                        "".join(lines[u_start - 1 : docstring_end_line - 1])
+                                        + doc_last[:doc_char].rstrip()
+                                        + "\n"
+                                    )
+                                else:
+                                    docstring_end_line = None
 
     if not header:
         if docstring_end_line is not None and docstring_end_line >= u_start:
@@ -627,8 +697,8 @@ def _build_whole_method_delegation(
     effective_async = is_async or bool(await_prefix.strip())
     if effective_async and has_yield:
         delegation_stmt = (
-            f"{body_indent}async for _item in {call_prefix}{helper_name}({args_str}):\n"
-            f"{body_indent}{body_step}yield _item\n"
+            f"{body_indent}async for {loop_var} in {call_prefix}{helper_name}({args_str}):\n"
+            f"{body_indent}{body_step}yield {loop_var}\n"
         )
     elif has_yield:
         if has_return:
@@ -689,6 +759,7 @@ def _build_unit_delegation_call(
     await_prefix: str = "",
     step: Optional[str] = None,
     preserve_boundary_pragmas: bool = True,
+    positional_target_map: bool = False,
 ) -> str:
     """Constructs replacement delegation call statement for a clone unit in refactoring patches."""
     u_start = max(1, parse_unit_coord(target_unit, "start", default=1))
@@ -723,14 +794,20 @@ def _build_unit_delegation_call(
             unit_receiver_omit = rec_name
     else:
         unit_call_prefix = ""
-        unit_receiver_omit = (
-            "receivers"
-            if t_kind in ("static", "none")
-            else ("self" if t_kind == "class" else "cls")
-        )
+        unit_receiver_omit = None
 
     effective_targets = target_inputs if target_inputs is not None else inputs
     effective_outputs = target_outputs if target_outputs is not None else outputs
+
+    used_names: Set[str] = (
+        {n.lstrip("*") for n in inputs}
+        | {n.lstrip("*") for n in effective_targets}
+        | set(effective_outputs)
+        | set(scope.get("stores", ()))
+        | set(scope.get("free_vars", ()))
+        | set(scope.get("locals", ()))
+    )
+    async_gen_loop_var = _choose_async_gen_loop_var(used_names)
 
     is_expr_unit = target_unit.get("kind") in ("comprehension", "complex_expr")
     unit_args_str = _format_call_arguments(
@@ -738,7 +815,7 @@ def _build_unit_delegation_call(
         scope.get("param_details", []),
         receiver_to_omit=unit_receiver_omit,
         target_inputs=effective_targets,
-        positional_target_map=is_expr_unit,
+        positional_target_map=is_expr_unit or positional_target_map,
     )
 
     is_whole_method = target_unit.get("kind") in (
@@ -764,9 +841,15 @@ def _build_unit_delegation_call(
             has_return=has_return,
             is_async=bool(scope.get("is_async")),
             has_yield=bool(scope.get("has_yield")),
+            loop_var=async_gen_loop_var,
         )
 
     if is_expr_unit:
+        is_expr_has_yield = bool(scope.get("has_yield"))
+        is_expr_async = bool(scope.get("is_async")) or bool(await_prefix.strip())
+        if is_expr_has_yield and is_expr_async:
+            return ""
+        is_sync_gen_expr = is_expr_has_yield and not is_expr_async
         call_expr = f"{unit_call_prefix}{helper_name}({unit_args_str})"
         if not _is_subline_unit(target_unit):
             u_end = max(u_start, parse_unit_coord(target_unit, "end", default=u_start))
@@ -844,7 +927,15 @@ def _build_unit_delegation_call(
 
             if assign_prefix is None:
                 return ""
-            rep_call = f"{indent}{assign_prefix}{await_prefix}{call_expr}\n"
+            if is_sync_gen_expr:
+                delegated_rhs = (
+                    f"yield from {call_expr}"
+                    if assign_prefix == ""
+                    else f"(yield from {call_expr})"
+                )
+            else:
+                delegated_rhs = f"{await_prefix}{call_expr}"
+            rep_call = f"{indent}{assign_prefix}{delegated_rhs}\n"
             if not preserve_boundary_pragmas:
                 return rep_call
             attached_pragmas = [
@@ -863,15 +954,22 @@ def _build_unit_delegation_call(
             if dedup_pragmas:
                 return rep_call.rstrip("\r\n") + "  " + "  ".join(dedup_pragmas) + "\n"
             return rep_call
-        return f"{await_prefix}{call_expr}"
+        if is_sync_gen_expr:
+            return f"(yield from {call_expr})"
+        if await_prefix.strip():
+            return f"({await_prefix}{call_expr})"
+        return call_expr
 
     call_expr = f"{unit_call_prefix}{helper_name}({unit_args_str})"
     rep_step = step or ("\t" if "\t" in indent else "    ")
     if bool(scope.get("has_yield")) and bool(scope.get("is_async")):
-        return (
-            f"{indent}async for _item in {call_expr}:\n"
-            f"{indent}{rep_step}yield _item\n"
+        async_gen_rep = (
+            f"{indent}async for {async_gen_loop_var} in {call_expr}:\n"
+            f"{indent}{rep_step}yield {async_gen_loop_var}\n"
         )
+        if _has_unconditional_terminal_return(target_unit, orig_lines):
+            async_gen_rep += f"{indent}return\n"
+        return async_gen_rep
 
     is_sync_gen = bool(scope.get("has_yield"))
     if _has_unconditional_terminal_return(target_unit, orig_lines):
@@ -1165,6 +1263,7 @@ def _delegate_unit_in_plan(
     await_prefix: str,
     binding: str = "module",
     step: Optional[str] = None,
+    positional_target_map: bool = False,
 ) -> None:
     """Builds and records a delegation call replacement for a unit inside a file plan.
 
@@ -1197,6 +1296,7 @@ def _delegate_unit_in_plan(
         await_prefix=await_prefix,
         step=step,
         preserve_boundary_pragmas=False,
+        positional_target_map=positional_target_map,
     )
     if not rep_stmt:
         raise _DelegationCallError(
@@ -1262,6 +1362,8 @@ def _wire_cross_module_host_delegation(
     t_inputs2: Optional[List[str]],
     target_outs2: Optional[List[str]],
     await_prefix: str,
+    *,
+    positional_target_map: bool = False,
 ) -> None:
     """Wires cross-module import and delegation from target module to host module."""
     if replace_clones:
@@ -1278,6 +1380,7 @@ def _wire_cross_module_host_delegation(
             target_outputs=target_outs2,
             await_prefix=await_prefix,
             binding="module",
+            positional_target_map=positional_target_map,
         )
     else:
         f1_plan.comments.append(
@@ -1316,6 +1419,8 @@ def _finalize_host_unit_and_helper(
     missing_imports: Sequence[str],
     await_prefix: str,
     replace_clones: bool,
+    *,
+    positional_target_map: bool = False,
 ) -> None:
     """Delegates host clone unit if replace_clones is enabled and attaches synthesized helper."""
     if replace_clones:
@@ -1331,6 +1436,7 @@ def _finalize_host_unit_and_helper(
             await_prefix=await_prefix,
             binding=binding,
             step=step,
+            positional_target_map=positional_target_map,
         )
     _attach_helper_to_plan(
         plan,
@@ -1339,6 +1445,69 @@ def _finalize_host_unit_and_helper(
         helper_code=helper_code,
         missing_imports=missing_imports,
     )
+
+
+def _collect_helper_eager_refs(
+    module_helpers: Sequence[str],
+    *,
+    has_future_annotations: bool,
+) -> Set[str]:
+    """Collects free identifier names evaluated eagerly at helper definition time."""
+    refs: Set[str] = set()
+    for h_code in module_helpers:
+        h_tree = safe_parse_ast(dedent_source_text(h_code))
+        if h_tree is None:
+            continue
+        for stmt in h_tree.body:
+            if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            eager_nodes: List[ast.AST] = list(stmt.decorator_list)
+            for d_node in list(stmt.args.defaults) + list(stmt.args.kw_defaults):
+                if d_node is not None:
+                    eager_nodes.append(d_node)
+            if not has_future_annotations:
+                eager_nodes.extend(iter_func_def_annotation_nodes(stmt))
+            for expr in eager_nodes:
+                try:
+                    visitor = _OuterExprVisitor()
+                    visitor.visit(expr)
+                    refs.update(visitor.names)
+                except RecursionError:
+                    pass
+    return refs
+
+
+def _find_safe_module_helper_insertion_index(
+    lines: List[str],
+    module_helpers: Sequence[str],
+) -> int:
+    """Finds a module helper insertion index placed after all referenced top-level definitions."""
+    base_idx = _find_module_helper_insertion_index(lines)
+    if not module_helpers:
+        return base_idx
+    mod_tree = safe_parse_ast("".join(lines))
+    if mod_tree is None:
+        return base_idx
+    has_future_ann = any(
+        isinstance(stmt, ast.ImportFrom)
+        and stmt.module == "__future__"
+        and any(alias.name == "annotations" for alias in stmt.names)
+        for stmt in mod_tree.body
+    )
+    eager_refs = _collect_helper_eager_refs(
+        module_helpers, has_future_annotations=has_future_ann
+    )
+    if not eager_refs:
+        return base_idx
+    safe_idx = base_idx
+    for stmt in mod_tree.body:
+        direct = _collect_scope_direct_bindings([stmt])
+        if set(direct.locals) & eager_refs:
+            stmt_end = int(
+                getattr(stmt, "end_lineno", None) or getattr(stmt, "lineno", 0) or 0
+            )
+            safe_idx = max(safe_idx, stmt_end)
+    return min(max(safe_idx, base_idx), len(lines))
 
 
 def _render_file_patch_plan(
@@ -1520,7 +1689,9 @@ def _render_file_patch_plan(
     lines_with_imports = _insert_imports_into_module(c_lines, deduped_imports)
 
     if plan.module_helpers:
-        ins_idx = _find_module_helper_insertion_index(lines_with_imports)
+        ins_idx = _find_safe_module_helper_insertion_index(
+            lines_with_imports, plan.module_helpers
+        )
         all_h_lines: List[str] = []
         for h_code in plan.module_helpers:
             all_h_lines.extend(

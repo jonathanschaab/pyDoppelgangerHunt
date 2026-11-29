@@ -12,8 +12,24 @@ import os
 from pathlib import Path
 import posixpath
 import sys
-from typing import AbstractSet, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import AbstractSet, Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple, Union
 import unicodedata
+
+
+def _coerce_fspath_str(path_val: Any) -> str:
+    """Coerces str, CanonicalPath, or str-backed os.PathLike to a stripped-EOL string."""
+    if path_val is None:
+        return ""
+    raw_val: object = getattr(path_val, "raw", path_val)
+    if isinstance(raw_val, os.PathLike):
+        try:
+            fsp = os.fspath(raw_val)
+        except TypeError:
+            return ""
+        if not isinstance(fsp, str):
+            return ""
+        return fsp.rstrip("\r\n")
+    return str(raw_val or "").rstrip("\r\n")
 
 
 def parse_notebook_cell_anchor(
@@ -33,17 +49,7 @@ def parse_notebook_cell_anchor(
     """
     if path_str is None:
         return None
-    raw_val: object = getattr(path_str, "raw", path_str)
-    if isinstance(raw_val, os.PathLike):
-        try:
-            fsp = os.fspath(raw_val)
-        except TypeError:
-            return None
-        if not isinstance(fsp, str):
-            return None
-        raw = fsp.rstrip("\r\n")
-    else:
-        raw = str(raw_val or "").rstrip("\r\n")
+    raw = _coerce_fspath_str(path_str)
     if "#" not in raw:
         return None
     last_seg = raw.replace("\\", "/").rsplit("/", 1)[-1]
@@ -81,16 +87,7 @@ def normalize_lexical_posix(
     """
     if path_str is None:
         return ""
-    if isinstance(path_str, os.PathLike):
-        try:
-            fsp = os.fspath(path_str)
-        except TypeError:
-            return ""
-        if not isinstance(fsp, str):
-            return ""
-        raw = fsp.rstrip("\r\n")
-    else:
-        raw = str(path_str).rstrip("\r\n")
+    raw = _coerce_fspath_str(path_str)
     if not raw or not raw.strip():
         return ""
 
@@ -106,7 +103,7 @@ def normalize_lexical_posix(
 
     norm = raw.replace("\\", "/")
     while norm.startswith("./"):
-        norm = norm[2:]
+        norm = norm[2:].lstrip("/")
 
     if sys.platform == "darwin":
         norm = unicodedata.normalize("NFC", norm)
@@ -121,7 +118,7 @@ def normalize_lexical_posix(
 def _resolve_relative_segments(rel: str) -> Optional[str]:
     """Resolves '.' and '..' segments in a relative path, returning None on parent escape."""
     rel_parts = rel.split("/")
-    if ".." not in rel_parts and "." not in rel_parts:
+    if ".." not in rel_parts and "." not in rel_parts and "" not in rel_parts:
         return rel
     resolved_segments: List[str] = []
     for seg in rel_parts:
@@ -158,28 +155,37 @@ def lexical_relative_to(
     b_clean = base_posix.rstrip("/")
 
     # Handle filesystem root base ("/") as a special case
-    if base_posix and set(base_posix) == {"/"}:
+    if base_posix and not base_posix.startswith("//") and set(base_posix) == {"/"}:
+        if not path_posix.startswith("/") or path_posix.startswith("//"):
+            return None
         if not p_clean:
             return ""
-        if (len(p_clean) >= 2 and p_clean[1] == ":") or p_clean.startswith("//"):
+        if len(p_clean) >= 2 and p_clean[1] == ":":
             return None
         return _resolve_relative_segments(p_clean.lstrip("/"))
 
     if not b_clean:
         is_abs = p_clean.startswith("/") or (len(p_clean) >= 2 and p_clean[1] == ":")
-        return None if is_abs else p_clean
+        return None if is_abs else _resolve_relative_segments(p_clean)
 
-    p_compare = p_clean.lower() if case_fold else p_clean
-    b_compare = b_clean.lower() if case_fold else b_clean
+    if p_clean.startswith("/") != b_clean.startswith("/") or p_clean.startswith(
+        "//"
+    ) != b_clean.startswith("//"):
+        return None
 
-    if p_compare == b_compare:
+    p_segs = [seg for seg in p_clean.split("/") if seg]
+    b_segs = [seg for seg in b_clean.split("/") if seg]
+    if len(p_segs) < len(b_segs):
+        return None
+
+    p_prefix = [seg.lower() for seg in p_segs[: len(b_segs)]] if case_fold else p_segs[: len(b_segs)]
+    b_prefix = [seg.lower() for seg in b_segs] if case_fold else b_segs
+    if p_prefix != b_prefix:
+        return None
+
+    if len(p_segs) == len(b_segs):
         return ""
-
-    prefix = b_compare + "/"
-    if p_compare.startswith(prefix):
-        return _resolve_relative_segments(p_clean[len(prefix):])
-
-    return None
+    return _resolve_relative_segments("/".join(p_segs[len(b_segs) :]))
 
 
 def _join_lexical_posix(base: str, rel: str) -> str:
@@ -226,19 +232,20 @@ class CanonicalPath:
 
 
 def _normalize_root_directory(
-    root: Union[str, Path],
+    root: Union[str, os.PathLike[str]],
     is_windows: bool,
 ) -> Tuple[Path, Path, str]:
     """Resolves and normalizes a root directory path across OS platforms.
 
     Args:
-        root: Directory path as string or Path object.
+        root: Directory path as string or PathLike object.
         is_windows: Whether to operate in Windows filesystem mode.
 
     Returns:
         Tuple of (path_obj, resolved_path_obj, lexical_posix_str).
     """
-    norm_raw = normalize_lexical_posix(str(root))
+    root_str = _coerce_fspath_str(root)
+    norm_raw = normalize_lexical_posix(root_str)
     has_drive = len(norm_raw) >= 2 and norm_raw[1] == ":"
     is_unc = norm_raw.startswith("//") and is_windows
 
@@ -361,7 +368,7 @@ class CanonicalPathResolver:
         self.diff_target_keys = None
         self.diff_repo_keys = None
 
-    def invalidate_path(self, path: Union[str, Path, CanonicalPath]) -> None:
+    def invalidate_path(self, path: Union[str, os.PathLike[str], CanonicalPath]) -> None:
         """Invalidates memoized path resolutions for a specific path.
 
         Allows long-running language server (LSP) or file-watcher daemon processes
@@ -369,7 +376,7 @@ class CanonicalPathResolver:
         the entire resolution cache. Handles platform separator differences (Windows backslashes
         vs POSIX slashes), case-folding, and parent notebook anchor invalidation.
         """
-        raw_str = str(getattr(path, "raw", path) or "").rstrip("\r\n")
+        raw_str = _coerce_fspath_str(path)
         if not raw_str:
             return
         norm_target = normalize_lexical_posix(raw_str)
@@ -399,14 +406,14 @@ class CanonicalPathResolver:
 
     def resolve(
         self,
-        path: Optional[Union[str, Path, CanonicalPath]],
+        path: Optional[Union[str, os.PathLike[str], CanonicalPath]],
         basis: str = "auto",
         strip_anchor: bool = False,
     ) -> CanonicalPath:
         """Resolves raw path into a CanonicalPath dataclass.
 
         Args:
-            path: Input path string, Path object, or existing CanonicalPath.
+            path: Input path string, PathLike object, or existing CanonicalPath.
             basis: Coordinate basis for relative paths:
                 - "auto": infers basis from path format and prefixes
                 - "target" / "target_relative": relative to target directory
@@ -423,7 +430,7 @@ class CanonicalPathResolver:
                 return path
             path = path.raw
 
-        raw_str = str(path).rstrip("\r\n")
+        raw_str = _coerce_fspath_str(path)
         cache_key = (raw_str, basis, bool(strip_anchor))
         cached = self._cache.get(cache_key)
         if cached is not None:
@@ -594,8 +601,8 @@ class CanonicalPathResolver:
            identical subpath suffixes across different module packages. Set allow_suffix_fallback=False
            for strict canonical boundary isolation.
         """
-        s_a = str(path_a or "").rstrip("\r\n")
-        s_b = str(path_b or "").rstrip("\r\n")
+        s_a = _coerce_fspath_str(path_a)
+        s_b = _coerce_fspath_str(path_b)
         if not s_a or not s_b:
             return False
 
@@ -704,8 +711,19 @@ class CanonicalPathResolver:
             dr_keys = getattr(diff_keys, "diff_repo_keys")
         if dt_keys is None and self.diff_target_keys is not None:
             if self._bound_diff_id is not None and self._bound_diff_id == id(diff_keys):
-                dt_keys = self.diff_target_keys
-                dr_keys = self.diff_repo_keys
+                cached = self._tagged_keys_cache
+                bound_valid = (
+                    cached is not None
+                    and cached[0] == id(diff_keys)
+                    and cached[1] == len(diff_keys)
+                    and (
+                        isinstance(diff_keys, frozenset)
+                        or (len(cached) > 6 and cached[6] is not None and diff_keys == cached[6])
+                    )
+                )
+                if bound_valid:
+                    dt_keys = self.diff_target_keys
+                    dr_keys = self.diff_repo_keys
         return dt_keys, dr_keys
 
     def _probe_keys_in_diff(
@@ -779,6 +797,13 @@ class CanonicalPathResolver:
         if not unit_file or not diff_keys:
             return False
 
+        explicit_subsets = (
+            (diff_target_keys is not None and diff_repo_keys is not None)
+            or (
+                hasattr(diff_keys, "diff_target_keys")
+                and hasattr(diff_keys, "diff_repo_keys")
+            )
+        )
         dt_keys, dr_keys = self._resolve_coordinate_diff_keys(
             diff_keys, diff_target_keys, diff_repo_keys
         )
@@ -812,10 +837,16 @@ class CanonicalPathResolver:
                 if has_tagged is None:
                     has_tagged = any(k.startswith(("repo:", "target:")) for k in diff_keys)
                 sample_key = next(iter(diff_keys), None) if diff_keys else None
+                if not explicit_subsets:
+                    dt_keys = None
+                    dr_keys = None
                 if has_tagged and (dt_keys is None or dr_keys is None):
                     dt_keys = {k[7:] for k in diff_keys if k.startswith("target:")}
                     dr_keys = {k[5:] for k in diff_keys if k.startswith("repo:")}
                 snapshot = diff_keys if isinstance(diff_keys, frozenset) else frozenset(diff_keys)
+                if self._bound_diff_id == diff_id and not explicit_subsets:
+                    self.diff_target_keys = dt_keys
+                    self.diff_repo_keys = dr_keys
                 self._tagged_keys_cache = (
                     diff_id,
                     diff_len,
@@ -839,7 +870,7 @@ class CanonicalPathResolver:
 
         # Stripped anchor match (for documented notebook cell anchors like .ipynb#cell_1 or .ipynb#cell1)
         if strip_anchor:
-            raw_str = str(getattr(unit_file, "raw", unit_file) or "")
+            raw_str = _coerce_fspath_str(unit_file)
             if parse_notebook_cell_anchor(raw_str) is not None:
                 return self._probe_keys_in_diff(
                     self.target_key(unit_file, basis=basis, strip_anchor=True),

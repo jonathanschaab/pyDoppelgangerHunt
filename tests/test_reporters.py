@@ -2333,3 +2333,132 @@ def test_resolve_cached_unit_source_and_tree_uses_typed_cache_keys(tmp_path: Pat
     assert all(isinstance(k, _ReportFileCacheKey) for k in cache)
     assert any(k.is_missing for k in cache)
     assert any(not k.is_missing for k in cache)
+
+
+def test_reporters_security_escaping_identifiers_medoid_and_pathlike(tmp_path: Path) -> None:
+    """Verifies HTML grade XSS escaping, GHA annotation escaping, sanitized helper names, medoid identity, and PathLike targets."""
+    import json  # pylint: disable=import-outside-toplevel
+    from collections import OrderedDict  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.reporters import (  # pylint: disable=import-outside-toplevel,protected-access
+        _extract_unit_lines_for_report,
+        format_github_annotations,
+        format_json_report,
+        format_sarif_report,
+        generate_html_report,
+        resolve_cached_unit_source_and_tree,
+        synthesize_refactoring_suggestion,
+    )
+
+    # 1. HTML grade XSS escaping & PathLike target
+    html_out = generate_html_report(
+        [],
+        tmp_path,
+        0.9,
+        stats={
+            "dry_score": 80.0,
+            "grade": '<img src=x onerror="alert(1)">',
+            "sloc": 10,
+            "dloc": 2,
+            "duplication_pct": 20.0,
+        },
+        families=[
+            {
+                "family_id": "FAM-1",
+                "member_count": 2,
+                "avg_similarity": 0.95,
+                "medoid": {"file": "a.py", "start": 1, "end": 5, "name": "run"},
+                "members": [
+                    {"file": "a.py", "start": 1, "end": 5, "name": "run"},
+                    {"file": "b.py", "start": 1, "end": 5, "name": "run"},
+                ],
+            }
+        ],
+    )
+    assert "<img src=x" not in html_out
+    assert "&lt;img src=x" in html_out
+    assert html_out.count("<strong>[medoid]</strong>") == 1
+
+    # 2. GitHub Actions annotation escaping
+    anns = format_github_annotations(
+        [
+            (
+                0.95,
+                {"file": "a,b:c%d.py", "start": 1, "end": 2, "name": "f\n::error::pwn"},
+                {"file": "b.py", "start": 3, "end": 4, "name": "g%20"},
+            )
+        ]
+    )
+    assert "file=a%2Cb%3Ac%25d.py" in anns[0]
+    assert "\n" not in anns[0]
+    assert "%0A" in anns[1]
+    assert "%25" in anns[0]
+
+    # 3. PathLike JSON & SARIF serialization
+    assert json.dumps(format_json_report([], tmp_path, 0.9))
+    assert json.dumps(format_sarif_report([], tmp_path, 0.9))
+
+    # 4. Preloaded miss on unanchored .ipynb does not read raw JSON from disk
+    nb_path = tmp_path / "raw.ipynb"
+    nb_path.write_text('{"cells": [], "nbformat": 4}', encoding="utf-8")
+    assert (
+        _extract_unit_lines_for_report(
+            {"file": "raw.ipynb", "start": 1, "end": 2},
+            str(tmp_path),
+            None,
+            preloaded=True,
+        )
+        == []
+    )
+    # Valid .py inside dir.ipynb#1/ keeps placeholder
+    py_under_hash_dir = _extract_unit_lines_for_report(
+        {"file": "dir.ipynb#1/mod.py", "name": "fn", "start": 1, "end": 2},
+        str(tmp_path),
+        None,
+        preloaded=True,
+    )
+    assert py_under_hash_dir == ["# Source for fn lines 1-2\n"]
+
+    # 5. Cache anchor normalization (#cell_1 vs #cell1 share one key) & PathLike repo_root
+    nb2 = tmp_path / "nb.ipynb"
+    nb2.write_text(
+        json.dumps(
+            {
+                "cells": [
+                    {"cell_type": "code", "source": ["a = 1\n"]},
+                    {"cell_type": "code", "source": ["b = 2\n"]},
+                ],
+                "nbformat": 4,
+            }
+        ),
+        encoding="utf-8",
+    )
+    cache: OrderedDict[Any, tuple[str | None, Any]] = OrderedDict()
+    r1 = resolve_cached_unit_source_and_tree(
+        {"file": "nb.ipynb#cell_1", "start": 1, "end": 1},
+        repo_root=tmp_path,
+        file_cache=cache,
+    )
+    r2 = resolve_cached_unit_source_and_tree(
+        {"file": "nb.ipynb#cell1", "start": 1, "end": 1},
+        repo_root=tmp_path,
+        file_cache=cache,
+    )
+    assert r1[0] == r2[0] == "a = 1\n"
+    assert len(cache) == 1
+
+    # 6. Hyphenated unit names synthesize valid Python identifiers
+    src = (
+        "def f1(x: int) -> int:\n"
+        "    a = x + 1\n"
+        "    b = a * 2\n"
+        "    return b\n\n"
+        "def f2(x: int) -> int:\n"
+        "    a = x + 1\n"
+        "    b = a * 2\n"
+        "    return b\n"
+    )
+    u_a = {"name": "f1:stmts_2-4", "file": "mod.py", "start": 2, "end": 4, "kind": "statement_window", "source_text": src}
+    u_b = {"name": "f2:stmts_2-4", "file": "mod.py", "start": 7, "end": 9, "kind": "statement_window", "source_text": src}
+    sug = synthesize_refactoring_suggestion(u_a, u_b)
+    assert "def _shared_stmts_2_4(" in sug, sug
+    assert "skipped as structurally incompatible" not in sug, sug

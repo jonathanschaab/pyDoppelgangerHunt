@@ -158,7 +158,7 @@ class AnalysisSession:
         self.node_to_roots: Dict[ast.AST, List[ast.AST]] = {}
         self.buckets: Dict[_SessionBucket, OrderedDict[Any, Any]] = {}
         self.tree_source_lines: OrderedDict[ast.AST, Tuple[str, ...]] = OrderedDict()
-        self.ephemeral_ast_ids: Set[int] = set()
+        self.ephemeral_asts: weakref.WeakSet[ast.AST] = weakref.WeakSet()
 
     def clear(self) -> None:
         """Clears all session-local AST maps and memoization buckets."""
@@ -167,7 +167,7 @@ class AnalysisSession:
             self.node_to_roots.clear()
             self.buckets.clear()
             self.tree_source_lines.clear()
-            self.ephemeral_ast_ids.clear()
+            self.ephemeral_asts.clear()
 
     def get_bucket(self, bucket: _SessionBucket) -> OrderedDict[Any, Any]:
         """Returns the session-local LRU OrderedDict for bucket."""
@@ -177,6 +177,24 @@ class AnalysisSession:
                 existing = OrderedDict()
                 self.buckets[bucket] = existing
             return existing
+
+    def get(
+        self,
+        bucket: _SessionBucket,
+        key: Any,
+        default: Any = None,
+    ) -> Any:
+        """Thread-safely retrieves and refreshes LRU recency for key in bucket."""
+        try:
+            hash(key)
+        except TypeError:
+            return default
+        with self._lock:
+            store = self.buckets.get(bucket)
+            if store is not None and key in store:
+                store.move_to_end(key)
+                return store[key]
+        return default
 
     def get_or_compute_with_hit(
         self,
@@ -365,7 +383,10 @@ def _mark_ephemeral_unit_ast(node: ast.AST) -> ast.AST:
     sess = _active_analysis_session.get()
     if sess is not None:
         with sess._lock:  # pylint: disable=protected-access
-            sess.ephemeral_ast_ids.add(id(node))
+            try:
+                sess.ephemeral_asts.add(node)
+            except TypeError:
+                pass
     return node
 
 
@@ -381,13 +402,15 @@ def _is_ephemeral_unit_ast(node: Optional[ast.AST]) -> bool:
     """Returns True when node is marked as an ephemeral synthetic unit AST wrapper."""
     if node is None or not isinstance(node, ast.AST):
         return False
-    node_id = id(node)
-    if node_id in _active_ephemeral_ast_ids.get():
+    if id(node) in _active_ephemeral_ast_ids.get():
         return True
     sess = _active_analysis_session.get()
     if sess is not None:
         with sess._lock:  # pylint: disable=protected-access
-            return node_id in sess.ephemeral_ast_ids
+            try:
+                return node in sess.ephemeral_asts
+            except TypeError:
+                return False
     return False
 
 
@@ -469,13 +492,35 @@ def _get_scope_ancestor_map(tree: ast.AST) -> Mapping[ast.AST, ast.AST]:
     return _get_scope_parent_map(tree, use_cache=True)
 
 
+def _parent_map_has_ancestor(
+    pmap: Mapping[ast.AST, ast.AST],
+    node: ast.AST,
+    ancestor: ast.AST,
+) -> bool:
+    """Walks child-to-parent links in pmap to verify ancestor strictly encloses node."""
+    curr: Optional[ast.AST] = node
+    visited: Set[int] = set()
+    while curr is not None:
+        curr_id = id(curr)
+        if curr_id in visited:
+            return False
+        visited.add(curr_id)
+        parent = pmap.get(curr)
+        if parent is ancestor:
+            return True
+        curr = parent
+    return False
+
+
 def _tree_contains_scope_node(tree: ast.AST, node: ast.AST) -> bool:
-    """Returns True if node is tree or belongs to tree."""
+    """Returns True if node is tree or a descendant of tree."""
     if _is_ephemeral_unit_ast(node):
         return False
     if node is tree:
         return True
-    return node in _get_scope_parent_map(tree, use_cache=True)
+    return _parent_map_has_ancestor(
+        _get_scope_parent_map(tree, use_cache=True), node, tree
+    )
 
 
 def _split_source_lines_stripped(source_text: str) -> Tuple[str, ...]:

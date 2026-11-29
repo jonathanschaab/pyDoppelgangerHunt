@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from enum import Enum
+import sys
 from typing import (
     AbstractSet,
     Any,
@@ -63,6 +64,7 @@ from pydoppelgangerhunt.fixer._df_prov_exprs import (
     _bind_expr_target_provenance,
     _merge_prior_clause_guard_and_binds,
     _merge_prior_compound_clause_prov,
+    _snapshot_rhs_expr_provs,
     _update_import_stmt_provenance,
     _update_suppress_provenance_from_expr_walrus,
 )
@@ -89,7 +91,6 @@ from pydoppelgangerhunt.fixer._df_with_rules import (
     _classify_with_item_suppression,
     _clear_store_target_provenance,
     _conservatively_update_prov_at_depth_limit,
-    _exprs_may_invoke_cross_scope_mutator,
     _extract_definite_target_names,
     _extract_shallow_deleted_names,
     _find_ctx_manager_wildcard_match,
@@ -100,14 +101,19 @@ from pydoppelgangerhunt.fixer._df_with_rules import (
     _is_non_raising_store_target,
     _is_proven_non_suppressing_call,
     _is_proven_non_suppressing_target_expr,
+    _is_pure_non_mutating_ctx_expr,
     _is_suppress_alias_target_expr,
     _iter_shallow_scope_body_nodes,
+    _log_wildcard_non_suppressing_ctx_manager,
     _looks_like_suppressing_ctx_manager,
     _resolve_tracked_factory_qualname,
     _unpack_fallback_rhs_is_suspicious,
     _warn_heuristic_non_suppressing_ctx_manager,
 )
-from pydoppelgangerhunt.parser import iter_nested_scope_header_nodes
+from pydoppelgangerhunt.parser import (
+    iter_func_def_annotation_nodes,
+    iter_nested_scope_header_nodes,
+)
 
 
 class _FuncDefCtxKind(Enum):
@@ -320,24 +326,64 @@ def _collect_scope_escaping_into(
     return scope_globs, scope_nonlocs
 
 
+def _compute_nested_scope_local_prov(
+    curr_scope: Union[ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef],
+    outer_prov: _SuppressProvenance,
+    own_locals: AbstractSet[str],
+    *,
+    _depth: int = 0,
+) -> _SuppressProvenance:
+    """Computes conservative local provenance inside curr_scope without re-entering cross-scope scans."""
+    if _depth > _MAX_AST_RECURSION_DEPTH:
+        return outer_prov
+    seed_prov = outer_prov
+    if isinstance(curr_scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        for local_name in own_locals | _extract_node_type_param_names(curr_scope):
+            seed_prov = seed_prov.clear_name(local_name)
+    body_res = _update_prov_and_term_from_stmts(
+        curr_scope.body,
+        seed_prov,
+        in_branch=True,
+        _scan_cross_scope=False,
+        _depth=_depth + 1,
+    )
+    return (
+        seed_prov.merge_branch_conservative(body_res.mid_prov)
+        .merge_branch_conservative(body_res.prov)
+    )
+
+
 def _extract_nested_cross_scope_mutations(
     scope_stmt: ast.AST,
     prov: _SuppressProvenance,
+    *,
+    _depth: int = 0,
 ) -> Tuple[Set[str], Set[str], Set[str]]:
     """Extracts (mutated, suppressor_targets, suspicious_targets) for global/nonlocal stores in nested scopes."""
     acc = _CrossScopeMutationAcc(set(), set(), set())
-    work: List[Tuple[ast.AST, frozenset[str]]] = [(scope_stmt, frozenset())]
+    if _depth > _MAX_AST_RECURSION_DEPTH or not any(
+        isinstance(n, (ast.Global, ast.Nonlocal)) for n in ast.walk(scope_stmt)
+    ):
+        return acc.mutated, acc.sup_targets, acc.susp_targets
+    work: List[Tuple[ast.AST, frozenset[str], _SuppressProvenance]] = [
+        (scope_stmt, frozenset(), prov)
+    ]
     while work:
-        curr_scope, anc_locals = work.pop()
+        curr_scope, anc_locals, curr_prov = work.pop()
         if not isinstance(
             curr_scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
         ):
             continue
         shallow_nodes = tuple(_iter_shallow_scope_body_nodes(curr_scope))
-        sc_globs, sc_nonlocs = _collect_scope_escaping_into(
-            shallow_nodes, anc_locals, prov, acc
-        )
+        sc_globs: Set[str] = set()
+        sc_nonlocs: Set[str] = set()
+        for sub in shallow_nodes:
+            if isinstance(sub, ast.Global):
+                sc_globs.update(sub.names)
+            elif isinstance(sub, ast.Nonlocal):
+                sc_nonlocs.update(sub.names)
         if isinstance(curr_scope, ast.ClassDef):
+            own_locals: Set[str] = set()
             next_anc = anc_locals
         else:
             own_locals = (
@@ -349,11 +395,23 @@ def _extract_nested_cross_scope_mutations(
                 - sc_nonlocs
             )
             next_anc = anc_locals | frozenset(own_locals)
-        for sub in shallow_nodes:
-            if isinstance(sub, _DEFERRED_DEF_SCOPE_TYPES) and not isinstance(
-                sub, ast.Lambda
-            ):
-                work.append((sub, next_anc))
+        child_scopes = [
+            sub
+            for sub in shallow_nodes
+            if isinstance(sub, _DEFERRED_DEF_SCOPE_TYPES)
+            and not isinstance(sub, ast.Lambda)
+        ]
+        escaping = sc_globs | (sc_nonlocs - anc_locals)
+        if escaping or child_scopes:
+            eff_prov = _compute_nested_scope_local_prov(
+                curr_scope, curr_prov, own_locals, _depth=_depth + 1
+            )
+        else:
+            eff_prov = curr_prov
+        if escaping:
+            _collect_scope_escaping_into(shallow_nodes, anc_locals, eff_prov, acc)
+        for sub in child_scopes:
+            work.append((sub, next_anc, eff_prov))
     return acc.mutated, acc.sup_targets, acc.susp_targets
 
 
@@ -372,6 +430,7 @@ def _update_prov_and_term_from_stmts(
     in_branch: bool = True,
     strict_with_suppression: bool = False,
     extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
+    _scan_cross_scope: bool = True,
     _depth: int = 0,
 ) -> _ProvWalkResult:
     """Applies provenance and termination analysis across a statement sequence in one pass."""
@@ -387,6 +446,7 @@ def _update_prov_and_term_from_stmts(
             in_branch=in_branch,
             strict_with_suppression=strict_with_suppression,
             extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+            _scan_cross_scope=_scan_cross_scope,
             _depth=_depth + 1,
         )
         cur_prov = step.prov
@@ -456,8 +516,8 @@ def _update_assign_or_delete_stmt_provenance(
 ) -> _SuppressProvenance:
     """Updates provenance for Assign, AnnAssign, AugAssign, Delete, and TypeAlias statements."""
     if isinstance(stmt, ast.Assign):
-        rhs_prov = _advance_prov_through_exprs(
-            (stmt.value,),
+        rhs_prov, rhs_snaps = _snapshot_rhs_expr_provs(
+            stmt.value,
             prov,
             allow_positive=allow_positive,
             extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
@@ -477,53 +537,63 @@ def _update_assign_or_delete_stmt_provenance(
                 allow_positive=allow_positive,
                 extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
                 target_prov=prov,
+                expr_prov_snapshots=rhs_snaps,
             )
         return prov
 
-    if isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
-        rhs_prov = (
-            _advance_prov_through_exprs(
-                (stmt.value,),
+    if isinstance(stmt, ast.AnnAssign):
+        if isinstance(stmt.value, ast.AST):
+            rhs_prov, rhs_snaps = _snapshot_rhs_expr_provs(
+                stmt.value,
                 prov,
                 allow_positive=allow_positive,
                 extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
             )
-            if isinstance(stmt.value, ast.AST)
-            else prov
-        )
-        ann_expr = getattr(stmt, "annotation", None)
+        else:
+            rhs_prov, rhs_snaps = prov, {}
         prov = rhs_prov
-        if isinstance(ann_expr, ast.AST):
-            prov = _advance_prov_through_exprs(
-                (ann_expr,),
+        if isinstance(stmt.annotation, ast.AST):
+            ann_prov = _advance_prov_through_exprs(
+                (stmt.annotation,),
                 prov,
                 allow_positive=False,
                 extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
             )
-        if isinstance(stmt.target, ast.AST):
-            prov = _advance_prov_through_exprs(
-                (stmt.target,),
-                prov,
-                allow_positive=allow_positive,
-                extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
-            )
+            prov = prov.merge_branch_conservative(ann_prov)
+        prov = _advance_prov_through_opt_expr(
+            stmt.target,
+            prov,
+            allow_positive=allow_positive,
+            extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+        )
         if stmt.value is not None:
-            is_plain_ann = isinstance(stmt, ast.AnnAssign) and isinstance(
-                stmt.target, ast.Name
-            )
+            is_plain_ann = isinstance(stmt.target, ast.Name)
+            val_eval_prov = rhs_snaps.get(id(stmt.value), rhs_prov)
             for t_name in _extract_definite_target_names(stmt.target):
                 prov = (
                     _bind_expr_target_provenance(
-                        rhs_prov,
+                        val_eval_prov,
                         t_name,
                         stmt.value,
-                        allow_positive=allow_positive and isinstance(stmt, ast.AnnAssign),
+                        allow_positive=allow_positive,
                         extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
                         target_prov=prov,
                     )
                     if is_plain_ann
                     else prov.clear_name(t_name)
                 )
+        return prov
+
+    if isinstance(stmt, ast.AugAssign):
+        for expr in (stmt.target, stmt.value):
+            prov = _advance_prov_through_opt_expr(
+                expr,
+                prov,
+                allow_positive=allow_positive,
+                extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+            )
+        for t_name in _extract_definite_target_names(stmt.target):
+            prov = prov.clear_name(t_name)
         return prov
 
     if isinstance(stmt, ast.Delete):
@@ -556,6 +626,7 @@ class _ProvenanceWalkContext(NamedTuple):
     strict_with_suppression: bool = False
     extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset()
     depth: int = 0
+    scan_cross_scope: bool = True
 
 
 def _walk_child_stmts_prov(
@@ -572,6 +643,7 @@ def _walk_child_stmts_prov(
         in_branch=ctx.in_branch if in_branch is None else in_branch,
         strict_with_suppression=ctx.strict_with_suppression,
         extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
+        _scan_cross_scope=ctx.scan_cross_scope,
         _depth=ctx.depth + 1,
     )
 
@@ -632,25 +704,54 @@ def _apply_immediate_class_body_provenance(
     """Applies immediate global/nonlocal rebinds and cross-scope call invalidations for ClassDef bodies."""
     imm_acc = _CrossScopeMutationAcc(set(), set(), set())
     has_unproven_call = False
-    cls_work: List[ast.ClassDef] = [cls_stmt]
+    cls_work: List[Tuple[ast.ClassDef, _SuppressProvenance]] = [(cls_stmt, prov)]
     while cls_work:
-        curr_cls = cls_work.pop()
+        curr_cls, curr_prov = cls_work.pop()
         shallow_nodes = tuple(_iter_shallow_scope_body_nodes(curr_cls))
-        _collect_scope_escaping_into(shallow_nodes, frozenset(), prov, imm_acc)
+        has_gl_nl = any(
+            isinstance(sub, (ast.Global, ast.Nonlocal)) for sub in shallow_nodes
+        )
+        child_classes = [sub for sub in shallow_nodes if isinstance(sub, ast.ClassDef)]
+        eff_prov = (
+            _compute_nested_scope_local_prov(
+                curr_cls, curr_prov, frozenset(), _depth=ctx.depth + 1
+            )
+            if (has_gl_nl or child_classes) and ctx.scan_cross_scope
+            else curr_prov
+        )
+        _collect_scope_escaping_into(shallow_nodes, frozenset(), eff_prov, imm_acc)
         if prov.cross_scope_mutated and not has_unproven_call:
             has_unproven_call = _has_shallow_unproven_call_or_await(
                 shallow_nodes,
-                prov,
+                eff_prov,
                 extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
             )
-        for sub in shallow_nodes:
-            if isinstance(sub, ast.ClassDef):
-                cls_work.append(sub)
+        for sub in child_classes:
+            cls_work.append((sub, eff_prov))
     if imm_acc.mutated:
         prov = prov.invalidate_cross_scope_targets(
             imm_acc.mutated, imm_acc.sup_targets, imm_acc.susp_targets
         )
     if has_unproven_call:
+        prov = prov.apply_cross_scope_invalidation()
+    return prov
+
+
+def _apply_nested_cross_scope_effects(
+    stmt: Union[ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef],
+    prov: _SuppressProvenance,
+    ctx: _ProvenanceWalkContext,
+) -> _SuppressProvenance:
+    """Applies cross-scope mutations (and immediate ClassDef body effects) when enabled."""
+    if not ctx.scan_cross_scope:
+        return prov
+    cs_mut, cs_sup, cs_susp = _extract_nested_cross_scope_mutations(
+        stmt, prov, _depth=ctx.depth + 1
+    )
+    prov = prov.with_cross_scope_mutations(cs_mut, cs_sup, cs_susp)
+    if isinstance(stmt, ast.ClassDef):
+        prov = _apply_immediate_class_body_provenance(stmt, prov, ctx)
+    if ctx.in_branch and cs_mut:
         prov = prov.apply_cross_scope_invalidation()
     return prov
 
@@ -669,12 +770,7 @@ def _apply_class_def_external_effects(
         allow_positive=allow_pos,
         extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
     )
-    cs_mut, cs_sup, cs_susp = _extract_nested_cross_scope_mutations(cls_stmt, prov)
-    prov = prov.with_cross_scope_mutations(cs_mut, cs_sup, cs_susp)
-    prov = _apply_immediate_class_body_provenance(cls_stmt, prov, ctx)
-    if ctx.in_branch and cs_mut:
-        prov = prov.apply_cross_scope_invalidation()
-    return prov
+    return _apply_nested_cross_scope_effects(cls_stmt, prov, ctx)
 
 
 def _update_scope_def_stmt_provenance(
@@ -689,17 +785,25 @@ def _update_scope_def_stmt_provenance(
     if isinstance(stmt, ast.ClassDef):
         prov = _apply_class_def_external_effects(stmt, prov, ctx)
     else:
-        hdr_nodes = tuple(iter_nested_scope_header_nodes(stmt))
+        eager_hdr_nodes = tuple(
+            iter_nested_scope_header_nodes(stmt, include_annotations=False)
+        )
         prov = _advance_prov_through_exprs(
-            hdr_nodes,
+            eager_hdr_nodes,
             prov,
             allow_positive=allow_pos,
             extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
         )
-        cs_mut, cs_sup, cs_susp = _extract_nested_cross_scope_mutations(stmt, prov)
-        prov = prov.with_cross_scope_mutations(cs_mut, cs_sup, cs_susp)
-        if ctx.in_branch and cs_mut:
-            prov = prov.apply_cross_scope_invalidation()
+        ann_nodes = tuple(iter_func_def_annotation_nodes(stmt))
+        if ann_nodes:
+            ann_prov = _advance_prov_through_exprs(
+                ann_nodes,
+                prov,
+                allow_positive=False,
+                extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
+            )
+            prov = prov.merge_branch_conservative(ann_prov)
+        prov = _apply_nested_cross_scope_effects(stmt, prov, ctx)
     if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
         fn_kind = _classify_func_def_ctx_manager_kind(
             stmt,
@@ -1086,10 +1190,11 @@ def _update_try_stmt_provenance(
         has_abrupt_entry=has_abrupt_entry,
         ctx=ctx,
     )
+    f_has_break, f_has_cont, _ = _scan_stmts_shallow_exits(f_body)
     return _ProvWalkResult(
         f_res.prov,
         try_mid.merge_branch_conservative(f_res.mid_prov),
-        f_res.terminated or pre_finally_term,
+        f_res.terminated or (pre_finally_term and not (f_has_break or f_has_cont)),
     )
 
 
@@ -1183,6 +1288,7 @@ def _update_prov_and_term_from_stmt(
     in_branch: bool = False,
     strict_with_suppression: bool = False,
     extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
+    _scan_cross_scope: bool = True,
     _depth: int = 0,
 ) -> _ProvWalkResult:
     """Returns updated provenance, intermediate-hazard provenance, and termination for stmt."""
@@ -1208,6 +1314,7 @@ def _update_prov_and_term_from_stmt(
         strict_with_suppression=strict_with_suppression,
         extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
         depth=_depth,
+        scan_cross_scope=_scan_cross_scope,
     )
     for matcher, handler in _COMPOUND_STMT_PROVENANCE_HANDLERS:
         if matcher(stmt):
@@ -1285,8 +1392,8 @@ def _iter_with_item_provenance_steps(
     after_sup = False
     for item in stmt.items:
         after_prior_sup = after_sup and not encloses_span
-        w_prov = _update_suppress_provenance_from_expr_walrus(
-            (item.context_expr,),
+        w_prov, expr_snaps = _snapshot_rhs_expr_provs(
+            item.context_expr,
             item_prov,
             allow_positive=allow_positive and not after_prior_sup,
             extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
@@ -1294,48 +1401,45 @@ def _iter_with_item_provenance_steps(
         post_expr_prov = (
             item_prov.merge_branch_conservative(w_prov) if after_prior_sup else w_prov
         )
-        pre_call_subexprs: Tuple[ast.AST, ...] = (
-            (
-                item.context_expr.func,
-                *item.context_expr.args,
-                *(kw.value for kw in item.context_expr.keywords),
-            )
-            if isinstance(item.context_expr, ast.Call)
-            else ()
+        raw_eval_prov = expr_snaps.get(id(item.context_expr), w_prov)
+        eval_prov = (
+            item_prov.merge_branch_conservative(raw_eval_prov)
+            if after_prior_sup
+            else raw_eval_prov
         )
-        if pre_call_subexprs and _exprs_may_invoke_cross_scope_mutator(
-            pre_call_subexprs,
-            post_expr_prov,
-            extra_non_suppressing_ctx_managers,
-        ):
-            post_expr_prov = post_expr_prov.apply_cross_scope_invalidation()
         is_invalid_ctx = _is_invalid_with_context_expr(
             item.context_expr,
-            post_expr_prov,
+            eval_prov,
             extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
         )
         item_mode = _classify_with_item_suppression(
             item.context_expr,
-            post_expr_prov,
+            eval_prov,
             extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
         )
         item_is_proven_non_sup = not is_invalid_ctx and item_mode == "non_suppressing"
+        expr_head: ast.AST = item.context_expr
+        while isinstance(expr_head, ast.NamedExpr):
+            expr_head = expr_head.value
+        item_may_mutate_cross_scope = not (
+            not is_invalid_ctx
+            and _is_pure_non_mutating_ctx_expr(expr_head, eval_prov)
+        )
         if item_mode == "non_suppressing" and extra_non_suppressing_ctx_managers:
             matched_wc = _find_ctx_manager_wildcard_match(
                 item.context_expr,
-                post_expr_prov,
+                eval_prov,
                 extra_non_suppressing_ctx_managers,
             )
             if matched_wc is not None:
-                record_wildcard_ctx_manager_match(
-                    matched_wc,
-                    _format_ctx_manager_display_name(
-                        item.context_expr, post_expr_prov
-                    ),
+                mgr_name = _format_ctx_manager_display_name(
+                    item.context_expr, eval_prov
                 )
+                record_wildcard_ctx_manager_match(matched_wc, mgr_name)
+                _log_wildcard_non_suppressing_ctx_manager(matched_wc, mgr_name)
         item_looks_sup = (
             item_mode == "unknown"
-            and _looks_like_suppressing_ctx_manager(item.context_expr, post_expr_prov)
+            and _looks_like_suppressing_ctx_manager(item.context_expr, eval_prov)
         )
         item_sup = (
             is_invalid_ctx
@@ -1354,23 +1458,27 @@ def _iter_with_item_provenance_steps(
                 and not _is_non_raising_store_target(item.optional_vars)
             )
         )
-        post_item_prov = (
-            _clear_store_target_provenance(
-                item.optional_vars, post_expr_prov, is_conditional=opt_cond
-            )
-            if item.optional_vars is not None
-            else post_expr_prov
-        )
-        # Entering any unproven context manager invokes __enter__/__aenter__ even without
-        # an explicit ast.Call (e.g. `with cm:`), which may execute a cross-scope mutator.
-        if (
-            (post_item_prov.cross_scope_mutated and not item_is_proven_non_sup)
-            or _exprs_may_invoke_cross_scope_mutator(
-                (item.context_expr,),
+        if item.optional_vars is not None:
+            opt_expr_prov = _advance_prov_through_exprs(
+                (item.optional_vars,),
                 post_expr_prov,
-                extra_non_suppressing_ctx_managers,
+                allow_positive=False,
+                extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
             )
-        ):
+            opt_in_prov = (
+                post_expr_prov.merge_branch_conservative(opt_expr_prov)
+                if opt_cond
+                else opt_expr_prov
+            )
+            post_item_prov = _clear_store_target_provenance(
+                item.optional_vars, opt_in_prov, is_conditional=opt_cond
+            )
+        else:
+            post_item_prov = post_expr_prov
+        # Entering any non-pure context manager invokes __enter__/__aenter__ even without
+        # an explicit ast.Call (e.g. `with cm:` or a local class manager), which may mutate
+        # cross-scope names.
+        if post_item_prov.cross_scope_mutated and item_may_mutate_cross_scope:
             post_item_prov = post_item_prov.apply_cross_scope_invalidation()
         yield _WithItemProvenanceStep(
             item=item,
@@ -1383,6 +1491,7 @@ def _iter_with_item_provenance_steps(
             item_mode=item_mode,
             is_invalid_ctx=is_invalid_ctx,
             item_looks_suppressing=item_looks_sup,
+            item_may_mutate_cross_scope=item_may_mutate_cross_scope,
         )
         if item_sup:
             after_sup = True
@@ -1397,13 +1506,15 @@ def _is_non_raising_suppress_or_null_with(
     if not isinstance(stmt, (ast.With, ast.AsyncWith)) or not stmt.items:
         return False
     is_async = isinstance(stmt, ast.AsyncWith)
+    if is_async and sys.version_info < (3, 10):
+        return False
     cur_prov = prov
     for item in stmt.items:
         call = item.context_expr
         if not isinstance(call, ast.Call):
             return False
-        cur_prov = _update_suppress_provenance_from_expr_walrus((call,), cur_prov)
-        qual = _resolve_tracked_factory_qualname(call.func, cur_prov)
+        func_prov = _update_suppress_provenance_from_expr_walrus((call.func,), cur_prov)
+        qual = _resolve_tracked_factory_qualname(call.func, func_prov)
         allowed = (
             ("contextlib.nullcontext",)
             if is_async
@@ -1413,14 +1524,19 @@ def _is_non_raising_suppress_or_null_with(
             qual is None
             or qual not in allowed
             or not _is_valid_suppress_or_null_call_signature(qual, call)
-            or cur_prov.has_exit_patch
-            or cur_prov.is_factory_rebound(
-                cur_prov.module_aliases_for("contextlib"),
+            or func_prov.has_exit_patch
+            or func_prov.is_factory_rebound(
+                func_prov.module_aliases_for("contextlib"),
                 qual.rsplit(".", 1)[1],
             )
         ):
             return False
+        arg_exprs = (*call.args, *(kw.value for kw in call.keywords if kw.value is not None))
+        cur_prov = _update_suppress_provenance_from_expr_walrus(arg_exprs, func_prov)
         if item.optional_vars is not None:
+            cur_prov = _update_suppress_provenance_from_expr_walrus(
+                (item.optional_vars,), cur_prov, allow_positive=False
+            )
             cur_prov = _clear_store_target_provenance(item.optional_vars, cur_prov)
     return True
 
@@ -1487,8 +1603,9 @@ def _stmt_cannot_raise_in_suppress(
             _depth=_depth + 1,
         ):
             return False
-        return stmt.value is None or (
-            _is_non_raising_expr(
+        return (stmt.value is None and isinstance(stmt.target, ast.Name)) or (
+            stmt.value is not None
+            and _is_non_raising_expr(
                 stmt.value,
                 safe_names,
                 safe_bool_names,
@@ -1500,15 +1617,26 @@ def _stmt_cannot_raise_in_suppress(
     if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
         if stmt.decorator_list:
             return False
-        return (
+        eager_sets = _check_and_advance_non_raising_seq(
+            tuple(iter_nested_scope_header_nodes(stmt, include_annotations=False)),
+            safe_names,
+            safe_bool_names,
+            strict_names=strict_names,
+            _depth=_depth + 1,
+        )
+        if eager_sets is None:
+            return False
+        eager_safe, eager_bool = eager_sets
+        return all(
             _check_and_advance_non_raising_seq(
-                tuple(iter_nested_scope_header_nodes(stmt)),
-                safe_names,
-                safe_bool_names,
+                (ann,),
+                eager_safe,
+                eager_bool,
                 strict_names=strict_names,
                 _depth=_depth + 1,
             )
             is not None
+            for ann in iter_func_def_annotation_nodes(stmt)
         )
     if isinstance(stmt, ast.If):
         test_sets = _check_and_advance_non_raising_seq(

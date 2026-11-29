@@ -2138,3 +2138,140 @@ def test_scope_visitor_comprehension_subscript_target(tmp_path: Path) -> None:
         scope_inmem = _inspect_unit_scope(u_inmem)
         assert "LocalAlias" in scope_inmem["outputs"]
         assert "val" in scope_inmem["outputs"]
+
+
+def test_scope_visitor_comprehension_non_async_generator_and_loop_orelse() -> None:
+    """Verifies comprehension eagerness, generator async isolation, loop orelse break/continue, and class annotations."""
+    from pydoppelgangerhunt.fixer.scope import (  # pylint: disable=import-outside-toplevel
+        inspect_single_unit_scope,
+    )
+
+    # 1. List comprehension inside def is eager, while generator expression is deferred and non-async
+    src_gen = (
+        "def make_gen(items):\n"
+        "    return (x async for x in items)\n"
+    )
+    sc_gen = inspect_single_unit_scope(
+        {"file": "g.py", "name": "make_gen", "kind": "function", "start": 1, "end": 2, "source_text": src_gen}
+    )
+    assert sc_gen["is_async"] is False
+
+    # 2. break inside loop orelse triggers naked_break hazard
+    src_orelse = (
+        "for i in range(3):\n"
+        "    pass\n"
+        "else:\n"
+        "    break\n"
+    )
+    sc_orelse = inspect_single_unit_scope(
+        {"file": "o.py", "name": "blk", "kind": "for_loop", "start": 1, "end": 4, "source_text": src_orelse}
+    )
+    assert "naked_break" in sc_orelse["control_flow_hazards"]
+
+    # 3. Class-body bare AnnAssign annotation captures referenced variable as input
+    src_cls_ann = (
+        "def outer(MyType):\n"
+        "    class Holder:\n"
+        "        field: MyType\n"
+        "    return Holder\n"
+    )
+    sc_cls_ann = inspect_single_unit_scope(
+        {"file": "c.py", "name": "blk", "kind": "class", "start": 2, "end": 3, "source_text": src_cls_ann}
+    )
+    assert "MyType" in sc_cls_ann["inputs"]
+
+    # 4. Nested global mutation is tracked in nested_globals and rejects cross-file extraction
+    src_nested_g = (
+        "def outer(x):\n"
+        "    def inner():\n"
+        "        global SHARED_COUNTER\n"
+        "        SHARED_COUNTER += x\n"
+        "    return inner\n"
+    )
+    sc_ng = inspect_single_unit_scope(
+        {"file": "ng.py", "name": "outer", "kind": "function", "start": 1, "end": 5, "source_text": src_nested_g}
+    )
+    assert "SHARED_COUNTER" in sc_ng["nested_globals"]
+
+    # 5. Private __mangled names in keyword args, global, and AnnAssign are detected symmetrically
+    for mangled_body, end_ln in (
+        ("        return fn(__token=42)\n", 3),
+        ("        global __secret\n        return __secret\n", 4),
+        ("        __flag: int = 1\n        return __flag\n", 4),
+    ):
+        mangled_src = f"class Box:\n    def m(self, fn):\n{mangled_body}"
+        sc_m = inspect_single_unit_scope(
+            {"file": "m.py", "name": "m", "kind": "method", "start": 2, "end": end_ln, "source_text": mangled_src}
+        )
+        assert sc_m["has_mangled_names"] is True
+
+    # 6. Conditional output inside with preserves pre-bound input rather than treating it as definite
+    src_with_out = (
+        "def run(cm, flag):\n"
+        "    x = 0\n"
+        "    with cm():\n"
+        "        if flag:\n"
+        "            x = 1\n"
+        "    return x\n"
+    )
+    sc_wo = inspect_single_unit_scope(
+        {"file": "w.py", "name": "blk", "kind": "basic_block", "start": 3, "end": 5, "source_text": src_with_out}
+    )
+    assert "x" in sc_wo["inputs"]
+    assert "x" in sc_wo["outputs"]
+    assert "x" not in sc_wo["definite_stores"]
+
+
+def test_stale_source_code_against_sliced_source_lines_fails_closed() -> None:
+    """Verifies contradictory source_code against pre-sliced source_lines emits stale_source_code."""
+    from pydoppelgangerhunt.fixer.scope import (  # pylint: disable=import-outside-toplevel
+        inspect_single_unit_scope,
+    )
+
+    sc = inspect_single_unit_scope(
+        {
+            "file": "ghost.py",
+            "name": "calc",
+            "kind": "function",
+            "start": 1,
+            "end": 2,
+            "source_lines": ["def calc(a, b):\n", "    return a + b\n"],
+            "source_lines_is_sliced": True,
+            "source_code": "def calc(c, d):\n    return c * d\n",
+        }
+    )
+    assert "stale_source_code" in sc["control_flow_hazards"]
+    assert sc["is_control_flow_safe"] is False
+
+
+def test_sync_lambda_and_sync_generator_effective_async_resolution() -> None:
+    """Verifies sync lambdas inside async defs and standalone sync generators resolve is_async=False."""
+    from pydoppelgangerhunt.fixer.scope import (  # pylint: disable=import-outside-toplevel
+        inspect_single_unit_scope,
+    )
+
+    src_lam = (
+        "async def outer(x):\n"
+        "    fn = lambda y: x + y\n"
+        "    return fn\n"
+    )
+    sc_lam = inspect_single_unit_scope(
+        {
+            "file": "lam.py",
+            "name": "outer:<lambda>",
+            "kind": "closure",
+            "start": 2,
+            "end": 2,
+            "start_col": 9,
+            "end_col": 24,
+            "source_text": src_lam,
+        }
+    )
+    assert sc_lam["is_async"] is False
+
+    src_gen = "def gen(xs):\n    for x in xs:\n        yield x\n"
+    sc_gen = inspect_single_unit_scope(
+        {"file": "sg.py", "name": "gen", "kind": "function", "start": 1, "end": 3, "source_text": src_gen}
+    )
+    assert sc_gen["is_async"] is False
+    assert sc_gen["has_yield"] is True

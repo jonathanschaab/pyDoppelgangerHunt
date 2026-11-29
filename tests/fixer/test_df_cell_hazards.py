@@ -2852,3 +2852,199 @@ def test_pedantic_global_escape_rejects_non_builtin_except_handler_types(
         )
         assert ("global_escape" in sc["closure_hazard_reasons"]) is expected, (mode, sc)
         assert bool(sc["is_control_flow_safe"]) is (not expected), (mode, sc)
+
+
+@pytest.mark.parametrize(
+    ("src", "start_marker", "end_marker", "kind", "min_py"),
+    [
+        pytest.param(
+            (
+                "def outer(val):\n"
+                "    match val:\n"
+                "        case x:\n"
+                "            cb = lambda: x\n"
+                "    x = 999\n"
+                "    return cb()\n"
+            ),
+            "match val:",
+            "cb = lambda: x",
+            "compound_block",
+            (3, 10),
+            id="match_case_binding_captured_by_closure",
+        ),
+        pytest.param(
+            (
+                "def outer():\n"
+                "    x = 1\n"
+                "    saved = []\n"
+                "    _ = [sum((x := 2) for _ in range(1)) for sum in [saved.append]]\n"
+                "    next(saved[0])\n"
+                "    return x\n"
+            ),
+            "_ = [sum(",
+            "_ = [sum(",
+            "subroutine",
+            (3, 9),
+            id="comprehension_target_shadows_eager_builtin_sum",
+        ),
+        pytest.param(
+            (
+                "x = 999\n"
+                "def outer():\n"
+                "    if False:\n"
+                "        del x\n"
+                "    def set_x():\n"
+                "        nonlocal x\n"
+                "        x = 42\n"
+                "    def bump_x():\n"
+                "        nonlocal x\n"
+                "        x = 100\n"
+                "    set_x()\n"
+                "    def reader():\n"
+                "        return x\n"
+                "    bump_x()\n"
+                "    return reader\n"
+            ),
+            "def reader():",
+            "return x",
+            "closure",
+            (3, 9),
+            id="del_only_local_creates_closure_cell",
+        ),
+        pytest.param(
+            (
+                "from .builtins import id\n"
+                "G = 0\n"
+                "def outer():\n"
+                "    global G\n"
+                "    a = G\n"
+                "    k = id(a)\n"
+                "    b = G\n"
+                "    return a, b, k\n"
+            ),
+            "a = G",
+            "b = G",
+            "subroutine",
+            (3, 9),
+            id="relative_builtins_import_does_not_bypass_global_escape",
+        ),
+        pytest.param(
+            (
+                "G = 0\n"
+                "def outer():\n"
+                "    global G\n"
+                "    a = G\n"
+                "    class C:\n"
+                "        class D:\n"
+                "            def __set_name__(owner, name):\n"
+                "                global G\n"
+                "                G = 999\n"
+                "    b = G\n"
+                "    return a, b\n"
+            ),
+            "a = G",
+            "b = G",
+            "subroutine",
+            (3, 9),
+            id="nested_class_set_name_triggers_global_escape",
+        ),
+        pytest.param(
+            (
+                "from contextlib import nullcontext\n"
+                "def outer():\n"
+                "    x = 1\n"
+                "    def get_x():\n"
+                "        return x\n"
+                "    with nullcontext(get_x) as cb:\n"
+                "        x = 2\n"
+                "        res = cb()\n"
+                "    return res\n"
+            ),
+            "x = 2",
+            "res = cb()",
+            "subroutine",
+            (3, 9),
+            id="with_as_carrier_tracks_closure_alias",
+        ),
+        pytest.param(
+            (
+                "def outer():\n"
+                "    x = 1\n"
+                "    slot = None\n"
+                "    def install():\n"
+                "        nonlocal slot\n"
+                "        def slot():\n"
+                "            return x\n"
+                "    install()\n"
+                "    x = 2\n"
+                "    res = slot()\n"
+                "    return res\n"
+            ),
+            "x = 2",
+            "res = slot()",
+            "subroutine",
+            (3, 9),
+            id="nonlocal_def_installs_outer_closure_carrier",
+        ),
+        pytest.param(
+            (
+                "def outer():\n"
+                "    x = 1\n"
+                "    def get_x():\n"
+                "        return x\n"
+                "    def wrap():\n"
+                "        tmp = get_x\n"
+                "        return tmp\n"
+                "    cb = wrap()\n"
+                "    x = 2\n"
+                "    res = cb()\n"
+                "    return res\n"
+            ),
+            "x = 2",
+            "res = cb()",
+            "subroutine",
+            (3, 9),
+            id="wrapper_returning_local_alias_propagates_closure_carrier",
+        ),
+        pytest.param(
+            (
+                "def outer[T](flag):\n"
+                "    if flag:\n"
+                "        T = 1\n"
+                "    cb = lambda: T\n"
+                "    return cb\n"
+            ),
+            "cb = lambda: T",
+            "cb = lambda: T",
+            "basic_block",
+            (3, 12),
+            id="pep695_shadowed_type_param_not_seeded_pre_bound",
+        ),
+    ],
+)
+def test_pedantic_closure_cell_and_carrier_soundness_cases(
+    src: str,
+    start_marker: str,
+    end_marker: str,
+    kind: str,
+    min_py: tuple[int, int],
+) -> None:
+    """Verifies pedantic closure-cell soundness across match/del/comp-shadow/carrier/PEP-695 edge cases."""
+    if sys.version_info < min_py:
+        pytest.skip(f"Requires Python {min_py[0]}.{min_py[1]}+")
+    lines = src.splitlines()
+    start_ln = next(i for i, ln in enumerate(lines, start=1) if start_marker in ln)
+    end_ln = next(i for i, ln in enumerate(lines, start=1) if end_marker in ln)
+    clear_dataflow_cache()
+    sc = inspect_single_unit_scope(
+        {
+            "start": start_ln,
+            "end": end_ln,
+            "kind": kind,
+            "source_text": src,
+            "closure_strictness": "pedantic",
+        },
+        tree=ast.parse(src),
+    )
+    assert sc["is_control_flow_safe"] is False, sc
+    assert "severed_closure_cell" in sc["control_flow_hazards"], sc

@@ -30,7 +30,10 @@ from pydoppelgangerhunt.fixer._df_with_rules import (
     _match_sequence_unpack_pairs,
     _walrus_assignment_in_expr,
 )
-from pydoppelgangerhunt.parser import iter_nested_scope_header_nodes
+from pydoppelgangerhunt.parser import (
+    iter_func_def_annotation_nodes,
+    iter_nested_scope_header_nodes,
+)
 
 
 def _is_non_raising_bool_expr(
@@ -519,15 +522,22 @@ def _apply_non_raising_stmt_safe_updates(
             strict_names=strict_names,
             _depth=_depth + 1,
         )
+        rhs_safe = frozenset(cur_safe)
+        rhs_bool = frozenset(cur_bool)
         for tgt in b_stmt.targets:
-            _apply_target_unpack_safe_updates(
+            for t_name, is_bool_safe in _collect_target_unpack_bool_flags(
                 tgt,
                 b_stmt.value,
-                cur_safe,
-                cur_bool,
+                rhs_safe,
+                rhs_bool,
                 strict_names=strict_names,
                 _depth=_depth + 1,
-            )
+            ):
+                cur_safe.add(t_name)
+                if is_bool_safe:
+                    cur_bool.add(t_name)
+                else:
+                    cur_bool.discard(t_name)
     elif isinstance(b_stmt, ast.AnnAssign):
         ann_def, ann_cond = _walrus_assignment_in_expr(
             b_stmt.annotation, is_conditional=True, _depth=_depth + 1
@@ -550,9 +560,17 @@ def _apply_non_raising_stmt_safe_updates(
                 strict_names=strict_names,
                 _depth=_depth + 1,
             )
+        elif not isinstance(b_stmt.target, ast.Name):
+            _apply_non_raising_expr_walrus_updates(
+                b_stmt.target,
+                cur_safe,
+                cur_bool,
+                strict_names=strict_names,
+                _depth=_depth + 1,
+            )
         cur_bool.difference_update(ann_walrus_names)
     elif isinstance(b_stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        for h in iter_nested_scope_header_nodes(b_stmt):
+        for h in iter_nested_scope_header_nodes(b_stmt, include_annotations=False):
             _apply_non_raising_expr_walrus_updates(
                 h,
                 cur_safe,
@@ -560,6 +578,11 @@ def _apply_non_raising_stmt_safe_updates(
                 strict_names=strict_names,
                 _depth=_depth + 1,
             )
+        for ann in iter_func_def_annotation_nodes(b_stmt):
+            a_def, a_cond = _walrus_assignment_in_expr(
+                ann, is_conditional=True, _depth=_depth + 1
+            )
+            cur_bool.difference_update(a_def | a_cond)
         cur_safe.add(b_stmt.name)
         cur_bool.add(b_stmt.name)
     elif isinstance(b_stmt, (ast.With, ast.AsyncWith)):

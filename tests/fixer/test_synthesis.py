@@ -674,7 +674,9 @@ def test_path_resolution_and_same_file_matching(tmp_path: Any) -> None:
     assert not _is_same_file_path("", "foo.py")
     assert not _is_same_file_path("foo.py", "")
     assert _is_same_file_path("foo/bar.py", "foo/bar.py")
-    assert _is_same_file_path("foo/bar.ipynb#cell_1", "foo/bar.ipynb#cell_2")
+    assert not _is_same_file_path("foo/bar.ipynb#cell_1", "foo/bar.ipynb#cell_2")
+    assert _is_same_file_path("foo/bar.ipynb#cell_1", "./foo/bar.ipynb#cell_1")
+    assert _is_same_file_path("foo/bar.ipynb#cell_1", "foo/bar.ipynb#cell1")
     assert not _is_same_file_path("worker.py#v1", "worker.py#v2")
     assert _is_same_file_path("./foo/bar.py", "foo/bar.py")
     assert _is_same_file_path("foo\\bar.py", "foo/bar.py")
@@ -5116,3 +5118,103 @@ def test_scope_visitor_typed_scope_frames_handle_class_nonlocal_global_and_del()
     assert "y" in sc["free_vars"]
     assert "x" not in sc["nonlocals"]
     assert "G" not in sc["stores"]
+
+
+def test_synthesis_type_normalization_pragmas_and_precomputed_scope_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verifies pipe-union parenthesization, Callable optional wrapping, safe pragma attachment, and scope discard warning."""
+    import logging  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.config import (  # pylint: disable=import-outside-toplevel
+        clear_closure_warning_cache,
+    )
+    from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=import-outside-toplevel
+        _extract_required_typing_imports,
+        _format_helper_parameters,
+        _normalize_pipe_unions,
+        _wrap_conditional_optional,
+    )
+    from pydoppelgangerhunt.fixer.synthesis import (  # pylint: disable=import-outside-toplevel
+        _attach_pragmas,
+    )
+
+    # 1. Parenthesized PEP 604 unions are normalized recursively
+    assert _normalize_pipe_unions("(int | str) | None") == "Optional[Union[int, str]]"
+    assert _wrap_conditional_optional("Callable[[], None]", True) == "Optional[Callable[[], None]]"
+    assert _wrap_conditional_optional("Optional[int]", True) == "Optional[int]"
+
+    # 2. Keyword-only cls parameter is not sorted ahead of positional parameters
+    kw_meta = {
+        "x": {"name": "x", "kind": "pos", "type": "int"},
+        "cls": {"name": "cls", "kind": "kwonly", "type": "str", "default": "'a'"},
+    }
+    params = _format_helper_parameters(
+        ["x", "cls"],
+        kw_meta,
+        kw_meta,
+        effective_binding="module",
+        is_static_clone=False,
+        is_class_receiver=False,
+        type_merge_strategy="fallback_any",
+    )
+    assert params == ["x: int", "*", "cls: str = 'a'"]
+
+    # 3. Indented decorated method helpers parse via AST without bogus regex typing imports
+    indented_helper = (
+        "    @classmethod\n"
+        "    def _shared_run(cls, x: int) -> int:\n"
+        "        final = x + 1\n"
+        "        return final\n"
+    )
+    assert "final" not in _extract_required_typing_imports(indented_helper)
+
+    # 4. _attach_pragmas avoids multiline strings and backslash continuations
+    ml_lines = ['s = """', "hello", '"""', "return s"]
+    attached = _attach_pragmas(ml_lines, [{"is_pragma": True, "text": "# noqa: E501"}])
+    assert attached[0] == 's = """'
+    assert attached[1] == "hello"
+    assert "# noqa: E501" in attached[2]
+    assert_valid_python("def _f():\n    " + "\n    ".join(attached) + "\n")
+
+    bs_lines = ["total = a + \\", "    b", "return total"]
+    attached_bs = _attach_pragmas(bs_lines, [{"is_pragma": True, "text": "# noqa: E501"}])
+    assert attached_bs[0] == "total = a + \\"
+    assert "# noqa: E501" in attached_bs[1]
+    assert_valid_python("def _f(a, b):\n    " + "\n    ".join(attached_bs) + "\n")
+
+    # 5. Discarding an invalid precomputed pair scope emits a once-per-run WARNING
+    clear_closure_warning_cache()
+    src = "def f1(x: int) -> int:\n    return x + 1\n\ndef f2(x: int) -> int:\n    return x + 1\n"
+    u1 = {"file": "m.py", "name": "f1", "kind": "function", "start": 1, "end": 2, "source_text": src}
+    u2 = {"file": "m.py", "name": "f2", "kind": "function", "start": 4, "end": 5, "source_text": src}
+    with caplog.at_level(logging.WARNING, logger="pydoppelgangerhunt.fixer.synthesis"):
+        helper = synthesize_shared_helper_code(
+            u1,
+            u2,
+            scope={"inputs": ["x"], "outputs": []},
+        )
+    assert "def _shared_f1_f2" in helper
+    assert any("Discarding caller-supplied precomputed scope" in r.message for r in caplog.records)
+
+
+def test_synthesis_preserves_output_return_after_nested_def_return() -> None:
+    """Verifies AST-based trailing return detection appends output return even when a nested def returns."""
+    src1 = (
+        "def outer_a(x: int) -> int:\n"
+        "    out = x + 1\n"
+        "    def inner(v: int) -> int:\n"
+        "        return v * 2\n"
+        "    return out + inner(x)\n"
+    )
+    src2 = (
+        "def outer_b(x: int) -> int:\n"
+        "    out = x + 1\n"
+        "    def inner(v: int) -> int:\n"
+        "        return v * 2\n"
+        "    return out + inner(x)\n"
+    )
+    u1 = {"file": "a.py", "name": "outer_a:sub", "kind": "basic_block", "start": 2, "end": 4, "source_text": src1}
+    u2 = {"file": "b.py", "name": "outer_b:sub", "kind": "basic_block", "start": 2, "end": 4, "source_text": src2}
+    helper = synthesize_shared_helper_code(u1, u2)
+    assert "return out, inner" in helper or "return inner, out" in helper
+    assert_valid_python(helper)

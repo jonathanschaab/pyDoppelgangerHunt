@@ -23,7 +23,7 @@ from pydoppelgangerhunt.parser import iter_nested_scope_header_nodes
 
 
 def test_df_cfg_remains_layer_zero_dependency_free() -> None:
-    """Verifies _df_cfg imports only stdlib modules and _ast_compat at runtime."""
+    """Verifies _df_cfg imports only stdlib modules and _ast_compat at runtime, including local/relative imports."""
     cfg_path = (
         Path(__file__).resolve().parents[2]
         / "pydoppelgangerhunt"
@@ -31,15 +31,36 @@ def test_df_cfg_remains_layer_zero_dependency_free() -> None:
         / "_df_cfg.py"
     )
     tree = ast.parse(cfg_path.read_text(encoding="utf-8"))
-    runtime_internal_imports = []
-    for node in tree.body:
-        if isinstance(node, ast.ImportFrom) and node.module:
-            if node.module.startswith("pydoppelgangerhunt"):
+    runtime_internal_imports: list[str] = []
+
+    def _visit(node: ast.AST) -> None:
+        if isinstance(node, ast.If):
+            test = node.test
+            is_tc = (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+                isinstance(test, ast.Attribute)
+                and test.attr == "TYPE_CHECKING"
+                and isinstance(test.value, ast.Name)
+                and test.value.id == "typing"
+            )
+            if is_tc:
+                for stmt in node.orelse:
+                    _visit(stmt)
+                return
+        if isinstance(node, ast.ImportFrom):
+            if (getattr(node, "level", 0) or 0) > 0:
+                runtime_internal_imports.append(f"{'.' * node.level}{node.module or ''}")
+            elif node.module and node.module.startswith("pydoppelgangerhunt"):
                 runtime_internal_imports.append(node.module)
-        elif isinstance(node, ast.Import):
+            return
+        if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name.startswith("pydoppelgangerhunt"):
                     runtime_internal_imports.append(alias.name)
+            return
+        for child in ast.iter_child_nodes(node):
+            _visit(child)
+
+    _visit(tree)
     assert runtime_internal_imports == ["pydoppelgangerhunt._ast_compat"]
 
 
@@ -228,3 +249,110 @@ def generic_fn[U, *Vs, **P](x: U) -> U:
     assert _extract_type_param_names(mod.body[1]) == ("U", "Vs", "P")
     direct = _collect_scope_direct_bindings(mod.body)
     assert direct.locals == frozenset({"Alias", "generic_fn"})
+
+
+def test_cfg_visitors_and_block_flow_soundness_invariants() -> None:
+    """Verifies bare parenthesized AnnAssign, finally break/continue, class-body CF, match patterns, while back-edge, and Delete order."""
+    from pydoppelgangerhunt.fixer._df_block_flow import (  # pylint: disable=import-outside-toplevel,protected-access
+        _analyze_block_assignment,
+    )
+    from pydoppelgangerhunt.fixer._df_cfg import (  # pylint: disable=import-outside-toplevel,protected-access
+        _block_unconditionally_terminates,
+    )
+    from pydoppelgangerhunt.fixer._df_hazards import (  # pylint: disable=import-outside-toplevel,protected-access
+        _enclosing_try_reads_outputs,
+        collect_downstream_read_names,
+    )
+    from pydoppelgangerhunt.fixer._df_visitors import (  # pylint: disable=import-outside-toplevel,protected-access
+        _extract_nested_scope_free_reads,
+    )
+
+    # 1. Parenthesized bare AnnAssign `(x): int` is not a local binding
+    paren_fn = ast.parse("def f():\n    (x): int\n    return x\n").body[0]
+    assert isinstance(paren_fn, ast.FunctionDef)
+    assert _collect_scope_direct_bindings(paren_fn.body).locals == frozenset()
+    assert "x" in _extract_nested_scope_free_reads(paren_fn)
+
+    # 2. finally: break cancels return/raise in _block_unconditionally_terminates & _enclosing_try_reads_outputs
+    try_brk = ast.parse(
+        "for _ in range(1):\n"
+        "    try:\n"
+        "        x = 1\n"
+        "        return 1\n"
+        "    finally:\n"
+        "        break\n"
+        "use(x)\n"
+    )
+    loop_node = try_brk.body[0]
+    assert isinstance(loop_node, ast.For)
+    assert _block_unconditionally_terminates(loop_node.body, include_try=True) is False
+    assert _enclosing_try_reads_outputs(try_brk, 3, 3, {"x"}) is True
+
+    # 3. _ClassScopeVisitor respects control flow, Delete, and ExceptHandler order
+    cls_cf = ast.parse(
+        "class C:\n"
+        "    if cond:\n"
+        "        x = 1\n"
+        "    y = x\n"
+        "    z = 2\n"
+        "    del z\n"
+        "    w = z\n"
+    ).body[0]
+    assert isinstance(cls_cf, ast.ClassDef)
+    cls_free = _extract_nested_scope_free_reads(cls_cf)
+    assert {"cond", "x", "z"} <= cls_free
+
+    # 4. Decorator evaluated before defaults on nested FunctionDef
+    dec_fn = ast.parse(
+        "@dec(x)\n"
+        "def g(a=(x := 1)):\n"
+        "    return a\n"
+    ).body[0]
+    assert isinstance(dec_fn, ast.FunctionDef)
+    assert "x" in _extract_nested_scope_free_reads(dec_fn)
+
+    # 5. Callable header unit sees reads in later defaults and body
+    hdr_src = "def outer():\n    def g(a=(x := compute()), b=x):\n        return x\n    return g()\n"
+    assert "x" in (
+        collect_downstream_read_names(
+            hdr_src,
+            {"start": 2, "end": 2, "start_col": 12, "end_col": 28, "kind": "complex_expr"},
+            candidates={"x"},
+        )
+        or set()
+    )
+
+    # 6. ast.Delete evaluates target leaves left-to-right
+    del_rebind = ast.parse("x = 1\ndel (x, a[(x := 2)])\n")
+    d_def1, _ = _analyze_block_assignment(del_rebind.body)
+    assert "x" in d_def1
+    del_after = ast.parse("x = 1\ndel (a[(x := 2)], x)\n")
+    d_may2: set[str] = set()
+    d_def2, _ = _analyze_block_assignment(del_after.body, may_deleted=d_may2)
+    assert "x" not in d_def2
+    assert "x" in d_may2
+
+    # 7. While loop rechecks test back-edge provenance
+    while_mod = ast.parse(
+        "from contextlib import suppress\n"
+        "alt = open\n"
+        "while (mgr := alt) and cond():\n"
+        "    alt = suppress\n"
+        "    with mgr(ValueError):\n"
+        "        may_raise()\n"
+        "        x = 1\n"
+    )
+    w_def, _w_cond = _analyze_block_assignment(while_mod.body)
+    assert "x" not in w_def
+
+    # 8. PEP 634 pattern captures deferred until full pattern finishes
+    if sys.version_info >= (3, 10):
+        match_src = "def f(v, x):\n    x = 1\n    match v:\n        case [x, x.tag]:\n            pass\n"
+        assert "x" in (
+            collect_downstream_read_names(
+                match_src,
+                {"start": 2, "end": 2, "kind": "compound_block"},
+                candidates={"x"},
+            )
+            or set()
+        )

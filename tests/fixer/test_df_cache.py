@@ -333,10 +333,22 @@ def test_immutable_source_hash_parsed_tree_cache_and_clear() -> None:
         _get_or_parse_tree(f"v_{idx} = {idx}\n")
     assert len(_parsed_tree_cache) == _MAX_PARSED_TREE_CACHE_SIZE
 
+    from pydoppelgangerhunt.fixer.dataflow import (  # pylint: disable=import-outside-toplevel
+        collect_downstream_read_names,
+    )
+
     should_warn_closure_event("lenient_closure_mode")
     assert should_warn_closure_event("lenient_closure_mode") is False
     with analysis_session() as active_sess:
         _get_scope_parent_map(caller_tree)
+        ds_src = "def fn():\n    x = 1\n    return x\n"
+        reads = collect_downstream_read_names(
+            ds_src,
+            {"start": 2, "end": 2, "kind": "basic_block"},
+            candidates={"x"},
+        )
+        assert reads == {"x"}
+        assert len(_downstream_reads_cache) > 0
         clear_dataflow_cache()
         assert len(_parsed_tree_cache) == 0
         assert len(_parsed_tree_source_lines) == 0
@@ -551,3 +563,60 @@ def test_build_downstream_cache_key_differentiates_subroutine_and_source_hash() 
     assert k_cols.unit_source_hash is None
     assert k_sub.candidates == frozenset({"x"})
     assert k_sub.unit_inputs == frozenset({"a"})
+
+
+def test_tree_containment_ephemeral_weakset_and_span_index_hardening() -> None:
+    """Verifies ancestor-walk containment, WeakSet ephemeral tracking, locked session.get, and span index fail-closed checks."""
+    from pydoppelgangerhunt.fixer._df_scope_ctx import (  # pylint: disable=import-outside-toplevel,protected-access
+        _get_fn_scope_context,
+        _scope_ctx_allows_node_cache,
+    )
+    from pydoppelgangerhunt.fixer._df_span_index import (  # pylint: disable=import-outside-toplevel,protected-access
+        _has_invalid_lexical_scope_declarations,
+        _has_unresolved_span_bounds,
+    )
+
+    mod = ast.parse("def f():\n    a = 1\ndef g():\n    b = 2\n")
+    fn_f, fn_g = mod.body[0], mod.body[1]
+    assert isinstance(fn_f, ast.FunctionDef) and isinstance(fn_g, ast.FunctionDef)
+    detached = ast.parse("z = 9\n").body[0]
+
+    with analysis_session() as sess:
+        _get_scope_parent_map(mod)
+        assert _tree_contains_scope_node(fn_f, fn_f.body[0]) is True
+        assert _tree_contains_scope_node(fn_f, fn_g.body[0]) is False
+
+        ctx_f = _get_fn_scope_context(fn_f, mod_tree=None)
+        assert _scope_ctx_allows_node_cache(fn_f.body[0], ctx_f) is True
+        assert _scope_ctx_allows_node_cache(detached, ctx_f) is False
+        assert _scope_ctx_allows_node_cache(fn_g.body[0], ctx_f) is False
+
+        # WeakSet ephemeral tracking releases collected ephemeral ASTs
+        tmp_mod = ast.parse("ephemeral = 1\n")
+        _mark_ephemeral_unit_ast(tmp_mod)
+        assert _is_ephemeral_unit_ast(tmp_mod) is True
+        assert len(sess.ephemeral_asts) == 1
+        del tmp_mod
+        gc.collect()
+        assert len(sess.ephemeral_asts) == 0
+
+        # Locked sess.get() returns stored value and default on miss
+        sess.get_or_compute(_SessionBucket.DOWNSTREAM_READS, "k_hit", lambda: frozenset({"x"}))
+        assert sess.get(_SessionBucket.DOWNSTREAM_READS, "k_hit") == frozenset({"x"})
+        assert sess.get(_SessionBucket.DOWNSTREAM_READS, "k_miss", "def") == "def"
+
+    # _resolve_unit_ast_end_col returns None for comprehension without start_col
+    comp_src = "res = [y := i for i in items] + [y]\n"
+    comp_tree = ast.parse(comp_src)
+    assert _resolve_unit_ast_end_col(comp_tree, {"start": 1, "end": 1, "kind": "comprehension"}) is None
+    assert collect_downstream_read_names(
+        comp_src, {"start": 1, "end": 1, "kind": "comprehension"}, candidates={"y"}
+    ) == {"y"}
+
+    # Missing lineno fails closed in _has_unresolved_span_bounds
+    synth_mod = ast.Module(body=[ast.Pass()], type_ignores=[])
+    assert _has_unresolved_span_bounds(synth_mod, 1, 1, None, None) is True
+
+    # Top-level use-before-declaration detected even when mod_tree is None
+    bad_stmts = ast.parse("x = 1\nglobal x\n").body
+    assert _has_invalid_lexical_scope_declarations(bad_stmts, mod_tree=None) is True

@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from pydoppelgangerhunt.canonical_path import parse_notebook_cell_anchor
 from pydoppelgangerhunt.config import normalize_path_string, paths_match_boundary
 from pydoppelgangerhunt.fixer._df_cache import (
     _extract_unit_end_col,
@@ -152,7 +153,7 @@ def find_enclosing_function(
     meta["is_static"] = any(is_decorator_named(d, "staticmethod") for d in decs)
     meta["is_class_method"] = any(is_decorator_named(d, "classmethod") for d in decs)
     receiver_param = None
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+    if not meta["is_static"] and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         all_pos = list(getattr(node.args, "posonlyargs", [])) + list(node.args.args)
         if all_pos:
             receiver_param = all_pos[0].arg
@@ -184,7 +185,7 @@ def _normalize_file_path(
     try:
         p_full = _resolve_binding_candidate_path(Path(norm), root)
         return str(p_full.resolve()).replace("\\", "/")
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return norm
 
 
@@ -193,8 +194,14 @@ def _is_same_file_path(
     f2_str: str,
     repo_root: Optional[str] = None,
 ) -> bool:
-    """Checks whether two file path strings refer to the identical file on disk."""
+    """Checks whether two file path strings refer to the identical file (and notebook cell) on disk."""
     if not f1_str or not f2_str:
+        return False
+    nb1 = parse_notebook_cell_anchor(f1_str)
+    nb2 = parse_notebook_cell_anchor(f2_str)
+    if (nb1 is None) != (nb2 is None):
+        return False
+    if nb1 is not None and nb2 is not None and nb1[1] != nb2[1]:
         return False
     norm1 = normalize_path_string(f1_str)
     norm2 = normalize_path_string(f2_str)
@@ -208,7 +215,7 @@ def _is_same_file_path(
             return p1_full.resolve() == p2_full.resolve()
         if paths_match_boundary(norm1, norm2):
             return True
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return False
     return False
 

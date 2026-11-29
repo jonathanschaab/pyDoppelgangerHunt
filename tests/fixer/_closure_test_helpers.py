@@ -135,19 +135,26 @@ def _run_differential_refactoring_case(
             assert res_orig == res_ref_b, f"Mismatch in {case_name} (entry_b) for args={args}"
     else:
         assert patch == "", f"Expected hazard to block patch for {case_name}"
-        sc1 = inspect_single_unit_scope(u1, repo_root=str(case_dir))
+        sc1 = inspect_single_unit_scope(
+            u1, repo_root=str(case_dir), closure_strictness="pedantic"
+        )
         assert (
             "severed_closure_cell" in sc1["control_flow_hazards"]
             or not sc1["is_control_flow_safe"]
         ), f"Expected control-flow hazard in scope for {case_name}: {sc1}"
+        reasons = sc1.get("closure_hazard_reasons", [])
+        if expected_hazard_reason is not None:
+            assert "severed_closure_cell" in sc1["control_flow_hazards"], (
+                f"Expected severed_closure_cell for {case_name}: {sc1}"
+            )
+            assert expected_hazard_reason in reasons, (
+                f"Expected reason {expected_hazard_reason!r} in {reasons!r} for {case_name}"
+            )
         if "severed_closure_cell" in sc1["control_flow_hazards"]:
-            reasons = sc1.get("closure_hazard_reasons", [])
             assert reasons, f"Expected non-empty closure_hazard_reasons for {case_name}"
             assert "unresolved_span_bounds" not in reasons, (
                 f"Blocked case {case_name} hit unresolved_span_bounds instead of semantic hazard"
             )
-            if expected_hazard_reason is not None:
-                assert expected_hazard_reason in reasons
         for args in call_args_list:
             ns_orig_only: dict[str, Any] = {}
             exec(compile(combined_src, "<orig>", "exec"), ns_orig_only)  # pylint: disable=exec-used  # nosec B102

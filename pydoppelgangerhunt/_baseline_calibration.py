@@ -145,7 +145,7 @@ def _extract_calibration_settings(source: Dict[str, Any]) -> Dict[str, Any]:
     raw_scope = source.get("scope") or source.get("target_repo_relative")
     if raw_scope:
         norm_sc = normalize_lexical_posix(str(raw_scope)).strip("/")
-        settings["scope"] = norm_sc if norm_sc else None
+        settings["scope"] = norm_sc if norm_sc and norm_sc != "." else None
     else:
         settings["scope"] = None
     return settings
@@ -339,11 +339,17 @@ def compute_calibration_config_hash(source: Dict[str, Any]) -> str:
     settings = _extract_calibration_settings(source)
     if "max_index_frequency" in source:
         raw_mif = source.get("max_index_frequency")
-        if raw_mif is None:
+        if raw_mif is None or (
+            isinstance(raw_mif, (int, float))
+            and not isinstance(raw_mif, bool)
+            and raw_mif == 0
+        ):
             settings["max_index_frequency"] = None
         else:
             parsed_mif = _safe_index_frequency(raw_mif)
-            settings["max_index_frequency"] = parsed_mif if parsed_mif is not None else 0.25
+            settings["max_index_frequency"] = (
+                parsed_mif if parsed_mif is not None else 0.25
+            )
     else:
         settings["max_index_frequency"] = 0.25
     canonical_json = json.dumps(settings, sort_keys=True, separators=(",", ":"))
@@ -417,7 +423,7 @@ def _extract_finite_numeric_metrics(
     for k in CALIBRATION_REDUCTION_METRIC_KEYS:
         if k in source:
             v = source[k]
-            if isinstance(v, (int, float)) and math.isfinite(v):
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
                 metrics[k] = v
     return metrics
 
