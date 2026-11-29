@@ -334,24 +334,25 @@ def _safe_hex_hash(val: Any, allowed_lengths: Tuple[int, ...] = (64,)) -> Option
     return None
 
 
+def normalize_calibration_max_index_frequency(source: Dict[str, Any]) -> Optional[float]:
+    """Resolves max_index_frequency from calibration settings (absent/malformed -> 0.25, None/0 -> None)."""
+    if "max_index_frequency" not in source:
+        return 0.25
+    raw_mif = source.get("max_index_frequency")
+    if raw_mif is None or (
+        isinstance(raw_mif, (int, float))
+        and not isinstance(raw_mif, bool)
+        and raw_mif == 0
+    ):
+        return None
+    parsed_mif = _safe_index_frequency(raw_mif)
+    return parsed_mif if parsed_mif is not None else 0.25
+
+
 def compute_calibration_config_hash(source: Dict[str, Any]) -> str:
     """Computes a deterministic SHA-256 hash for a set of calibration or scan configuration settings."""
     settings = _extract_calibration_settings(source)
-    if "max_index_frequency" in source:
-        raw_mif = source.get("max_index_frequency")
-        if raw_mif is None or (
-            isinstance(raw_mif, (int, float))
-            and not isinstance(raw_mif, bool)
-            and raw_mif == 0
-        ):
-            settings["max_index_frequency"] = None
-        else:
-            parsed_mif = _safe_index_frequency(raw_mif)
-            settings["max_index_frequency"] = (
-                parsed_mif if parsed_mif is not None else 0.25
-            )
-    else:
-        settings["max_index_frequency"] = 0.25
+    settings["max_index_frequency"] = normalize_calibration_max_index_frequency(source)
     canonical_json = json.dumps(settings, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
 

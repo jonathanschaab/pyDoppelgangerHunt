@@ -826,12 +826,11 @@ def resolve_clone_pair_outputs(
         )
     is_sub = is_sub1
 
-    has_precomputed = (
-        "outputs" in u1
-        and isinstance(u1["outputs"], (list, tuple, set, frozenset))
-        and "outputs" in u2
-        and isinstance(u2["outputs"], (list, tuple, set, frozenset))
-    )
+    decl_out1 = resolve_unit_declared_outputs(u1)
+    decl_out2 = resolve_unit_declared_outputs(u2)
+    has_precomputed = isinstance(
+        decl_out1, (list, tuple, set, frozenset)
+    ) and isinstance(decl_out2, (list, tuple, set, frozenset))
     strict_pairing = (is_sub or has_precomputed) if require_pairing is None else require_pairing
     requires_u2_edit = is_sub if require_pairing is None else bool(require_pairing)
 

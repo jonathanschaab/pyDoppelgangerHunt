@@ -571,6 +571,9 @@ def _block_unconditionally_terminates(
                     for h in handlers
                 ):
                     return True
+        stmt_exits = _scan_stmts_shallow_exits((stmt,))
+        if stmt_exits.has_break or stmt_exits.has_continue:
+            return False
     return False
 
 

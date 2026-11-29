@@ -184,8 +184,10 @@ def _is_single_quoted_literal(text: str) -> bool:
 
 
 def _has_outer_wrapping_parens(text: str) -> bool:
-    """Returns True if text begins with '(' that matches its final ')' with balanced nesting."""
+    """Returns True if text has redundant outer parens around a single non-empty expression."""
     if len(text) < 2 or text[0] != "(" or text[-1] != ")":
+        return False
+    if not text[1:-1].strip():
         return False
     depth = 0
     active_quote: Optional[str] = None
@@ -200,6 +202,8 @@ def _has_outer_wrapping_parens(text: str) -> bool:
             depth -= 1
             if depth == 0:
                 return idx == len(text) - 1
+        elif ch == "," and depth == 1:
+            return False
     return False
 
 
@@ -359,6 +363,59 @@ def _merge_types(t1: Optional[str], t2: Optional[str], strategy: str) -> str:
 TYPING_SYMBOLS: Set[str] = set(typing.__all__)
 
 
+def _collect_typing_names_from_annotation(
+    node: ast.AST,
+    out: Set[str],
+    *,
+    parse_strings: bool = True,
+    depth: int = 0,
+) -> None:
+    """Collects typing symbol names from an annotation AST, including forward-ref strings."""
+    if isinstance(node, ast.Name):
+        if node.id in TYPING_SYMBOLS:
+            out.add(node.id)
+        return
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        if parse_strings and depth < 8:
+            raw = node.value.strip()
+            if raw:
+                parsed = safe_parse_ast(raw, mode="eval")
+                if isinstance(parsed, ast.Expression):
+                    _collect_typing_names_from_annotation(
+                        parsed.body, out, parse_strings=True, depth=depth + 1
+                    )
+        return
+    if isinstance(node, ast.Subscript):
+        _collect_typing_names_from_annotation(
+            node.value, out, parse_strings=parse_strings, depth=depth
+        )
+        base_name = (
+            node.value.id
+            if isinstance(node.value, ast.Name)
+            else (node.value.attr if isinstance(node.value, ast.Attribute) else "")
+        )
+        if base_name == "Literal":
+            return
+        if base_name == "Annotated":
+            if isinstance(node.slice, ast.Tuple) and node.slice.elts:
+                _collect_typing_names_from_annotation(
+                    node.slice.elts[0], out, parse_strings=parse_strings, depth=depth
+                )
+            else:
+                _collect_typing_names_from_annotation(
+                    node.slice, out, parse_strings=parse_strings, depth=depth
+                )
+            return
+        _collect_typing_names_from_annotation(
+            node.slice, out, parse_strings=parse_strings, depth=depth
+        )
+        return
+    for child in ast.iter_child_nodes(node):
+        _collect_typing_names_from_annotation(
+            child, out, parse_strings=parse_strings, depth=depth
+        )
+
+
 def _extract_required_typing_imports(signature_or_func_text: str) -> List[str]:
     """Identifies typing symbols referenced in type annotations via AST inspection."""
     text = dedent_source_text(signature_or_func_text).strip()
@@ -420,9 +477,7 @@ def _extract_required_typing_imports(signature_or_func_text: str) -> List[str]:
             annotations.append(node.value)
 
         for ann in annotations:
-            for sub in ast.walk(ann):
-                if isinstance(sub, ast.Name) and sub.id in TYPING_SYMBOLS:
-                    needed.add(sub.id)
+            _collect_typing_names_from_annotation(ann, needed)
     return sorted(needed - tp_names)
 
 
@@ -475,21 +530,14 @@ def _format_helper_parameters(
             "kind": kind,
         })
 
-    # Validate and ensure canonical argument kind ordering (primary receiver -> secondary receiver -> pos -> vararg -> kwonly -> kwarg)
+    # Validate and ensure canonical argument kind ordering (primary receiver -> pos -> vararg -> kwonly -> kwarg)
     primary_receiver = receiver_param or ("cls" if is_class_receiver else "self")
-    secondary_receiver = "self" if is_class_receiver else "cls"
-    all_receivers = {primary_receiver, "self", "cls", "this", "klass"}
 
     def _kind_rank(desc: Dict[str, Any]) -> Tuple[int, int]:
         var = desc["var"]
         kind = desc["kind"]
-        if kind == "pos":
-            if var == primary_receiver:
-                return (0, 0)
-            if var == secondary_receiver:
-                return (0, 1)
-            if var in all_receivers:
-                return (0, 0)
+        if kind == "pos" and var == primary_receiver:
+            return (0, 0)
         rank_map = {"pos": 1, "vararg": 2, "kwonly": 3, "kwarg": 4}
         return (rank_map.get(kind, 1), 2)
 
@@ -500,7 +548,7 @@ def _format_helper_parameters(
         effective_binding == "method"
         and not is_static_clone
         and not any(
-            desc["kind"] == "pos" and desc["var"] in all_receivers
+            desc["kind"] == "pos" and desc["var"] == primary_receiver
             for desc in descriptors
         )
     ):

@@ -132,7 +132,7 @@ from pydoppelgangerhunt.fixer._df_cell_carriers import (
     _IntraUnitMutator,
     _collect_escaped_and_executed_intra_unit_defs,
     _collect_unit_nonlocal_mutators,
-    _propagate_sibling_closures,
+    _propagate_lexically_scoped_chain_closures,
 )
 from pydoppelgangerhunt.fixer._df_scope_ctx import (
     _EnclosingFnCellInfo,
@@ -302,24 +302,23 @@ def _check_intra_unit_nonlocal_mutators(
 
 
 class _UnshadowedChainClosureInfo(NamedTuple):
-    """Unshadowed enclosing locals, concurrent sibling vars, post-reads, and closures."""
+    """Unshadowed enclosing locals, concurrent sibling vars, post-reads, loop-mutated vars, and closures."""
 
     chain_locals: Set[str]
     concurrent_vars: Set[str]
     post_reads: Set[str]
     sib_closures: List[Tuple[Optional[str], Set[str], Set[str]]]
+    loop_mutated: Set[str] = set()
 
 
 def _collect_unshadowed_chain_closure_info(
     chain_infos: Sequence[_EnclosingFnCellInfo],
 ) -> _UnshadowedChainClosureInfo:
-    """Aggregates unshadowed locals, concurrent sibling vars, post-reads, and closures across chain_infos."""
+    """Aggregates unshadowed locals, concurrent sibling vars, post-reads, loop-mutated vars, and closures across chain_infos."""
     chain_locals: Set[str] = set()
     concurrent_vars: Set[str] = set()
     post_reads: Set[str] = set()
-    unshadowed_sibs: List[Tuple[Optional[str], AbstractSet[str], AbstractSet[str]]] = []
-    unshadowed_edges: List[Tuple[str, AbstractSet[str]]] = []
-    unshadowed_mut_edges: List[Tuple[str, AbstractSet[str]]] = []
+    loop_mutated: Set[str] = set()
     for idx, info in enumerate(chain_infos):
         inner_shadowed: Set[str] = (
             set().union(
@@ -336,31 +335,18 @@ def _collect_unshadowed_chain_closure_info(
         post_reads.update(
             unshadowed_fn_locals & (set(info.post_reads) - inner_shadowed)
         )
-        for s_name, s_reads, s_muts in info.sibling_closures:
-            eff_s_name = (
-                None if (s_name is not None and s_name in inner_shadowed) else s_name
-            )
-            unshadowed_sibs.append(
-                (eff_s_name, s_reads - inner_shadowed, s_muts - inner_shadowed)
-            )
-        for t_name, src_names in info.alias_edges:
-            if t_name in inner_shadowed:
-                continue
-            unshadowed_edges.append((t_name, src_names - inner_shadowed))
-        for t_name, src_names in info.mutation_edges:
-            if t_name in inner_shadowed:
-                continue
-            unshadowed_mut_edges.append((t_name, src_names - inner_shadowed))
-    sib_closures = _propagate_sibling_closures(
-        unshadowed_sibs,
-        alias_edges=unshadowed_edges,
-        mutation_edges=unshadowed_mut_edges,
+        loop_mutated.update(
+            unshadowed_fn_locals & (set(info.loop_mutated) - inner_shadowed)
+        )
+    sib_closures = _propagate_lexically_scoped_chain_closures(
+        chain_infos, len(chain_infos) - 1
     )
     return _UnshadowedChainClosureInfo(
         chain_locals=chain_locals,
         concurrent_vars=concurrent_vars,
         post_reads=post_reads,
         sib_closures=sib_closures,
+        loop_mutated=loop_mutated,
     )
 
 
@@ -381,7 +367,10 @@ def _check_sibling_closure_sharing(
     mutated_set = set(sub_mutated) | set(helper_rebound_vars)
     if is_suspended and bool(mutated_set & unshadowed.concurrent_vars):
         return True
-    if unreturned_mutations and bool(mutated_set & unshadowed.post_reads):
+    if unreturned_mutations and bool(
+        mutated_set
+        & (unshadowed.post_reads | (set(eff_input_set) & unshadowed.loop_mutated))
+    ):
         return True
     sub_touched = set(eff_input_set) | mutated_set
     for sib_name, sib_reads, sib_nl_muts in unshadowed.sib_closures:
@@ -425,6 +414,7 @@ class _UnitClosureHazardContext(NamedTuple):
     enclosing_chain: Optional[Sequence[Tuple[int, int, ast.AST]]] = None
     lex_validated: bool = False
     extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset()
+    loads: Sequence[str] = ()
 
     @property
     def is_lenient(self) -> bool:
@@ -717,9 +707,8 @@ def _check_global_and_closure_read_escapes(
     """Check global mutating calls and closure reads over escaping/mutated outer names."""
     mut = facts.mut_sets
     eff_input_set = facts.eff_input_set
-    if mut.unit_stores_affect_enclosing and bool(
-        eff_input_set & facts.enc_outer_globals
-    ):
+    unit_global_reads = (eff_input_set | set(ctx.loads)) & facts.enc_outer_globals
+    if mut.unit_stores_affect_enclosing and bool(unit_global_reads):
         shadowed: Set[str] = (
             set(eff_input_set)
             | mut.unit_mutated_names
@@ -747,7 +736,7 @@ def _check_global_and_closure_read_escapes(
         facts.unit_closure_reads
         & (
             (mut.unit_mutated_names & (facts.enc_escaping | mut.nonlocal_set))
-            | (facts.enc_outer_globals & eff_input_set)
+            | unit_global_reads
         )
     ):
         return _global_or_cell_hazard_result(
@@ -1044,8 +1033,20 @@ def _node_contains_named_expr(node: ast.AST) -> bool:
     return False
 
 
+def _is_literal_str_slots_value(value: ast.AST) -> bool:
+    """Returns True only when a __slots__ value is a literal str or tuple/list of literal strs."""
+    if isinstance(value, ast.Constant):
+        return isinstance(value.value, str)
+    if isinstance(value, (ast.Tuple, ast.List)):
+        return all(
+            isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+            for elt in value.elts
+        )
+    return False
+
+
 def _is_safe_non_descriptor_class_body_stmt(stmt: ast.stmt) -> bool:
-    """Returns True when a class-body statement cannot bind a custom descriptor with __set_name__."""
+    """Returns True when a class-body statement cannot bind a custom descriptor or non-literal __slots__."""
     if isinstance(stmt, ast.Pass):
         return True
     if isinstance(stmt, ast.Expr):
@@ -1060,22 +1061,24 @@ def _is_safe_non_descriptor_class_body_stmt(stmt: ast.stmt) -> bool:
             and "__set_name__" not in _extract_single_node_local_names(stmt)
         )
     if isinstance(stmt, ast.Assign):
+        if not all(isinstance(t, ast.Name) for t in stmt.targets):
+            return False
+        if any(isinstance(t, ast.Name) and t.id == "__slots__" for t in stmt.targets):
+            return _is_literal_str_slots_value(stmt.value)
         return (
-            all(isinstance(t, ast.Name) for t in stmt.targets)
-            and isinstance(stmt.value, _STATIC_NON_DESCRIPTOR_VALUE_TYPES)
+            isinstance(stmt.value, _STATIC_NON_DESCRIPTOR_VALUE_TYPES)
             and not _node_contains_named_expr(stmt.value)
         )
     if isinstance(stmt, ast.AnnAssign):
+        if not isinstance(stmt.target, ast.Name) or _node_contains_named_expr(stmt.annotation):
+            return False
+        if stmt.value is None:
+            return True
+        if stmt.target.id == "__slots__":
+            return _is_literal_str_slots_value(stmt.value)
         return (
-            isinstance(stmt.target, ast.Name)
-            and not _node_contains_named_expr(stmt.annotation)
-            and (
-                stmt.value is None
-                or (
-                    isinstance(stmt.value, _STATIC_NON_DESCRIPTOR_VALUE_TYPES)
-                    and not _node_contains_named_expr(stmt.value)
-                )
-            )
+            isinstance(stmt.value, _STATIC_NON_DESCRIPTOR_VALUE_TYPES)
+            and not _node_contains_named_expr(stmt.value)
         )
     return False
 
@@ -1726,6 +1729,89 @@ def _append_global_or_cell_hazard(
     )
 
 
+def _collect_conditionally_evaluated_expr_inputs(
+    candidate_stmts: Sequence[ast.stmt],
+    eff_input_set: AbstractSet[str],
+) -> Set[str]:
+    """Collects eff_input_set names loaded inside short-circuited or conditionally executed expression branches."""
+    if not eff_input_set:
+        return set()
+    cond_reads: Set[str] = set()
+    stack: List[Tuple[ast.AST, bool]] = [(stmt, False) for stmt in candidate_stmts]
+    while stack:
+        curr, in_cond = stack.pop()
+        if isinstance(curr, ast.Name) and isinstance(curr.ctx, ast.Load):
+            if in_cond and curr.id in eff_input_set:
+                cond_reads.add(curr.id)
+            continue
+        if isinstance(curr, ast.IfExp):
+            stack.append((curr.test, in_cond))
+            stack.append((curr.body, True))
+            stack.append((curr.orelse, True))
+            continue
+        if isinstance(curr, ast.BoolOp):
+            if curr.values:
+                stack.append((curr.values[0], in_cond))
+                for val in curr.values[1:]:
+                    stack.append((val, True))
+            continue
+        if isinstance(curr, ast.Compare):
+            stack.append((curr.left, in_cond))
+            if curr.comparators:
+                stack.append((curr.comparators[0], in_cond))
+                for comp in curr.comparators[1:]:
+                    stack.append((comp, True))
+            continue
+        if isinstance(curr, _COMPREHENSION_TYPES):
+            if curr.generators:
+                stack.append((curr.generators[0].iter, in_cond))
+                for g_idx, gen in enumerate(curr.generators):
+                    if g_idx > 0:
+                        stack.append((gen.iter, True))
+                    stack.append((gen.target, True))
+                    for if_expr in gen.ifs:
+                        stack.append((if_expr, True))
+            if isinstance(curr, ast.DictComp):
+                stack.append((curr.key, True))
+                stack.append((curr.value, True))
+            else:
+                stack.append((curr.elt, True))
+            continue
+        if isinstance(curr, ast.Lambda):
+            for default_expr in curr.args.defaults:
+                stack.append((default_expr, in_cond))
+            for kw_def in curr.args.kw_defaults:
+                if kw_def is not None:
+                    stack.append((kw_def, in_cond))
+            stack.append((curr.body, True))
+            continue
+        for child in ast.iter_child_nodes(curr):
+            stack.append((child, in_cond))
+    return cond_reads
+
+
+def _has_unprebound_conditional_expr_input(
+    cond_inputs: AbstractSet[str],
+    chain_infos: Sequence[_EnclosingFnCellInfo],
+) -> bool:
+    """Check 1 for expression units: rejects conditionally evaluated inputs that are not definitely pre-bound."""
+    if not cond_inputs or not chain_infos:
+        return False
+    for var in cond_inputs:
+        acc_pre_bound: Set[str] = set()
+        acc_pre_unbound: Set[str] = set()
+        for idx in range(len(chain_infos) - 1, -1, -1):
+            info = chain_infos[idx]
+            acc_pre_bound.update(info.pre_bound - acc_pre_unbound)
+            acc_pre_unbound.update(set(info.pre_unbound) - info.pre_bound)
+            if var not in info.fn_locals:
+                continue
+            if var not in acc_pre_bound:
+                return True
+            break
+    return False
+
+
 def _evaluate_severed_closure_cell_hazard(
     ctx: _UnitClosureHazardContext,
 ) -> _ClosureHazardResult:
@@ -1768,6 +1854,7 @@ def _evaluate_severed_closure_cell_hazard(
         and not facts_or_result.intra_nl_mutators
         and not ctx.is_subroutine
         and not unit_mutations
+        and not (mut.is_expr_unit and facts_or_result.eff_input_set)
     ):
         return _ClosureHazardResult(False, ())
 
@@ -1786,6 +1873,13 @@ def _evaluate_severed_closure_cell_hazard(
         ctx, mut, facts_or_result.unit_closure_reads, chain_infos
     ):
         return _single_hazard_result("cell_severing")
+
+    if mut.is_expr_unit and facts_or_result.eff_input_set:
+        cond_expr_inputs = _collect_conditionally_evaluated_expr_inputs(
+            ctx.candidate_stmts, facts_or_result.eff_input_set
+        )
+        if _has_unprebound_conditional_expr_input(cond_expr_inputs, chain_infos):
+            return _single_hazard_result("cell_severing")
 
     captured_candidates = facts_or_result.intra_closure_reads & (
         facts_or_result.eff_input_set

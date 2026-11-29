@@ -8,7 +8,6 @@
 [CmdletBinding()]
 param(
     [string]$Gate,
-    [switch]$Fast,
     [switch]$List
 )
 
@@ -19,7 +18,6 @@ $runnerPath = Join-Path $scriptDir "run_quality_gates.py"
 
 $pyArgs = @()
 if ($Gate) { $pyArgs += "--gate", $Gate }
-if ($Fast) { $pyArgs += "--fast" }
 if ($List) { $pyArgs += "--list" }
 
 python $runnerPath @pyArgs

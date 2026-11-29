@@ -30,6 +30,7 @@ from pydoppelgangerhunt._baseline_calibration import (  # pylint: disable=unused
     _serialize_shingle_key,
     compute_calibration_config_hash as compute_calibration_config_hash,
     compute_corpus_calibration as compute_corpus_calibration,
+    normalize_calibration_max_index_frequency,
 )
 from pydoppelgangerhunt.canonical_path import (
     CanonicalPathResolver,
@@ -128,12 +129,12 @@ def clone_pair_fingerprint(u1: Dict[str, Any], u2: Dict[str, Any]) -> ClonePairF
 
 def record_baseline(
     clones: Sequence[Union[Tuple[float, Dict[str, Any], Dict[str, Any]], Dict[str, Any]]],
-    baseline_path: str,
-    target: str,
+    baseline_path: Union[str, os.PathLike[str]],
+    target: Union[str, os.PathLike[str]],
     threshold: float,
     *,
     corpus_calibration: Optional[Dict[str, Any]] = None,
-    repo_root: Optional[Union[str, Path]] = None,
+    repo_root: Optional[Union[str, os.PathLike[str]]] = None,
     clone_basis: Optional[str] = None,
 ) -> str:
     """Records detected clones into a JSON baseline file for grandfathering."""
@@ -250,15 +251,20 @@ def record_baseline(
             else t_p
         )
     except (ValueError, OSError, RuntimeError):
-        probe_dir = probe_target
+        probe_dir = (
+            os.fspath(probe_target)
+            if isinstance(probe_target, os.PathLike)
+            else probe_target
+        )
     head_commit = git_diff.get_git_head_commit(repo_root=probe_dir)
     if head_commit:
         data["recorded_commit"] = head_commit
     if isinstance(corpus_calibration, dict):
         total_units_val = _safe_total_units(corpus_calibration.get("total_units"))
 
-        parsed_freq = _safe_index_frequency(corpus_calibration.get("max_index_frequency"))
-        safe_max_freq: Optional[float] = parsed_freq
+        safe_max_freq: Optional[float] = normalize_calibration_max_index_frequency(
+            corpus_calibration
+        )
 
         safe_stops: List[Any] = []
         raw_stops = corpus_calibration.get("global_stop_shingles", [])
@@ -296,8 +302,9 @@ def record_baseline(
             raw_sc = corpus_calibration.get("scope") or corpus_calibration.get("target_repo_relative")
             if raw_sc:
                 norm_sc = normalize_lexical_posix(str(raw_sc)).strip("/")
-                calib_entry["scope"] = norm_sc if norm_sc else None
-                calib_entry["target_repo_relative"] = norm_sc if norm_sc else None
+                eff_sc = norm_sc if (norm_sc and norm_sc != ".") else None
+                calib_entry["scope"] = eff_sc
+                calib_entry["target_repo_relative"] = eff_sc
         if target_serialized:
             calib_entry["target"] = target_serialized
         calib_config_hash = compute_calibration_config_hash(calib_entry)
@@ -354,19 +361,20 @@ class BaselineFingerprints(set):  # type: ignore[type-arg]
 
 
 def _split_fingerprint_endpoint(endpoint: str) -> Optional[Tuple[str, str]]:
-    """Splits a fingerprint endpoint 'path:symbol' on the first ':' after any Windows drive prefix."""
+    """Splits a fingerprint endpoint 'path:symbol' on the first ':' after directory separators / Windows drive."""
     if ":" not in endpoint:
         return None
-    search_start = (
+    drive_start = (
         2
         if (
-            len(endpoint) >= 3
+            len(endpoint) >= 2
             and endpoint[0].isalpha()
             and endpoint[1] == ":"
-            and endpoint[2] in ("/", "\\")
         )
         else 0
     )
+    last_sep = max(endpoint.rfind("/"), endpoint.rfind("\\"))
+    search_start = max(drive_start, last_sep + 1)
     colon_idx = endpoint.find(":", search_start)
     if colon_idx < 0:
         return None
@@ -458,6 +466,8 @@ def load_baseline(baseline_path: str) -> BaselineFingerprints:
         raw_calib = data.get("corpus_calibration")
         corpus_calibration: Optional[Dict[str, Any]] = None
         calib_cfg_hash: Optional[str] = None
+        raw_explicit_hash: Optional[str] = None
+        explicit_hash_was_valid = False
         calib_commit: Optional[str] = None
         if isinstance(raw_calib, dict):
             raw_stops = raw_calib.get("global_stop_shingles", [])
@@ -477,18 +487,15 @@ def load_baseline(baseline_path: str) -> BaselineFingerprints:
                     _deserialize_shingle_key,
                     max_units=calib_total_units,
                 )
-            raw_max_freq = raw_calib.get("max_index_frequency")
-            max_idx_freq: Optional[float]
-            if raw_max_freq is None:
-                max_idx_freq = None
-            else:
-                parsed_max = _safe_index_frequency(raw_max_freq)
-                max_idx_freq = parsed_max if parsed_max is not None else 0.25
+            max_idx_freq = normalize_calibration_max_index_frequency(raw_calib)
 
             raw_hash = raw_calib.get("config_hash")
-            calib_cfg_hash = _safe_hex_hash(raw_hash, (64,))
-            if not calib_cfg_hash:
-                calib_cfg_hash = compute_calibration_config_hash(raw_calib)
+            raw_explicit_hash = _safe_hex_hash(raw_hash, (64,))
+            raw_expected_hash = compute_calibration_config_hash(raw_calib)
+            explicit_hash_was_valid = (
+                raw_explicit_hash is not None and raw_explicit_hash == raw_expected_hash
+            )
+            calib_cfg_hash = raw_explicit_hash or raw_expected_hash
 
             raw_commit = raw_calib.get("recorded_commit")
             calib_commit = _safe_hex_hash(raw_commit, (40, 64))
@@ -533,19 +540,24 @@ def load_baseline(baseline_path: str) -> BaselineFingerprints:
             )
 
         if corpus_calibration is not None and isinstance(corpus_calibration, dict):
+            scope_backfilled = False
             if target_repo_rel and not corpus_calibration.get("target_repo_relative"):
                 corpus_calibration["target_repo_relative"] = target_repo_rel
+                scope_backfilled = True
             if target_repo_rel and not corpus_calibration.get("scope"):
                 corpus_calibration["scope"] = target_repo_rel
+                scope_backfilled = True
             elif not corpus_calibration.get("scope") and corpus_calibration.get("target_repo_relative"):
                 corpus_calibration["scope"] = corpus_calibration.get("target_repo_relative")
+                scope_backfilled = True
             if "target" not in corpus_calibration and top_target:
                 corpus_calibration["target"] = top_target
-            recomputed_hash = compute_calibration_config_hash(corpus_calibration)
-            if not calib_cfg_hash or calib_cfg_hash != recomputed_hash:
-                calib_cfg_hash = recomputed_hash
-                corpus_calibration["config_hash"] = recomputed_hash
-                top_cfg_hash = recomputed_hash
+            if raw_explicit_hash is None or (explicit_hash_was_valid and scope_backfilled):
+                recomputed_hash = compute_calibration_config_hash(corpus_calibration)
+                if not calib_cfg_hash or calib_cfg_hash != recomputed_hash:
+                    calib_cfg_hash = recomputed_hash
+                    corpus_calibration["config_hash"] = recomputed_hash
+                    top_cfg_hash = recomputed_hash
         return BaselineFingerprints(
             fps,
             records=records,
@@ -649,6 +661,51 @@ def _compute_path_offset(
     return None
 
 
+def _path_dir_for_nesting(raw_path: Union[str, os.PathLike[str]]) -> str:
+    """Returns normalized POSIX directory string for nesting comparisons."""
+    try:
+        p = Path(raw_path)
+        p_dir = (
+            p.parent
+            if (p.is_file() or (not p.is_dir() and p.suffix.lower() in (".py", ".ipynb")))
+            else p
+        )
+    except (ValueError, OSError, RuntimeError):
+        p_dir = Path(raw_path)
+    return normalize_lexical_posix(str(p_dir))
+
+
+def _infer_nested_repo_root(
+    root: Optional[Union[str, os.PathLike[str]]],
+    git_root: Optional[Union[str, os.PathLike[str]]],
+    baseline_target: Optional[Union[str, os.PathLike[str]]],
+    target: Optional[Union[str, os.PathLike[str]]],
+) -> Optional[Union[str, os.PathLike[str]]]:
+    """Infers an outer common root when nested targets are compared outside a Git repository."""
+    if git_root or baseline_target is None or target is None:
+        return None
+    t_norm = _path_dir_for_nesting(target)
+    b_norm = _path_dir_for_nesting(baseline_target)
+    if not t_norm or not b_norm or t_norm == b_norm:
+        return None
+    outer: Optional[Union[str, os.PathLike[str]]] = None
+    outer_norm = ""
+    if lexical_relative_to(t_norm, b_norm, case_fold=_CASE_FOLD_PLATFORM) is not None:
+        outer, outer_norm = baseline_target, b_norm
+    elif lexical_relative_to(b_norm, t_norm, case_fold=_CASE_FOLD_PLATFORM) is not None:
+        outer, outer_norm = target, t_norm
+    if outer is None:
+        return None
+    if root is None:
+        return outer
+    r_norm = _path_dir_for_nesting(root)
+    if r_norm and r_norm != outer_norm:
+        rel_to_outer = lexical_relative_to(r_norm, outer_norm, case_fold=_CASE_FOLD_PLATFORM)
+        if rel_to_outer is not None and rel_to_outer != "":
+            return outer
+    return None
+
+
 def _derive_target_offsets(
     base_target: Optional[Union[str, Path]],
     base_target_rel: Optional[str],
@@ -673,31 +730,21 @@ def _derive_target_offsets(
     except (ValueError, OSError, RuntimeError, TypeError):
         pass
 
-    if not git_root and base_target is not None and target is not None:
-        try:
-            t_p = Path(target)
-            t_p_parent = t_p.parent if (t_p.is_file() or (not t_p.is_dir() and t_p.suffix.lower() in (".py", ".ipynb"))) else t_p
-        except (ValueError, OSError, RuntimeError):
-            t_p_parent = Path(target)
-        try:
-            b_p = Path(base_target)
-            b_p_parent = b_p.parent if (b_p.is_file() or (not b_p.is_dir() and b_p.suffix.lower() in (".py", ".ipynb"))) else b_p
-        except (ValueError, OSError, RuntimeError):
-            b_p_parent = Path(base_target)
+    nested_outer = _infer_nested_repo_root(repo_root, git_root, base_target, target)
+    if nested_outer is not None:
+        effective_repo = (
+            nested_outer
+            if isinstance(nested_outer, (str, Path))
+            else os.fspath(nested_outer)
+        )
 
-        t_norm = normalize_lexical_posix(str(t_p_parent))
-        b_norm = normalize_lexical_posix(str(b_p_parent))
-        if t_norm and b_norm and t_norm != b_norm:
-            if lexical_relative_to(t_norm, b_norm, case_fold=_CASE_FOLD_PLATFORM) is not None:
-                effective_repo = base_target
-            elif lexical_relative_to(b_norm, t_norm, case_fold=_CASE_FOLD_PLATFORM) is not None:
-                effective_repo = target
-
-    base_offset = (
-        normalize_lexical_posix(str(base_target_rel)).strip("/")
-        if base_target_rel
-        else _compute_path_offset(base_target, effective_repo)
-    )
+    if base_target_rel:
+        norm_base_rel = normalize_lexical_posix(str(base_target_rel)).strip("/")
+        base_offset: Optional[str] = (
+            norm_base_rel if (norm_base_rel and norm_base_rel != ".") else None
+        )
+    else:
+        base_offset = _compute_path_offset(base_target, effective_repo)
     scan_offset = _compute_path_offset(target, effective_repo)
     return base_offset, scan_offset
 
@@ -781,6 +828,18 @@ def _get_rec_repo_data(
     )
 
 
+def _rec_has_file_endpoints(rec: Dict[str, Any]) -> bool:
+    """Returns True when a baseline record carries path-based endpoint fields."""
+    return bool(
+        rec.get("file_a")
+        or rec.get("file_b")
+        or rec.get("fingerprint")
+        or rec.get("fp")
+        or rec.get("structural_fingerprint")
+        or rec.get("sfp")
+    )
+
+
 def _get_rec_fingerprint_value(
     rec: Dict[str, Any],
     key: str,
@@ -789,7 +848,8 @@ def _get_rec_fingerprint_value(
 ) -> str:
     """Retrieves cached fingerprint from record or recomputes repo-offset representation."""
     val = str(rec.get(key) or "")
-    if base_offset or not val:
+    has_files = _rec_has_file_endpoints(rec)
+    if not val or (has_files and (base_offset or _CASE_FOLD_PLATFORM)):
         repo_data = _get_rec_repo_data(rec, base_offset, path_basis=path_basis)
         if key == "structural_fingerprint":
             return repo_data[3]
@@ -798,6 +858,16 @@ def _get_rec_fingerprint_value(
         if key in ("fingerprint", "fp"):
             return repo_data[2]
         return repo_data[3]
+    if _CASE_FOLD_PLATFORM and key == "namespaced_structural_fingerprint" and " <===> " in val:
+        parts = val.split(" <===> ", 1)
+        folded_parts = []
+        for part in parts:
+            if "#" in part:
+                ns_part, h_part = part.rsplit("#", 1)
+                folded_parts.append(f"{canonical_path_key(ns_part, strip_anchor=False)}#{h_part}")
+            else:
+                folded_parts.append(part)
+        return _format_paired_endpoints(folded_parts[0], folded_parts[1])
     return val
 
 
@@ -846,9 +916,9 @@ def _matches_boundary_and_structural_hashes(
 
 
 def _build_baseline_path_resolver(
-    root: Optional[Union[str, Path]] = None,
-    baseline_target: Optional[Union[str, Path]] = None,
-    target: Optional[Union[str, Path]] = None,
+    root: Optional[Union[str, os.PathLike[str]]] = None,
+    baseline_target: Optional[Union[str, os.PathLike[str]]] = None,
+    target: Optional[Union[str, os.PathLike[str]]] = None,
 ) -> Optional[CanonicalPathResolver]:
     """Constructs a CanonicalPathResolver against enclosing Git worktree root or baseline target if available."""
     anchor = root or target or baseline_target
@@ -862,20 +932,36 @@ def _build_baseline_path_resolver(
             else a_p
         )
     except (ValueError, OSError, RuntimeError):
-        anchor_dir = anchor
+        anchor_dir = os.fspath(anchor) if isinstance(anchor, os.PathLike) else anchor
     try:
         git_root = git_diff.get_git_repo_root(repo_root=anchor_dir)
-        effective_repo: Union[str, Path] = root or git_root or anchor
-        effective_target: Union[str, Path] = target or baseline_target or root or anchor
-        if baseline_target is not None and target is not None:
-            t_norm = normalize_lexical_posix(str(target))
-            b_norm = normalize_lexical_posix(str(baseline_target))
-            if t_norm and b_norm and t_norm != b_norm:
-                if lexical_relative_to(t_norm, b_norm, case_fold=_CASE_FOLD_PLATFORM) is not None:
-                    return CanonicalPathResolver(target_root=target, repo_root=baseline_target)
-                if lexical_relative_to(b_norm, t_norm, case_fold=_CASE_FOLD_PLATFORM) is not None:
-                    return CanonicalPathResolver(target_root=baseline_target, repo_root=target)
-        return CanonicalPathResolver(target_root=effective_target, repo_root=effective_repo)
+        effective_repo: Union[str, os.PathLike[str]] = root or git_root or anchor
+        effective_target: Union[str, os.PathLike[str]] = (
+            target or baseline_target or root or anchor
+        )
+        nested_outer = _infer_nested_repo_root(root, git_root, baseline_target, target)
+        if nested_outer is not None:
+            effective_repo = nested_outer
+            if nested_outer is target and baseline_target is not None:
+                effective_target = baseline_target
+        try:
+            et_p = Path(effective_target)
+            er_p = Path(effective_repo)
+            if not et_p.is_absolute() and er_p.is_absolute():
+                effective_target = er_p / et_p
+        except (ValueError, OSError, TypeError):
+            pass
+        eff_target_str: Union[str, Path] = (
+            effective_target
+            if isinstance(effective_target, (str, Path))
+            else os.fspath(effective_target)
+        )
+        eff_repo_str: Union[str, Path] = (
+            effective_repo
+            if isinstance(effective_repo, (str, Path))
+            else os.fspath(effective_repo)
+        )
+        return CanonicalPathResolver(target_root=eff_target_str, repo_root=eff_repo_str)
     except (ValueError, OSError, RuntimeError):
         return None
 
@@ -884,8 +970,8 @@ def _detect_clone_path_basis(
     clones: Sequence[Any],
     scan_offset: Optional[str],
     explicit_basis: Optional[str] = None,
-    repo_root: Optional[Union[str, Path]] = None,
-    target: Optional[Union[str, Path]] = None,
+    repo_root: Optional[Union[str, os.PathLike[str]]] = None,
+    target: Optional[Union[str, os.PathLike[str]]] = None,
 ) -> str:
     """Detects whether active clone paths are repository-relative or target-relative."""
     if explicit_basis:
@@ -959,10 +1045,12 @@ def _detect_clone_path_basis(
     if not candidate_files:
         return "target_relative"
 
-    prefix = f"{off}/"
+    off_cmp = off.lower() if _CASE_FOLD_PLATFORM else off
+    prefix_cmp = f"{off_cmp}/"
+    cand_cmp = [f.lower() if _CASE_FOLD_PLATFORM else f for f in candidate_files]
 
     # Any candidate that does not start with the scan offset prefix proves target-relative
-    if any(not (f == off or f.startswith(prefix)) for f in candidate_files):
+    if any(not (f == off_cmp or f.startswith(prefix_cmp)) for f in cand_cmp):
         return "target_relative"
 
     # Filesystem disambiguation when target and repo_root directories are provided
@@ -997,7 +1085,7 @@ def _detect_clone_path_basis(
         if has_ambiguous_probe:
             return "target_relative"
 
-    if all(f == off or f.startswith(prefix) for f in candidate_files):
+    if all(f == off_cmp or f.startswith(prefix_cmp) for f in cand_cmp):
         return "repo_relative"
 
     return "target_relative"
@@ -1026,7 +1114,9 @@ def _match_exact_and_namespaced_passes(
 
         r_repo_fp = rec.get("fingerprint")
         r_repo_sfp = rec.get("structural_fingerprint")
-        if base_offset or not r_repo_fp or not r_repo_sfp:
+        if _rec_has_file_endpoints(rec) and (
+            base_offset or _CASE_FOLD_PLATFORM or not r_repo_fp or not r_repo_sfp
+        ):
             repo_data = _get_rec_repo_data(rec, base_offset, path_basis=path_basis)
             r_repo_fp = repo_data[2]
             r_repo_sfp = repo_data[3]
@@ -1085,15 +1175,22 @@ def _match_structural_and_boundary_passes(
         if consumed_ids is not None and id(rec) in consumed_ids:
             continue
         if rec.get("pure_structural_fingerprint") == c_pure_sfp:
-            if base_offset:
+            if _rec_has_file_endpoints(rec) and (base_offset or _CASE_FOLD_PLATFORM):
                 r_namespaces = _get_rec_repo_data(
                     rec, base_offset, path_basis=path_basis
                 )[5]
             else:
-                r_namespaces = sorted(
-                    [x for x in (rec.get("namespace_a"), rec.get("namespace_b")) if x is not None]
-                )
-                if not r_namespaces:
+                raw_ns = [
+                    x for x in (rec.get("namespace_a"), rec.get("namespace_b")) if x is not None
+                ]
+                if raw_ns:
+                    r_namespaces = sorted(
+                        canonical_path_key(str(x), strip_anchor=False)
+                        if _CASE_FOLD_PLATFORM
+                        else str(x)
+                        for x in raw_ns
+                    )
+                else:
                     r_namespaces = _get_rec_repo_data(
                         rec, base_offset, path_basis=path_basis
                     )[5]
@@ -1735,28 +1832,54 @@ def _match_record_against_active_indices(
     return False, None, False
 
 
+def _project_pruned_endpoint(
+    raw_path: str,
+    base_basis: str,
+    active_clone_basis: str,
+    scan_offset: Optional[str],
+    resolver: Optional[CanonicalPathResolver],
+) -> str:
+    """Projects an active clone endpoint path into the baseline's coordinate basis."""
+    if resolver is not None:
+        cp = resolver.resolve(raw_path, basis=active_clone_basis)
+        proj = (
+            cp.target_relative
+            if base_basis == "target_relative"
+            else cp.repo_relative
+        )
+        if proj:
+            return proj
+    if base_basis == "target_relative" and active_clone_basis == "repo_relative" and scan_offset:
+        rel = lexical_relative_to(raw_path, scan_offset, case_fold=_CASE_FOLD_PLATFORM)
+        if rel:
+            return rel
+    elif (
+        base_basis in ("repo_relative", "worktree_relative")
+        and active_clone_basis == "target_relative"
+        and scan_offset
+    ):
+        off_prefix = normalize_lexical_posix(scan_offset).strip("/")
+        if off_prefix and off_prefix != ".":
+            return f"{off_prefix}/{raw_path}"
+    return raw_path
+
+
 def _rewrite_pruned_record(
     item: Dict[str, Any],
     matched_clone: Tuple[Dict[str, Any], Dict[str, Any]],
     base_basis: str,
     active_clone_basis: str,
     scan_offset: Optional[str],
+    resolver: Optional[CanonicalPathResolver] = None,
 ) -> None:
     """Updates baseline record metadata in-place to match active clone endpoint state."""
     u1, u2 = matched_clone
-    rw_fa = unit_file_str(u1)
-    rw_fb = unit_file_str(u2)
-    if base_basis == "target_relative" and active_clone_basis == "repo_relative" and scan_offset:
-        rel_fa = lexical_relative_to(rw_fa, scan_offset, case_fold=_CASE_FOLD_PLATFORM)
-        if rel_fa:
-            rw_fa = rel_fa
-        rel_fb = lexical_relative_to(rw_fb, scan_offset, case_fold=_CASE_FOLD_PLATFORM)
-        if rel_fb:
-            rw_fb = rel_fb
-    elif base_basis in ("repo_relative", "worktree_relative") and active_clone_basis == "target_relative" and scan_offset:
-        off_prefix = normalize_lexical_posix(scan_offset).strip("/")
-        rw_fa = f"{off_prefix}/{rw_fa}"
-        rw_fb = f"{off_prefix}/{rw_fb}"
+    rw_fa = _project_pruned_endpoint(
+        unit_file_str(u1), base_basis, active_clone_basis, scan_offset, resolver
+    )
+    rw_fb = _project_pruned_endpoint(
+        unit_file_str(u2), base_basis, active_clone_basis, scan_offset, resolver
+    )
     f_a_norm = normalize_path_string(rw_fa, strip_anchor=False)
     f_b_norm = normalize_path_string(rw_fb, strip_anchor=False)
     u1_rewritten = dict(u1, file=f_a_norm)
@@ -1887,7 +2010,12 @@ def _evaluate_single_prune_record(
         )
         if can_rewrite and matched_clone is not None:
             _rewrite_pruned_record(
-                item, matched_clone, ctx.base_basis, active_clone_basis, ctx.scan_offset
+                item,
+                matched_clone,
+                ctx.base_basis,
+                active_clone_basis,
+                ctx.scan_offset,
+                resolver=ctx.resolver,
             )
         return item, False, False
 

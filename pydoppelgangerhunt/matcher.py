@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import logging
 import math
@@ -32,6 +33,7 @@ from pydoppelgangerhunt._baseline_calibration import (
     _safe_int,
     _safe_min_corpus,
     _safe_total_units,
+    normalize_calibration_max_index_frequency,
 )
 from pydoppelgangerhunt.baseline import (
     HARVEST_BOOLEAN_MODES,
@@ -92,10 +94,12 @@ def _normalize_matcher_file(file_str: Any) -> str:
 
 
 def _split_exemption_endpoint(ep: str) -> Tuple[str, Optional[str]]:
-    """Splits an exemption endpoint into (file_path, symbol_name), accounting for Windows drive letters and colon-containing unit names."""
+    """Splits an exemption endpoint into (file_path, symbol_name), accounting for Windows drive letters, colon-containing directory names, and colon-containing unit names."""
     if ":" not in ep:
         return ep, None
-    search_start = 2 if (len(ep) >= 3 and ep[0].isalpha() and ep[1] == ":" and ep[2] in ("/", "\\")) else 0
+    drive_start = 2 if (len(ep) >= 3 and ep[0].isalpha() and ep[1] == ":" and ep[2] in ("/", "\\")) else 0
+    last_sep = max(ep.rfind("/"), ep.rfind("\\"))
+    search_start = max(drive_start, last_sep + 1)
     colon_idx = ep.find(":", search_start)
     if colon_idx < 0:
         return ep, None
@@ -261,7 +265,7 @@ def compute_pair_similarity(
         )
     if gapped_tolerance:
         # SourcererCC Theorem: LCS similarity >= T requires Multiset Jaccard >= T / (2 - T)
-        if threshold is not None and threshold > 0:
+        if threshold is not None and 0 < threshold < 2.0 and u1.get("vector") and u2.get("vector"):
             min_m_jaccard = threshold / (2.0 - threshold)
             m_jaccard = multiset_jaccard_similarity(u1.get("vector", {}), u2.get("vector", {}))
             if m_jaccard < min_m_jaccard:
@@ -329,6 +333,91 @@ def _check_column_bounds_relationship(
         or (c_end == p_end and p_ec is not None and c_ec is not None and c_ec < p_ec)
     )
     return True, strictly_smaller
+
+
+def _merge_unit_into(
+    target_unit: Dict[str, Any],
+    donor_unit: Dict[str, Any],
+    target_start: int,
+    target_end: int,
+    donor_start: int,
+    donor_end: int,
+    fn_prefix: str,
+) -> None:
+    """Merges donor unit boundaries, tokens, shingles, vectors, and hashes into target_unit in place."""
+    _update_merged_unit_columns(
+        target_unit, donor_unit, target_start, target_end, donor_start, donor_end
+    )
+    target_unit["start"] = min(target_start, donor_start)
+    target_unit["end"] = max(target_end, donor_end)
+    target_unit["lines"] = target_unit["end"] - target_unit["start"] + 1
+    target_unit["shingles"] = set(target_unit.get("shingles") or set()).union(
+        donor_unit.get("shingles") or set()
+    )
+    target_unit["tokens"] = list(target_unit.get("tokens") or []) + list(
+        donor_unit.get("tokens") or []
+    )
+    target_unit["token_count"] = (
+        len(target_unit["tokens"])
+        if target_unit["tokens"]
+        else max(
+            int(target_unit.get("token_count") or 0),
+            int(donor_unit.get("token_count") or 0),
+        )
+    )
+    if target_unit["tokens"]:
+        target_unit["structural_hash"] = hashlib.sha256(
+            " ".join(target_unit["tokens"]).encode("utf-8")
+        ).hexdigest()[:16]
+    else:
+        target_unit.pop("structural_hash", None)
+    if "calls" in target_unit or "calls" in donor_unit:
+        target_unit["calls"] = list(target_unit.get("calls") or []) + list(
+            donor_unit.get("calls") or []
+        )
+    target_unit["name"] = f"{fn_prefix}:merged_{target_unit['start']}-{target_unit['end']}"
+    v_a = target_unit.get("vector", {})
+    v_b = donor_unit.get("vector", {})
+    target_unit["vector"] = {k: v_a.get(k, 0) + v_b.get(k, 0) for k in set(v_a).union(v_b)}
+
+
+def _spans_overlap_2d(
+    u1_start: int,
+    u1_end: int,
+    u1: Dict[str, Any],
+    u2_start: int,
+    u2_end: int,
+    u2: Dict[str, Any],
+) -> bool:
+    """Returns True when two unit spans overlap in (line, col) coordinates."""
+    if u1_end < u2_start or u2_end < u1_start:
+        return False
+    u1_sc = parse_unit_coord(u1, "start_col", default=None)
+    u1_ec = parse_unit_coord(u1, "end_col", default=None)
+    u2_sc = parse_unit_coord(u2, "start_col", default=None)
+    u2_ec = parse_unit_coord(u2, "end_col", default=None)
+    if u1_end == u2_start and u1_ec is not None and u2_sc is not None and u1_ec <= u2_sc:
+        return False
+    if u2_end == u1_start and u2_ec is not None and u1_sc is not None and u2_ec <= u1_sc:
+        return False
+    return True
+
+
+def _span_contains_2d(
+    p_start: int,
+    p_end: int,
+    p_unit: Dict[str, Any],
+    c_start: int,
+    c_end: int,
+    c_unit: Dict[str, Any],
+) -> bool:
+    """Returns True when p_unit encloses c_unit in (line, col) coordinates."""
+    if not (p_start <= c_start and c_end <= p_end):
+        return False
+    enclosed, _ = _check_column_bounds_relationship(
+        p_start, p_end, c_start, c_end, p_unit, c_unit
+    )
+    return enclosed
 
 
 def merge_adjacent_clones(
@@ -407,63 +496,12 @@ def merge_adjacent_clones(
                 if not (adj1 and adj2):
                     continue
 
-                _update_merged_unit_columns(
-                    current_u1, u1_b, curr_u1_start, curr_u1_end, u1_b_start, u1_b_end
+                _merge_unit_into(
+                    current_u1, u1_b, curr_u1_start, curr_u1_end, u1_b_start, u1_b_end, fn1_a
                 )
-                current_u1["start"] = min(curr_u1_start, u1_b_start)
-                current_u1["end"] = max(curr_u1_end, u1_b_end)
-                current_u1["lines"] = current_u1["end"] - current_u1["start"] + 1
-                current_u1["shingles"] = set(current_u1.get("shingles") or set()).union(
-                    u1_b.get("shingles") or set()
+                _merge_unit_into(
+                    current_u2, u2_b, curr_u2_start, curr_u2_end, u2_b_start, u2_b_end, fn2_a
                 )
-                current_u1["tokens"] = list(current_u1.get("tokens") or []) + list(
-                    u1_b.get("tokens") or []
-                )
-                current_u1["token_count"] = (
-                    len(current_u1["tokens"])
-                    if current_u1["tokens"]
-                    else max(
-                        int(current_u1.get("token_count") or 0),
-                        int(u1_b.get("token_count") or 0),
-                    )
-                )
-                if "calls" in current_u1 or "calls" in u1_b:
-                    current_u1["calls"] = list(current_u1.get("calls") or []) + list(
-                        u1_b.get("calls") or []
-                    )
-                current_u1["name"] = f"{fn1_a}:merged_{current_u1['start']}-{current_u1['end']}"
-                v1_a = current_u1.get("vector", {})
-                v1_b = u1_b.get("vector", {})
-                current_u1["vector"] = {k: v1_a.get(k, 0) + v1_b.get(k, 0) for k in set(v1_a).union(v1_b)}
-
-                _update_merged_unit_columns(
-                    current_u2, u2_b, curr_u2_start, curr_u2_end, u2_b_start, u2_b_end
-                )
-                current_u2["start"] = min(curr_u2_start, u2_b_start)
-                current_u2["end"] = max(curr_u2_end, u2_b_end)
-                current_u2["lines"] = current_u2["end"] - current_u2["start"] + 1
-                current_u2["shingles"] = set(current_u2.get("shingles") or set()).union(
-                    u2_b.get("shingles") or set()
-                )
-                current_u2["tokens"] = list(current_u2.get("tokens") or []) + list(
-                    u2_b.get("tokens") or []
-                )
-                current_u2["token_count"] = (
-                    len(current_u2["tokens"])
-                    if current_u2["tokens"]
-                    else max(
-                        int(current_u2.get("token_count") or 0),
-                        int(u2_b.get("token_count") or 0),
-                    )
-                )
-                if "calls" in current_u2 or "calls" in u2_b:
-                    current_u2["calls"] = list(current_u2.get("calls") or []) + list(
-                        u2_b.get("calls") or []
-                    )
-                current_u2["name"] = f"{fn2_a}:merged_{current_u2['start']}-{current_u2['end']}"
-                v2_a = current_u2.get("vector", {})
-                v2_b = u2_b.get("vector", {})
-                current_u2["vector"] = {k: v2_a.get(k, 0) + v2_b.get(k, 0) for k in set(v2_a).union(v2_b)}
 
                 skip.add(j)
                 changed = True
@@ -516,44 +554,49 @@ def suppress_subclones(
             direct_match = (f1_p == f1_c and f2_p == f2_c)
             reverse_match = (f1_p == f2_c and f2_p == f1_c)
 
-            if not (direct_match or reverse_match):
+            orientations: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+            if direct_match:
+                orientations.append((c1, c2))
+            if reverse_match:
+                orientations.append((c2, c1))
+            if not orientations:
                 continue
-
-            c1_corr = c1 if direct_match else c2
-            c2_corr = c2 if direct_match else c1
 
             p1_start, p1_end = resolve_unit_line_bounds(p1)
             p2_start, p2_end = resolve_unit_line_bounds(p2)
-            c1_start, c1_end = resolve_unit_line_bounds(c1_corr)
-            c2_start, c2_end = resolve_unit_line_bounds(c2_corr)
 
-            c1_enclosed = p1_start <= c1_start and c1_end <= p1_end
-            c2_enclosed = p2_start <= c2_start and c2_end <= p2_end
+            for c1_corr, c2_corr in orientations:
+                c1_start, c1_end = resolve_unit_line_bounds(c1_corr)
+                c2_start, c2_end = resolve_unit_line_bounds(c2_corr)
 
-            if not (c1_enclosed and c2_enclosed):
-                continue
+                c1_enclosed = p1_start <= c1_start and c1_end <= p1_end
+                c2_enclosed = p2_start <= c2_start and c2_end <= p2_end
 
-            enc1, small1 = _check_column_bounds_relationship(
-                p1_start, p1_end, c1_start, c1_end, p1, c1_corr
-            )
-            if not enc1:
-                continue
+                if not (c1_enclosed and c2_enclosed):
+                    continue
 
-            enc2, small2 = _check_column_bounds_relationship(
-                p2_start, p2_end, c2_start, c2_end, p2, c2_corr
-            )
-            if not enc2:
-                continue
+                enc1, small1 = _check_column_bounds_relationship(
+                    p1_start, p1_end, c1_start, c1_end, p1, c1_corr
+                )
+                if not enc1:
+                    continue
 
-            is_strictly_smaller = (
-                (c1_start > p1_start or c1_end < p1_end or small1)
-                or (c2_start > p2_start or c2_end < p2_end or small2)
-            )
-            if not is_strictly_smaller:
-                continue
+                enc2, small2 = _check_column_bounds_relationship(
+                    p2_start, p2_end, c2_start, c2_end, p2, c2_corr
+                )
+                if not enc2:
+                    continue
 
-            if sim_parent >= sim_child - sim_tolerance:
-                suppressed_indices.add(j)
+                is_strictly_smaller = (
+                    (c1_start > p1_start or c1_end < p1_end or small1)
+                    or (c2_start > p2_start or c2_end < p2_end or small2)
+                )
+                if not is_strictly_smaller:
+                    continue
+
+                if sim_parent >= sim_child - sim_tolerance:
+                    suppressed_indices.add(j)
+                    break
 
     return [c for idx, c in enumerate(clones) if idx not in suppressed_indices]
 
@@ -794,11 +837,7 @@ def _find_calibration_mode_mismatch(
         if scan_mcs != calib_mcs:
             return f"min_corpus_size (calibrated: {calib_mcs}, scan: {scan_mcs})"
 
-    calib_freq = (
-        _safe_index_frequency(calib["max_index_frequency"])
-        if "max_index_frequency" in calib
-        else 0.25
-    )
+    calib_freq = normalize_calibration_max_index_frequency(calib)
     active_freq = _safe_index_frequency(max_index_frequency)
     if (calib_freq is None) != (active_freq is None):
         return f"max_index_frequency (calibrated: {calib_freq}, scan: {active_freq})"
@@ -1327,7 +1366,7 @@ def _score_and_filter_candidate_pairs(
     normalized_exemptions, basename_exemptions = _build_exemption_sets(
         exemptions, effective_repo_root
     )
-    target_norm = normalize_lexical_posix(str(target_dir)).rstrip("/")
+    target_norm = canonical_path_key(str(target_dir), strip_anchor=True).rstrip("/")
     target_pfx = f"{target_norm}/" if target_norm and target_norm != "." else ""
     target_prefixes = (
         (target_pfx, "src/", "pydoppelgangerhunt/")
@@ -1352,19 +1391,23 @@ def _score_and_filter_candidate_pairs(
             u1_s, u1_e = resolve_unit_line_bounds(u1)
             u2_s, u2_e = resolve_unit_line_bounds(u2)
             if fn1 == fn2:
-                if max(u1_s, u2_s) <= min(u1_e, u2_e):
+                if _spans_overlap_2d(u1_s, u1_e, u1, u2_s, u2_e, u2):
                     continue
-            elif (u1_s <= u2_s and u1_e >= u2_e) or (u2_s <= u1_s and u2_e >= u1_e):
+            elif _span_contains_2d(u1_s, u1_e, u1, u2_s, u2_e, u2) or _span_contains_2d(
+                u2_s, u2_e, u2, u1_s, u1_e, u1
+            ):
                 continue
 
         t_count1 = u1["token_count"]
         t_count2 = u2["token_count"]
         if not call_sequences and not tfidf:
-            if gapped_tolerance or bag_of_tokens:
-                if t_count1 > 2.5 * t_count2 or t_count2 > 2.5 * t_count1:
-                    continue
+            if gapped_tolerance:
                 if t_count1 > 0 and t_count2 > 0:
                     if (2.0 * min(t_count1, t_count2)) / (t_count1 + t_count2) < threshold:
+                        continue
+            elif bag_of_tokens:
+                if t_count1 > 0 and t_count2 > 0:
+                    if (min(t_count1, t_count2) / max(t_count1, t_count2)) < threshold:
                         continue
             else:
                 s1_len = len(u1.get("shingles") or ())

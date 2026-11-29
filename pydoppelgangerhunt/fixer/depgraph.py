@@ -169,9 +169,10 @@ def _resolve_repo_relative_path(
                 ):
                     return cand_pkg
             if p.is_file() or p.is_dir():
-                if _has_symlink_component(p, resolved_root):
+                cwd_p = Path.cwd() / p
+                if _has_symlink_component(cwd_p, resolved_root):
                     return sentinel
-                cand_cwd = p.resolve()
+                cand_cwd = cwd_p.resolve()
                 if _has_symlink_component(cand_cwd, resolved_root):
                     return sentinel
                 if _is_within_root(cand_cwd, resolved_root):

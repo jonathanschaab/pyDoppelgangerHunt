@@ -439,11 +439,11 @@ def test_record_baseline_calibration_hardening(tmp_path: Path) -> None:
     calib_data = raw_json.get("corpus_calibration")
     assert calib_data is not None
     assert calib_data["total_units"] == 0
-    assert calib_data["max_index_frequency"] is None
+    assert calib_data["max_index_frequency"] == 0.25
     assert calib_data["shingle_frequencies"] == {"valid_key": 42}
     assert "stop_a" in calib_data["global_stop_shingles"]
 
-    # 2. Inf and out-of-range floats
+    # 2. Inf and out-of-range floats fall back to canonical default 0.25; explicit 0/None disables pruning
     calib_inf = {
         "total_units": 50,
         "max_index_frequency": float("inf"),
@@ -452,8 +452,18 @@ def test_record_baseline_calibration_hardening(tmp_path: Path) -> None:
     out_inf = tmp_path / "baseline_inf.json"
     record_baseline(clones, str(out_inf), "target_repo", 0.90, corpus_calibration=calib_inf)
     data_inf = json.loads(out_inf.read_text(encoding="utf-8"))["corpus_calibration"]
-    assert data_inf["max_index_frequency"] is None
+    assert data_inf["max_index_frequency"] == 0.25
     assert data_inf["total_units"] == 50
+
+    calib_zero = {
+        "total_units": 50,
+        "max_index_frequency": 0.0,
+        "shingle_frequencies": {"k": 10},
+    }
+    out_zero = tmp_path / "baseline_zero.json"
+    record_baseline(clones, str(out_zero), "target_repo", 0.90, corpus_calibration=calib_zero)
+    data_zero = json.loads(out_zero.read_text(encoding="utf-8"))["corpus_calibration"]
+    assert data_zero["max_index_frequency"] is None
 
     # 3. Valid float should be cleanly preserved
     calib_valid = {

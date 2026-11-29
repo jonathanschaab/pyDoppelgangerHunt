@@ -291,7 +291,7 @@ def _is_attribute_factory_rebound(
     target_names = _collect_attr_rebind_target_names(recv_root, chain_parts, prov)
     eff_untargeted = include_untargeted and not (
         attr_name == "open"
-        and bool(target_names & frozenset({"builtins", "__builtins__", "io"}))
+        and bool(target_names & frozenset({"builtins", "__builtins__"}))
     )
     if prov.is_factory_rebound(
         target_names, attr_name, include_untargeted=eff_untargeted
@@ -478,33 +478,33 @@ def _is_builtin_or_io_open_target(
     """Returns True when expr resolves to unshadowed builtin open, builtins.open, or io.open."""
     if isinstance(expr, ast.Name):
         fn_id = expr.id
-        if (
-            fn_id == "open"
-            and "open" not in prov.shadowed_builtins
-            and "open" not in prov.shadowed_names
-            and not prov.has_star_import
-            and not prov.is_factory_rebound(
-                prov.module_aliases_for("builtins")
-                | prov.module_aliases_for("__builtins__"),
-                "open",
-                include_untargeted=False,
-            )
+        if fn_id == "open" and _is_unshadowed_builtin_symbol(
+            "open", frozenset({"open"}), prov, include_untargeted=False
         ):
             return True
-        for alias, qual in prov.imported_symbols:
-            if (
-                alias == fn_id
-                and fn_id not in prov.exit_patch_targets
-                and fn_id not in prov.suspicious_aliases
-                and qual in ("builtins.open", "__builtins__.open", "io.open")
-            ):
+        if (
+            fn_id in prov.shadowed_names
+            or fn_id in prov.shadowed_builtins
+            or fn_id in prov.exit_patch_targets
+            or fn_id in prov.suspicious_aliases
+            or fn_id in prov.suppressors
+        ):
+            return False
+        matched_quals = [qual for alias, qual in prov.imported_symbols if alias == fn_id]
+        if matched_quals and all(
+            qual in ("builtins.open", "__builtins__.open", "io.open")
+            for qual in matched_quals
+        ):
+            for qual in matched_quals:
                 imp_mod = qual.rsplit(".", 1)[0]
-                if not prov.is_factory_rebound(
+                is_io = imp_mod == "io"
+                if prov.is_factory_rebound(
                     prov.module_aliases_for(imp_mod),
                     "open",
-                    include_untargeted=False,
-                ):
-                    return True
+                    include_untargeted=is_io,
+                ) or (is_io and _has_rebound_parent_package(imp_mod, prov)):
+                    return False
+            return True
         return False
     if (
         isinstance(expr, ast.Attribute)
@@ -514,9 +514,12 @@ def _is_builtin_or_io_open_target(
         base_id = expr.value.id
         if (
             base_id in ("builtins", "__builtins__")
-            and base_id not in prov.shadowed_builtins
-            and base_id not in prov.shadowed_names
-            and not prov.has_star_import
+            and _is_unshadowed_builtin_symbol(
+                base_id,
+                frozenset({"builtins", "__builtins__"}),
+                prov,
+                include_untargeted=False,
+            )
             and not prov.is_factory_rebound(
                 prov.module_aliases_for("builtins")
                 | prov.module_aliases_for("__builtins__"),
@@ -525,17 +528,24 @@ def _is_builtin_or_io_open_target(
             )
         ):
             return True
-        for alias, mod_name in prov.stdlib_modules:
-            if alias == base_id and mod_name in ("builtins", "__builtins__", "io"):
+        if base_id in prov.shadowed_names or base_id in prov.shadowed_builtins:
+            return False
+        bound_mods = {
+            mod_name for alias, mod_name in prov.stdlib_modules if alias == base_id
+        }
+        if len(bound_mods) == 1:
+            mod_name = next(iter(bound_mods))
+            if mod_name in ("builtins", "__builtins__", "io"):
+                is_io = mod_name == "io"
                 check_names = (
                     prov.module_aliases_for("builtins")
                     | prov.module_aliases_for("__builtins__")
-                    if mod_name in ("builtins", "__builtins__")
+                    if not is_io
                     else prov.module_aliases_for("io")
                 ) | {base_id}
                 if not prov.is_factory_rebound(
-                    check_names, "open", include_untargeted=False
-                ):
+                    check_names, "open", include_untargeted=is_io
+                ) and not (is_io and _has_rebound_parent_package(mod_name, prov)):
                     return True
     return False
 
@@ -783,15 +793,27 @@ def _is_unshadowed_builtin_symbol(
     name: str,
     allowed_names: AbstractSet[str],
     prov: _SuppressProvenance,
+    *,
+    include_untargeted: bool = True,
 ) -> bool:
-    """Checks that a bare builtin symbol is unshadowed and not rebound by any import or def."""
+    """Checks that a bare builtin symbol is unshadowed and not rebound by any import, def, or builtins patch."""
     if (
         name not in allowed_names
         or _is_name_shadowed_or_non_suppressor_bound(name, prov)
+        or name in prov.suppressors
+        or name in prov.suspicious_aliases
+        or name in prov.exit_patch_targets
         or any(
             alias == name and mod_name != "builtins"
             for alias, mod_name in prov.stdlib_modules
         )
+    ):
+        return False
+    if name not in ("builtins", "__builtins__") and prov.is_factory_rebound(
+        prov.module_aliases_for("builtins")
+        | prov.module_aliases_for("__builtins__"),
+        name,
+        include_untargeted=include_untargeted,
     ):
         return False
     allowed_imps = (
@@ -901,6 +923,8 @@ def _method_signature_is_side_effect_free(
 def _is_safe_non_suppressing_class_body_stmt(
     stmt: ast.stmt,
     prov: _SuppressProvenance = _EMPTY_SUPPRESS_PROVENANCE,
+    *,
+    cls_locals: AbstractSet[str] = frozenset(),
 ) -> bool:
     """Returns True if a class-body statement belongs to the strict syntactic subset for proven non-suppressing classes."""
     if isinstance(stmt, ast.Pass):
@@ -914,6 +938,7 @@ def _is_safe_non_suppressing_class_body_stmt(
             return not stmt.decorator_list
         return all(
             isinstance(dec, ast.Name)
+            and dec.id not in cls_locals
             and _is_unshadowed_builtin_symbol(dec.id, _SAFE_METHOD_DECORATORS, prov)
             for dec in stmt.decorator_list
         )
@@ -1076,20 +1101,19 @@ def _class_def_is_proven_non_suppressing_in_exit(
     prov: _SuppressProvenance = _EMPTY_SUPPRESS_PROVENANCE,
 ) -> bool:
     """Returns True if a ClassDef defines __exit__/__aexit__ that only returns falsy constants and has a strictly static class body."""
+    cls_locals = _extract_single_node_local_names(cls_node)
     if (
         cls_node.decorator_list
         or cls_node.keywords
         or prov.has_star_import
+        or bool(cls_locals & _CLASS_DISALLOWED_META_DUNDERS)
+        or _scope_has_direct_star_import(cls_node)
         or not all(_is_safe_context_manager_base_expr(b, prov) for b in cls_node.bases)
         or not all(
-            _is_safe_non_suppressing_class_body_stmt(s, prov) for s in cls_node.body
+            _is_safe_non_suppressing_class_body_stmt(s, prov, cls_locals=cls_locals)
+            for s in cls_node.body
         )
     ):
-        return False
-    cls_locals = _extract_single_node_local_names(cls_node)
-    if bool(
-        cls_locals & _CLASS_DISALLOWED_META_DUNDERS
-    ) or _scope_has_direct_star_import(cls_node):
         return False
     top_exit_defs = [
         item
@@ -1148,6 +1172,24 @@ def _record_shallow_extra_binding(
         assigned.add(bound)
 
 
+def _iter_comp_target_eval_exprs(target: ast.AST) -> Iterator[ast.AST]:
+    """Yields evaluated sub-expressions (Subscript/Attribute bases and slices) inside a comprehension target."""
+    stack: List[ast.AST] = [target]
+    while stack:
+        curr = stack.pop()
+        if isinstance(curr, ast.Name):
+            continue
+        if isinstance(curr, (ast.Tuple, ast.List)):
+            stack.extend(reversed(curr.elts))
+        elif isinstance(curr, ast.Starred):
+            stack.append(curr.value)
+        elif isinstance(curr, ast.Subscript):
+            yield curr.value
+            yield curr.slice
+        elif isinstance(curr, ast.Attribute):
+            yield curr.value
+
+
 def _push_shallow_ast_children(
     curr: ast.AST,
     in_nested_loop: bool,
@@ -1165,6 +1207,9 @@ def _push_shallow_ast_children(
     if isinstance(curr, _COMPREHENSION_TYPES):
         for gen in curr.generators:
             stack.append((gen.iter, in_nested_loop))
+            stack.extend(
+                (sub, in_nested_loop) for sub in _iter_comp_target_eval_exprs(gen.target)
+            )
             stack.extend((if_e, in_nested_loop) for if_e in gen.ifs)
         elts: Tuple[ast.AST, ...] = (
             (curr.key, curr.value) if isinstance(curr, ast.DictComp) else (curr.elt,)
@@ -1424,7 +1469,6 @@ _PURE_STDLIB_NON_MUTATING_CTX_QUALS: frozenset[str] = frozenset(
         "contextlib.chdir",
         "io.StringIO",
         "io.BytesIO",
-        "io.FileIO",
         "tempfile.TemporaryDirectory",
         "tempfile.NamedTemporaryFile",
         "tempfile.SpooledTemporaryFile",
@@ -1434,9 +1478,6 @@ _PURE_STDLIB_NON_MUTATING_CTX_QUALS: frozenset[str] = frozenset(
         "threading.RLock",
         "threading.Semaphore",
         "threading.BoundedSemaphore",
-        "asyncio.Lock",
-        "asyncio.Semaphore",
-        "asyncio.BoundedSemaphore",
     }
 )
 
@@ -1459,6 +1500,18 @@ def _is_pure_non_mutating_ctx_call(
     if prov.has_exit_patch:
         return False
     qual = _resolve_tracked_factory_qualname(expr.func, prov)
+    if qual == "io.FileIO":
+        if (
+            not (expr.args or expr.keywords)
+            or any(isinstance(a, ast.Starred) for a in expr.args)
+            or len(expr.args) >= 4
+            or any(kw.arg in ("opener", None) for kw in expr.keywords)
+        ):
+            return False
+        return not (
+            prov.is_factory_rebound(prov.module_aliases_for("io"), "FileIO")
+            or _has_rebound_parent_package("io", prov)
+        )
     if qual is None or qual not in _PURE_STDLIB_NON_MUTATING_CTX_QUALS:
         return False
     imp_mod, imp_attr = qual.rsplit(".", 1)
@@ -1498,30 +1551,28 @@ def _has_shallow_unproven_call_or_await(
     prov: _SuppressProvenance,
     extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),  # pylint: disable=unused-argument
 ) -> bool:
-    """Returns True if any node in nodes is an Await or a Call that may invoke cross-scope mutators."""
+    """Returns True if any node in nodes is an Await/Yield or a Call that may invoke cross-scope mutators."""
     for sub in nodes:
-        if isinstance(sub, ast.Await):
+        if isinstance(sub, (ast.Await, ast.Yield, ast.YieldFrom)):
             return True
         if isinstance(sub, ast.Call) and not _is_pure_non_mutating_ctx_call(sub, prov):
             return True
     return False
 
 
-def _exprs_may_invoke_cross_scope_mutator(
-    roots: Iterable[ast.AST],
-    prov: _SuppressProvenance,
-    extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
-) -> bool:
-    """Returns True if shallow expressions contain Await or an unproven Call."""
-    if not prov.cross_scope_mutated:
-        return False
-    return _has_shallow_unproven_call_or_await(
-        _iter_shallow_scope_nodes(
-            tuple(roots), deferred_scope_types=_DEFERRED_DEF_SCOPE_TYPES
-        ),
-        prov,
-        extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
-    )
+def _stmts_have_shallow_star_import(stmts: Sequence[ast.AST]) -> bool:
+    """Returns True when stmts contain a wildcard 'from ... import *' outside nested scopes."""
+    stack: List[ast.AST] = list(stmts)
+    while stack:
+        curr = stack.pop()
+        if isinstance(curr, _INNER_SCOPE_TYPES):
+            continue
+        if isinstance(curr, (ast.Import, ast.ImportFrom)) and any(
+            alias.name == "*" for alias in curr.names
+        ):
+            return True
+        stack.extend(ast.iter_child_nodes(curr))
+    return False
 
 
 def _scope_has_direct_star_import(scope_node: ast.AST) -> bool:
@@ -1531,17 +1582,7 @@ def _scope_has_direct_star_import(scope_node: ast.AST) -> bool:
     body_attr = getattr(scope_node, "body", ())
     if not isinstance(body_attr, (list, tuple)):
         return False
-    stack: List[ast.AST] = list(body_attr)
-    while stack:
-        curr = stack.pop()
-        if isinstance(curr, _INNER_SCOPE_TYPES):
-            continue
-        if isinstance(curr, ast.ImportFrom) and any(
-            alias.name == "*" for alias in curr.names
-        ):
-            return True
-        stack.extend(ast.iter_child_nodes(curr))
-    return False
+    return _stmts_have_shallow_star_import(body_attr)
 
 
 def _classify_with_item_suppression(
@@ -1867,6 +1908,8 @@ def _walrus_assignment_in_expr(
         if isinstance(curr, _COMPREHENSION_TYPES):
             for idx, gen in enumerate(curr.generators):
                 work.append((gen.iter, curr_cond if idx == 0 else True))
+                for sub_tgt in _iter_comp_target_eval_exprs(gen.target):
+                    work.append((sub_tgt, True))
                 for if_expr in gen.ifs:
                     work.append((if_expr, True))
             if isinstance(curr, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):

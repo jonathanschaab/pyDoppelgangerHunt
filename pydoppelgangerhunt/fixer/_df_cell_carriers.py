@@ -19,7 +19,7 @@ from typing import (
     cast,
 )
 
-from pydoppelgangerhunt._ast_compat import is_match_node
+from pydoppelgangerhunt._ast_compat import is_match_node, is_try_or_trystar_node
 from pydoppelgangerhunt.fixer._df_cache import (
     _SessionBucket,
     _ephemeral_unit_ast_context,
@@ -480,14 +480,7 @@ def _extract_expr_closure_and_load_info(
     stack: List[ast.AST] = list(nodes)
     while stack:
         curr = stack.pop()
-        if isinstance(
-            curr,
-            (
-                ast.FunctionDef,
-                ast.AsyncFunctionDef,
-                ast.ClassDef,
-            ),
-        ):
+        if isinstance(curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
         if isinstance(curr, ast.Lambda):
             inline_reads.update(
@@ -579,12 +572,11 @@ def _extract_carrier_value_closure_and_load_info(
         else (set(), set(), set())
     )
     if scalar_nodes:
-        _, s_muts, _ = _extract_expr_closure_and_load_info(
-            scalar_nodes,
-            scope_ctx,
-            called_names_out=called_names_out,
+        c_muts.update(
+            _extract_expr_closure_and_load_info(
+                scalar_nodes, scope_ctx, called_names_out=called_names_out
+            )[1]
         )
-        c_muts.update(s_muts)
     return c_reads, c_muts, c_loads
 
 
@@ -604,7 +596,7 @@ def _extract_assignment_targets_and_value(
     ):
         targets = _collect_target_names(node.target, mode=mode)
         return (targets, (node.value,)) if targets else None
-    if isinstance(node, (ast.For, ast.AsyncFor)):
+    if isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
         targets = _collect_target_names(node.target, mode=mode)
         return (targets, (node.iter,)) if targets else None
     return None
@@ -627,8 +619,10 @@ def _extract_closure_carrier_targets_and_values(
 # documented in ``_df_exit_protocol.py``.
 def _is_setattr_call(node: ast.Call) -> bool:
     """Returns True when node is a direct setattr(...) or builtins.setattr(...) call."""
-    has_target_and_value = len(node.args) >= 3 or (
-        len(node.args) == 2 and isinstance(node.args[1], ast.Starred)
+    has_target_and_value = (
+        len(node.args) >= 3
+        or (len(node.args) == 2 and isinstance(node.args[1], ast.Starred))
+        or (len(node.args) == 1 and isinstance(node.args[0], ast.Starred))
     )
     if not has_target_and_value:
         return False
@@ -662,8 +656,17 @@ def _extract_closure_carrier_mutation_targets_and_values(
         return ({node.target.id}, (node.value,))
     if isinstance(node, ast.Call):
         if _is_setattr_call(node):
-            arg_vals = node.args[2:] if len(node.args) >= 3 else node.args[1:]
-            receiver_expr: ast.AST = node.args[0]
+            if len(node.args) == 1 and isinstance(node.args[0], ast.Starred):
+                starred_val = node.args[0].value
+                if isinstance(starred_val, (ast.List, ast.Tuple)) and len(starred_val.elts) >= 2:
+                    receiver_expr: ast.AST = starred_val.elts[0]
+                    arg_vals: Sequence[ast.AST] = starred_val.elts[1:]
+                else:
+                    receiver_expr = starred_val
+                    arg_vals = (starred_val,)
+            else:
+                arg_vals = node.args[2:] if len(node.args) >= 3 else node.args[1:]
+                receiver_expr = node.args[0]
         elif isinstance(node.func, ast.Attribute):
             arg_vals = node.args
             receiver_expr = node.func.value
@@ -677,6 +680,23 @@ def _extract_closure_carrier_mutation_targets_and_values(
             targets = _extract_receiver_root_names(receiver_expr)
             return (targets, val_nodes) if targets else None
     return None
+
+
+def _collect_shallow_raised_exprs(stmts: Sequence[ast.AST]) -> List[ast.AST]:
+    """Collects raised exception expressions inside stmts without descending into nested scopes."""
+    raised: List[ast.AST] = []
+    stack: List[ast.AST] = list(stmts)
+    while stack:
+        curr = stack.pop()
+        if isinstance(curr, _INNER_SCOPE_TYPES):
+            continue
+        if isinstance(curr, ast.Raise):
+            if curr.exc is not None:
+                raised.append(curr.exc)
+            if curr.cause is not None:
+                raised.append(curr.cause)
+        stack.extend(ast.iter_child_nodes(curr))
+    return raised
 
 
 def _iter_carrier_target_entries(
@@ -695,6 +715,17 @@ def _iter_carrier_target_entries(
                 mut = _collect_target_names(item.optional_vars, mode="mutated")
                 if mut:
                     entries.append((False, mut, (item.context_expr,)))
+        return entries
+    if is_try_or_trystar_node(node):
+        raised_exprs = _collect_shallow_raised_exprs(getattr(node, "body", ()))
+        if raised_exprs:
+            handler_names = {
+                h.name
+                for h in getattr(node, "handlers", ())
+                if isinstance(getattr(h, "name", None), str) and h.name
+            }
+            if handler_names:
+                entries.append((True, handler_names, raised_exprs))
         return entries
     if is_match_node(node):
         subject = getattr(node, "subject", None)
@@ -1297,6 +1328,117 @@ def _make_nested_fn_scope_context(
     )
 
 
+def _iter_fn_param_defaults(
+    fn_node: ast.AST,
+) -> List[Tuple[str, ast.AST]]:
+    """Returns (param_name, default_expr) pairs for a FunctionDef, AsyncFunctionDef, or Lambda."""
+    fn_args = getattr(fn_node, "args", None)
+    if not isinstance(fn_args, ast.arguments):
+        return []
+    pairs: List[Tuple[str, ast.AST]] = []
+    pos_args = list(getattr(fn_args, "posonlyargs", ())) + list(fn_args.args)
+    if fn_args.defaults:
+        offset = len(pos_args) - len(fn_args.defaults)
+        for idx, default_expr in enumerate(fn_args.defaults):
+            arg_idx = offset + idx
+            if 0 <= arg_idx < len(pos_args):
+                pairs.append((pos_args[arg_idx].arg, default_expr))
+    for kw_arg, kw_def in zip(fn_args.kwonlyargs, fn_args.kw_defaults):
+        if kw_def is not None:
+            pairs.append((kw_arg.arg, kw_def))
+    return pairs
+
+
+def _add_local_mutation_back_edges(
+    local_edges: List[Tuple[str, Set[str]]],
+    rebound_edges: Sequence[Tuple[str, Set[str]]],
+    mutated_locals: AbstractSet[str],
+) -> None:
+    """Propagates local container mutations backward through local variable aliases."""
+    if not mutated_locals or not rebound_edges:
+        return
+    eff_mutated: Set[str] = set(mutated_locals)
+    changed = True
+    while changed:
+        changed = False
+        for tgt, srcs in rebound_edges:
+            if tgt in eff_mutated:
+                for src in srcs:
+                    if src not in eff_mutated:
+                        eff_mutated.add(src)
+                        changed = True
+    for tgt, srcs in rebound_edges:
+        if tgt in eff_mutated:
+            for src in srcs:
+                if src != tgt:
+                    local_edges.append((src, {tgt}))
+
+
+def _propagate_lexically_scoped_chain_closures(
+    chain_infos: Sequence[_EnclosingFnCellInfo],
+    upto_idx: int,
+) -> List[Tuple[Optional[str], Set[str], Set[str]]]:
+    """Propagates sibling closures across chain_infos[:upto_idx + 1] using lexically scoped keys before shadow projection."""
+    if upto_idx < 0 or not chain_infos:
+        return []
+    end_idx = min(upto_idx, len(chain_infos) - 1)
+    prefix_locals = [info.fn_locals for info in chain_infos[: end_idx + 1]]
+
+    def _scope_key(level: int, name: str) -> str:
+        for k in range(level, -1, -1):
+            if name in prefix_locals[k]:
+                return f"{k}\x00{name}"
+        return f"-1\x00{name}"
+
+    def _decode_visible(key: str) -> Optional[str]:
+        lvl_str, raw_name = key.split("\x00", 1)
+        lvl = int(lvl_str)
+        start_check = lvl + 1 if lvl >= 0 else 0
+        for k in range(start_check, end_idx + 1):
+            if raw_name in prefix_locals[k]:
+                return None
+        return raw_name
+
+    scoped_sibs: List[Tuple[Optional[str], AbstractSet[str], AbstractSet[str]]] = []
+    scoped_edges: List[Tuple[str, AbstractSet[str]]] = []
+    scoped_mut_edges: List[Tuple[str, AbstractSet[str]]] = []
+    for j in range(end_idx + 1):
+        sub_info = chain_infos[j]
+        for s_name, s_reads, s_muts in sub_info.sibling_closures:
+            eff_name = _scope_key(j, s_name) if s_name is not None else None
+            scoped_sibs.append(
+                (
+                    eff_name,
+                    {_scope_key(j, r) for r in s_reads},
+                    {_scope_key(j, m) for m in s_muts},
+                )
+            )
+        for t_name, srcs in sub_info.alias_edges:
+            scoped_edges.append(
+                (_scope_key(j, t_name), {_scope_key(j, s) for s in srcs})
+            )
+        for t_name, srcs in sub_info.mutation_edges:
+            scoped_mut_edges.append(
+                (_scope_key(j, t_name), {_scope_key(j, s) for s in srcs})
+            )
+    propagated = _propagate_sibling_closures(
+        scoped_sibs,
+        alias_edges=scoped_edges,
+        mutation_edges=scoped_mut_edges,
+    )
+    decoded: List[Tuple[Optional[str], Set[str], Set[str]]] = []
+    for p_key, p_reads, p_muts in propagated:
+        eff_p_name = _decode_visible(p_key) if p_key is not None else None
+        vis_reads = {
+            name for r_key in p_reads if (name := _decode_visible(r_key)) is not None
+        }
+        vis_muts = {
+            name for m_key in p_muts if (name := _decode_visible(m_key)) is not None
+        }
+        decoded.append((eff_p_name, vis_reads, vis_muts))
+    return decoded
+
+
 def _propagate_local_closure_syms(
     local_closure_syms: Set[str],
     local_edges: Sequence[Tuple[str, Set[str]]],
@@ -1385,7 +1527,16 @@ def _is_closure_factory_scope_uncached(
     has_nested_closure = False
     local_closure_syms: Set[str] = set()
     local_edges: List[Tuple[str, Set[str]]] = []
+    local_rebound_edges: List[Tuple[str, Set[str]]] = []
+    local_mutated: Set[str] = set()
     ret_exprs: List[ast.AST] = []
+    for param_name, default_expr in _iter_fn_param_defaults(scope_node):
+        d_reads, d_muts, _ = _extract_carrier_value_closure_and_load_info(
+            (default_expr,), scope_ctx
+        )
+        if d_reads or d_muts:
+            has_nested_closure = True
+            local_closure_syms.add(param_name)
     stack: List[ast.AST] = list(scope_node.body)
     while stack:
         curr = stack.pop()
@@ -1406,11 +1557,13 @@ def _is_closure_factory_scope_uncached(
                 if curr.generators:
                     stack.append(curr.generators[0].iter)
                 continue
-        for _is_reb, c_targets, c_values in _iter_carrier_target_entries(
+        for is_reb, c_targets, c_values in _iter_carrier_target_entries(
             curr, scope_ctx=local_ctx
         ):
             local_tgts = c_targets & own_locals
             if local_tgts:
+                if not is_reb:
+                    local_mutated.update(local_tgts)
                 c_calls: Set[str] = set()
                 c_reads, c_muts, c_loads = (
                     _extract_carrier_value_closure_and_load_info(
@@ -1418,16 +1571,20 @@ def _is_closure_factory_scope_uncached(
                     )
                 )
                 if c_reads or c_muts:
+                    has_nested_closure = True
                     local_closure_syms.update(local_tgts)
                 local_refs = (c_loads | c_calls) & own_locals
                 if local_refs:
                     for t_name in local_tgts:
-                        local_edges.append((t_name, local_refs))
+                        local_edges.append((t_name, set(local_refs)))
+                        if is_reb:
+                            local_rebound_edges.append((t_name, set(local_refs)))
         if isinstance(curr, ast.Return) and curr.value is not None:
             ret_exprs.append(curr.value)
         stack.extend(ast.iter_child_nodes(curr))
     if not has_nested_closure or not ret_exprs:
         return False
+    _add_local_mutation_back_edges(local_edges, local_rebound_edges, local_mutated)
     _propagate_local_closure_syms(local_closure_syms, local_edges)
     ret_calls: Set[str] = set()
     r_reads, r_muts, r_loads = _extract_carrier_value_closure_and_load_info(
@@ -1487,29 +1644,84 @@ def _extract_fn_returned_closure_refs_uncached(
     )
     ret_exprs: List[ast.AST] = []
     local_edges: List[Tuple[str, Set[str]]] = []
+    local_rebound_edges: List[Tuple[str, Set[str]]] = []
+    local_mutated: Set[str] = set()
     local_outer_loads: Dict[str, Set[str]] = {}
     local_outer_calls: Dict[str, Set[str]] = {}
-    stack: List[ast.AST] = list(fn_node.body)
+    for param_name, default_expr in _iter_fn_param_defaults(fn_node):
+        d_calls: Set[str] = set()
+        _, _, d_loads = _extract_carrier_value_closure_and_load_info(
+            (default_expr,), scope_ctx, called_names_out=d_calls
+        )
+        if d_loads:
+            local_outer_loads.setdefault(param_name, set()).update(d_loads)
+        if d_calls:
+            local_outer_calls.setdefault(param_name, set()).update(d_calls)
+    stack: List[Tuple[ast.AST, frozenset[str]]] = [
+        (stmt, frozenset()) for stmt in fn_node.body
+    ]
     while stack:
-        curr = stack.pop()
+        curr, comp_bound = stack.pop()
+        if isinstance(curr, _COMPREHENSION_TYPES):
+            comp_exprs, comp_targets = _iter_comprehension_body_exprs_and_targets(
+                curr
+            )
+            next_comp_bound = comp_bound | frozenset(comp_targets)
+            if curr.generators:
+                stack.append((curr.generators[0].iter, comp_bound))
+                for g_idx, gen in enumerate(curr.generators):
+                    g_scope = comp_bound if g_idx == 0 else next_comp_bound
+                    g_calls: Set[str] = set()
+                    _, _, g_loads = _extract_carrier_value_closure_and_load_info(
+                        (gen.iter,), local_ctx, called_names_out=g_calls
+                    )
+                    g_local = (g_loads | g_calls) & (own_locals | g_scope)
+                    g_outer_l = g_loads - own_locals - g_scope
+                    g_outer_c = g_calls - own_locals - g_scope
+                    for t_name in _collect_target_names(gen.target, mode="rebound"):
+                        if g_local:
+                            local_edges.append((t_name, set(g_local)))
+                            local_rebound_edges.append((t_name, set(g_local)))
+                        if g_outer_l:
+                            local_outer_loads.setdefault(t_name, set()).update(g_outer_l)
+                        if g_outer_c:
+                            local_outer_calls.setdefault(t_name, set()).update(g_outer_c)
+                    for t_name in _collect_target_names(gen.target, mode="mutated") & (
+                        own_locals | g_scope
+                    ):
+                        local_mutated.add(t_name)
+                        if g_local:
+                            local_edges.append((t_name, set(g_local)))
+                        if g_outer_l:
+                            local_outer_loads.setdefault(t_name, set()).update(g_outer_l)
+                        if g_outer_c:
+                            local_outer_calls.setdefault(t_name, set()).update(g_outer_c)
+            for expr in comp_exprs:
+                stack.append((expr, next_comp_bound))
+            continue
         if isinstance(curr, _INNER_SCOPE_TYPES):
             continue
-        for _is_reb, c_targets, c_values in _iter_carrier_target_entries(
+        active_locals = own_locals | comp_bound
+        for is_reb, c_targets, c_values in _iter_carrier_target_entries(
             curr, scope_ctx=local_ctx
         ):
-            local_tgts = c_targets & own_locals
+            local_tgts = c_targets & active_locals
             if not local_tgts:
                 continue
+            if not is_reb:
+                local_mutated.update(local_tgts)
             c_calls: Set[str] = set()
             _, _, c_loads = _extract_carrier_value_closure_and_load_info(
                 c_values, local_ctx, called_names_out=c_calls
             )
-            local_refs = (c_loads | c_calls) & own_locals
-            outer_l = c_loads - own_locals
-            outer_c = c_calls - own_locals
+            local_refs = (c_loads | c_calls) & active_locals
+            outer_l = c_loads - active_locals
+            outer_c = c_calls - active_locals
             for t_name in local_tgts:
                 if local_refs:
                     local_edges.append((t_name, set(local_refs)))
+                    if is_reb:
+                        local_rebound_edges.append((t_name, set(local_refs)))
                 if outer_l:
                     local_outer_loads.setdefault(t_name, set()).update(outer_l)
                 if outer_c:
@@ -1517,9 +1729,11 @@ def _extract_fn_returned_closure_refs_uncached(
         if isinstance(curr, ast.Return) and curr.value is not None:
             ret_exprs.append(curr.value)
             continue
-        stack.extend(ast.iter_child_nodes(curr))
+        for ch in ast.iter_child_nodes(curr):
+            stack.append((ch, comp_bound))
     if not ret_exprs:
         return frozenset(), frozenset()
+    _add_local_mutation_back_edges(local_edges, local_rebound_edges, local_mutated)
     if local_edges and (local_outer_loads or local_outer_calls):
         changed = True
         while changed:
@@ -1711,8 +1925,20 @@ def _extract_fn_outer_carrier_info_uncached(
     targets: Set[str] = set()
     local_closure_syms: Set[str] = set()
     local_edges: List[Tuple[str, Set[str]]] = []
+    local_rebound_edges: List[Tuple[str, Set[str]]] = []
+    local_mutated: Set[str] = set()
     local_outer_refs: Dict[str, Set[str]] = {}
     outer_candidates: List[Tuple[str, bool, Set[str], Set[str]]] = []
+    for param_name, default_expr in _iter_fn_param_defaults(fn_node):
+        d_calls: Set[str] = set()
+        d_reads, d_muts, d_loads = _extract_carrier_value_closure_and_load_info(
+            (default_expr,), scope_ctx, called_names_out=d_calls
+        )
+        if d_reads or d_muts:
+            local_closure_syms.add(param_name)
+        d_outer = ((d_loads | d_calls) - fn_g) - unshadowed_builtins
+        if d_outer:
+            local_outer_refs.setdefault(param_name, set()).update(d_outer)
     stack: List[
         Tuple[ast.AST, Set[str], Set[str], Set[str], Set[str], frozenset[str]]
     ] = [
@@ -1804,6 +2030,13 @@ def _extract_fn_outer_carrier_info_uncached(
             comp_locals = cur_locals | comp_targets
             comp_nl = cur_nl - comp_targets
             comp_fn_g = cur_fn_g - comp_targets
+            for g_idx, gen in enumerate(sub.generators):
+                g_locals = cur_locals if g_idx == 0 else comp_locals
+                g_nl = cur_nl if g_idx == 0 else comp_nl
+                g_fn_g = cur_fn_g if g_idx == 0 else comp_fn_g
+                g_cls_g = cur_cls_g if g_idx == 0 else set()
+                g_cls_sh = cur_cls_shadows if g_idx == 0 else empty_shadows
+                stack.append((gen, g_locals, g_nl, g_fn_g, g_cls_g, g_cls_sh))
             stack.extend(
                 [
                     *(
@@ -1866,18 +2099,25 @@ def _extract_fn_outer_carrier_info_uncached(
                             (t_name, is_rebound, local_val_refs, outer_val_refs)
                         )
                 else:
+                    if not is_rebound:
+                        local_mutated.add(t_name)
                     if has_inline:
                         local_closure_syms.add(t_name)
                     if local_val_refs:
                         local_edges.append((t_name, local_val_refs))
+                        if is_rebound:
+                            local_rebound_edges.append((t_name, set(local_val_refs)))
                     if outer_val_refs:
                         local_outer_refs.setdefault(t_name, set()).update(
                             outer_val_refs
                         )
+        if isinstance(sub, ast.comprehension):
+            continue
         for child_node in ast.iter_child_nodes(sub):
             stack.append(
                 (child_node, cur_locals, cur_nl, cur_fn_g, cur_cls_g, cur_cls_shadows)
             )
+    _add_local_mutation_back_edges(local_edges, local_rebound_edges, local_mutated)
     return _finalize_fn_outer_carrier_info(
         targets, local_closure_syms, local_edges, local_outer_refs, outer_candidates
     )
@@ -1944,9 +2184,14 @@ def _extract_fn_outer_carrier_targets(
 
 def _partition_class_body_shallow_stmts(
     cls_node: ast.ClassDef,
-) -> Tuple[List[Union[ast.FunctionDef, ast.AsyncFunctionDef]], List[ast.stmt]]:
-    """Partitions cls_node.body shallow statements into (methods, non_method_stmts)."""
+) -> Tuple[
+    List[Union[ast.FunctionDef, ast.AsyncFunctionDef]],
+    List[ast.ClassDef],
+    List[ast.stmt],
+]:
+    """Partitions cls_node.body shallow statements into (methods, nested_classes, non_methods)."""
     methods: List[Union[ast.FunctionDef, ast.AsyncFunctionDef]] = []
+    nested_classes: List[ast.ClassDef] = []
     non_methods: List[ast.stmt] = []
     stack: List[ast.AST] = list(reversed(cls_node.body))
     while stack:
@@ -1954,12 +2199,15 @@ def _partition_class_body_shallow_stmts(
         if isinstance(curr, (ast.FunctionDef, ast.AsyncFunctionDef)):
             methods.append(curr)
             continue
+        if isinstance(curr, ast.ClassDef):
+            nested_classes.append(curr)
+            continue
         if isinstance(curr, _INNER_SCOPE_TYPES):
             continue
         if isinstance(curr, ast.stmt):
             non_methods.append(curr)
         stack.extend(reversed(list(ast.iter_child_nodes(curr))))
-    return methods, non_methods
+    return methods, nested_classes, non_methods
 
 
 def _iter_class_body_methods(
@@ -1969,6 +2217,11 @@ def _iter_class_body_methods(
     return _partition_class_body_shallow_stmts(cls_node)[0]
 
 
+def _iter_class_body_nested_classes(cls_node: ast.ClassDef) -> List[ast.ClassDef]:
+    """Collects nested ClassDef statements directly inside cls_node.body without descending into nested scopes."""
+    return _partition_class_body_shallow_stmts(cls_node)[1]
+
+
 def _iter_class_body_non_method_stmts(cls_node: ast.ClassDef) -> List[ast.stmt]:
     """Collects non-method shallow statements in cls_node.body (e.g. class-attribute assignments)."""
-    return _partition_class_body_shallow_stmts(cls_node)[1]
+    return _partition_class_body_shallow_stmts(cls_node)[2]

@@ -439,8 +439,10 @@ def _extract_unit_body_lines(unit: Dict[str, Any], raw_lines: List[str]) -> List
             fn_node = top_body[0]
             if kind is None:
                 raw_name = str(unit.get("name") or "")
-                base_name = raw_name.rsplit(":", maxsplit=1)[-1].rsplit(".", maxsplit=1)[-1]
-                if raw_name and fn_node.name not in (raw_name, base_name):
+                base_name = raw_name.rsplit(".", maxsplit=1)[-1]
+                if raw_name and (
+                    ":" in raw_name or fn_node.name not in (raw_name, base_name)
+                ):
                     return raw_lines
             body_nodes = list(fn_node.body)
             if body_nodes and _is_docstring_node(body_nodes[0]):
@@ -460,9 +462,17 @@ def _extract_unit_body_lines(unit: Dict[str, Any], raw_lines: List[str]) -> List
                 )
                 extracted = d_lines[start_l - 1 : end_l]
                 if extracted:
-                    if start_l == fn_node.lineno - line_offset:
-                        b_col = getattr(first_body, "col_offset", 0)
-                        extracted[0] = _slice_utf8_line(extracted[0], b_col)
+                    first_line = getattr(first_body, "lineno", None)
+                    b_col = getattr(first_body, "col_offset", 0)
+                    if (
+                        isinstance(first_line, int)
+                        and start_l == first_line - line_offset
+                        and isinstance(b_col, int)
+                        and b_col > 0
+                    ):
+                        prefix = _slice_utf8_line(extracted[0], 0, b_col)
+                        if prefix.strip():
+                            extracted[0] = _slice_utf8_line(extracted[0], b_col)
                     return [
                         ln.rstrip("\r\n")
                         for ln in split_source_lines(dedent_source_text("\n".join(extracted)))
@@ -1520,23 +1530,38 @@ def replace_unit_in_source(
     return source_text[:start_char] + final_rep + source_text[end_char:]
 
 
-def _scan_sig_line(line: str, initial_paren_depth: int = 0) -> Tuple[int, int]:
-    """Scans a line for the function header terminating colon and computes resulting paren depth."""
+def _scan_sig_line_with_state(
+    line: str,
+    initial_paren_depth: int = 0,
+    initial_quote: Optional[str] = None,
+) -> Tuple[int, int, Optional[str]]:
+    """Scans a signature line for its terminating colon while tracking parens and quotes."""
     paren_depth = initial_paren_depth
-    in_quote: Optional[str] = None
-    for i, ch in enumerate(line):
+    in_quote: Optional[str] = initial_quote
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
         if in_quote:
-            if ch == in_quote:
-                num_bs = 0
-                k = i - 1
-                while k >= 0 and line[k] == "\\":
-                    num_bs += 1
-                    k -= 1
-                if num_bs % 2 == 0:
+            if ch == "\\":
+                i += 2
+                continue
+            if len(in_quote) == 3:
+                if line[i : i + 3] == in_quote:
                     in_quote = None
+                    i += 3
+                    continue
+            elif ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if line[i : i + 3] in ('"""', "'''"):
+            in_quote = line[i : i + 3]
+            i += 3
             continue
         if ch in ('"', "'"):
             in_quote = ch
+            i += 1
             continue
         if ch == "#":
             break
@@ -1545,8 +1570,24 @@ def _scan_sig_line(line: str, initial_paren_depth: int = 0) -> Tuple[int, int]:
         elif ch in ")]}":
             paren_depth = max(0, paren_depth - 1)
         elif ch == ":" and paren_depth == 0:
-            return i, paren_depth
-    return -1, paren_depth
+            return i, paren_depth, None
+        i += 1
+    if in_quote and len(in_quote) == 1:
+        stripped = line.rstrip("\r\n")
+        num_bs = 0
+        k = len(stripped) - 1
+        while k >= 0 and stripped[k] == "\\":
+            num_bs += 1
+            k -= 1
+        if num_bs % 2 == 0:
+            in_quote = None
+    return -1, paren_depth, in_quote
+
+
+def _scan_sig_line(line: str, initial_paren_depth: int = 0) -> Tuple[int, int]:
+    """Scans a line for the function header terminating colon and computes resulting paren depth."""
+    colon_idx, paren_depth, _ = _scan_sig_line_with_state(line, initial_paren_depth)
+    return colon_idx, paren_depth
 
 
 def _find_sig_colon(line: str) -> int:

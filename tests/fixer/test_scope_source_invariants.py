@@ -1147,8 +1147,8 @@ def test_source_lines_origin_disk_notebooks_col_sliced_and_comment_impostor(
         {"file": "corrupt.ipynb", "name": "bad_nb", "start": 1, "end": 2},
         repo_root=str(tmp_path),
     )
-    assert bad_raw_lines == ["{not: valid json\n"]
-    assert bad_raw_origin is SourceLinesOrigin.DISK
+    assert bad_raw_lines == []
+    assert bad_raw_origin is SourceLinesOrigin.PLACEHOLDER
 
     # 2. Disk files with CRLF and lone-CR line endings, plus end > available lines
     crlf_py = tmp_path / "crlf_mod.py"
@@ -3107,7 +3107,7 @@ def test_node_earliest_start_pos_computes_utf8_byte_col_offset(
         pytest.param("NB.IPYNB#bad/frag", True, id="malformed_uppercase_ipynb_anchor"),
         pytest.param("nb.ipynb#cell_1", False, id="control_valid_cell_anchor"),
         pytest.param("my#notebook.ipynb", False, id="control_hash_in_notebook_stem"),
-        pytest.param("report.ipynb#cellular.ipynb", False, id="control_literal_ipynb_hash_filename"),
+        pytest.param("report.ipynb#cellular.ipynb", True, id="malformed_anchor_ending_with_ipynb"),
         pytest.param("dir#1/nb.ipynb#cell_1", False, id="control_hash_in_dir_with_valid_anchor"),
         pytest.param("dir.ipynb#1/mod.py", False, id="control_py_module_under_hash_dir"),
     ],

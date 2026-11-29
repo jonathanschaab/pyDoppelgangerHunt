@@ -46,12 +46,9 @@ jobs:
         run: |
           python scripts/run_quality_gates.py --gate linting
 
-      # Threshold rationale: 85.0% branch coverage floor enforces comprehensive execution
-      # across all AST visitors, canonicalizers, shingle hashers, and cluster graphs,
-      # while accounting for unreachable defensive exceptions and Python version fallbacks.
-      - name: Gate 3 — Unit Tests & Code Coverage (Pytest >= 85%)
+      - name: Gate 3 — Dependency Packaging Hygiene (deptry)
         run: |
-          python scripts/run_quality_gates.py --gate tests-coverage
+          python scripts/run_quality_gates.py --gate packaging
 
       - name: Gate 4 — Static Application Security Testing (Bandit)
         run: |
@@ -61,9 +58,12 @@ jobs:
         run: |
           python scripts/run_quality_gates.py --gate supply-chain
 
-      - name: Gate 6 — Dependency Packaging Hygiene (deptry)
+      # Threshold rationale: 85.0% branch coverage floor enforces comprehensive execution
+      # across all AST visitors, canonicalizers, shingle hashers, and cluster graphs,
+      # while accounting for unreachable defensive exceptions and Python version fallbacks.
+      - name: Gate 6 — Unit Tests & Code Coverage (Pytest >= 85%)
         run: |
-          python scripts/run_quality_gates.py --gate packaging
+          python scripts/run_quality_gates.py --gate tests-coverage
 
       # Threshold rationale: Dual-tier clone barrier provides layered redundancy prevention:
       # - Tier 1 (70% threshold, min 8 lines, sliding window, idioms): Detects structural and macro

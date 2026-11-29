@@ -23,7 +23,11 @@ from typing import (
 from pydoppelgangerhunt.config import normalize_path_string
 from pydoppelgangerhunt._ast_compat import safe_parse_ast
 from pydoppelgangerhunt.fixer._df_cache import _get_or_parse_tree
-from pydoppelgangerhunt.fixer._df_cfg import _collect_scope_direct_bindings
+from pydoppelgangerhunt.fixer._df_cfg import (
+    _collect_scope_direct_bindings,
+    _extract_pattern_bound_name,
+    _extract_type_param_names,
+)
 from pydoppelgangerhunt.fixer._df_visitors import _OuterExprVisitor
 from pydoppelgangerhunt.fixer.binding import (
     _extract_child_indentation,
@@ -38,11 +42,12 @@ from pydoppelgangerhunt.fixer.source import (
     ReplacementItem,
     UnitDict,
     _detect_indent_step,
+    _find_innermost_enclosing_node,
     _find_module_helper_insertion_index,
     _find_sig_colon,
     _insert_imports_into_module,
     _is_docstring_node,
-    _scan_sig_line,
+    _scan_sig_line_with_state,
     _validate_and_parse_unit_bound,
     col_offset_to_char_offset,
     compute_line_offsets,
@@ -558,6 +563,7 @@ def _build_whole_method_delegation(
 ) -> str:
     """Builds a delegated method replacement body preserving method signature and docstring."""
     lines = split_source_lines(source_text)
+    nl = detect_line_ending(source_text)
     u_start, u_end = resolve_unit_line_bounds(unit)
 
     lead = lines[u_start - 1] if 1 <= u_start <= len(lines) else ""
@@ -607,9 +613,12 @@ def _build_whole_method_delegation(
                 sig_colon_line: Optional[int] = None
                 sig_colon_col = -1
                 curr_depth = 0
+                curr_quote: Optional[str] = None
                 for l_num in range(fn_def_line, min(first_body_start, len(lines)) + 1):
-                    c_pos, curr_depth = _scan_sig_line(
-                        lines[l_num - 1], initial_paren_depth=curr_depth
+                    c_pos, curr_depth, curr_quote = _scan_sig_line_with_state(
+                        lines[l_num - 1],
+                        initial_paren_depth=curr_depth,
+                        initial_quote=curr_quote,
                     )
                     if c_pos != -1:
                         sig_colon_line = l_num
@@ -620,7 +629,7 @@ def _build_whole_method_delegation(
                     header = (
                         "".join(lines[u_start - 1 : sig_colon_line - 1])
                         + colon_ln[: sig_colon_col + 1]
-                        + "\n"
+                        + nl
                     )
                 elif first_body_start == fn_def_line:
                     def_line_text = lines[fn_def_line - 1]
@@ -635,7 +644,7 @@ def _build_whole_method_delegation(
                         colon_pos = _find_sig_colon(def_line_text[:b_char])
                         if colon_pos != -1:
                             same_line = def_line_text[: colon_pos + 1]
-                    header = "".join(lines[u_start - 1 : fn_def_line - 1]) + same_line + "\n"
+                    header = "".join(lines[u_start - 1 : fn_def_line - 1]) + same_line + nl
                 else:
                     sig_end_line = first_body_start - 1
                     if _is_docstring_node(first_body):
@@ -661,7 +670,7 @@ def _build_whole_method_delegation(
                                     header = (
                                         "".join(lines[u_start - 1 : docstring_end_line - 1])
                                         + doc_last[:doc_char].rstrip()
-                                        + "\n"
+                                        + nl
                                     )
                                 else:
                                     docstring_end_line = None
@@ -674,19 +683,24 @@ def _build_whole_method_delegation(
         else:
             hdr_lines = []
             curr_depth = 0
+            curr_quote = None
             for l_num in range(u_start, min(u_end + 1, len(lines) + 1)):
                 ln = lines[l_num - 1]
-                colon_pos, curr_depth = _scan_sig_line(ln, initial_paren_depth=curr_depth)
+                colon_pos, curr_depth, curr_quote = _scan_sig_line_with_state(
+                    ln,
+                    initial_paren_depth=curr_depth,
+                    initial_quote=curr_quote,
+                )
                 if colon_pos != -1:
-                    hdr_lines.append(ln[: colon_pos + 1] + "\n")
+                    hdr_lines.append(ln[: colon_pos + 1] + nl)
                     break
                 hdr_lines.append(ln)
-                if ln.rstrip().endswith(":") and curr_depth == 0:
+                if ln.rstrip().endswith(":") and curr_depth == 0 and curr_quote is None:
                     break
             header = "".join(hdr_lines)
 
-    if not header.endswith("\n"):
-        header += "\n"
+    if not header.endswith(("\n", "\r")):
+        header += nl
 
     body_step = (
         body_indent[len(indent):]
@@ -697,22 +711,22 @@ def _build_whole_method_delegation(
     effective_async = is_async or bool(await_prefix.strip())
     if effective_async and has_yield:
         delegation_stmt = (
-            f"{body_indent}async for {loop_var} in {call_prefix}{helper_name}({args_str}):\n"
-            f"{body_indent}{body_step}yield {loop_var}\n"
+            f"{body_indent}async for {loop_var} in {call_prefix}{helper_name}({args_str}):{nl}"
+            f"{body_indent}{body_step}yield {loop_var}{nl}"
         )
     elif has_yield:
         if has_return:
             delegation_stmt = (
-                f"{body_indent}return (yield from {call_prefix}{helper_name}({args_str}))\n"
+                f"{body_indent}return (yield from {call_prefix}{helper_name}({args_str})){nl}"
             )
         else:
-            delegation_stmt = f"{body_indent}yield from {call_prefix}{helper_name}({args_str})\n"
+            delegation_stmt = f"{body_indent}yield from {call_prefix}{helper_name}({args_str}){nl}"
     elif effective_async:
         ret_prefix = "return " if has_return else ""
-        delegation_stmt = f"{body_indent}{ret_prefix}await {call_prefix}{helper_name}({args_str})\n"
+        delegation_stmt = f"{body_indent}{ret_prefix}await {call_prefix}{helper_name}({args_str}){nl}"
     else:
         ret_prefix = "return " if has_return else ""
-        delegation_stmt = f"{body_indent}{ret_prefix}{call_prefix}{helper_name}({args_str})\n"
+        delegation_stmt = f"{body_indent}{ret_prefix}{call_prefix}{helper_name}({args_str}){nl}"
     return header + delegation_stmt
 
 
@@ -744,6 +758,44 @@ _AUGASSIGN_OPS: Dict[type, str] = {
 }
 
 
+def _collect_enclosing_function_identifiers(
+    source_text: str,
+    unit: Dict[str, Any],
+    *,
+    tree: Optional[ast.AST] = None,
+) -> Set[str]:
+    """Collects all identifiers appearing in the innermost function enclosing unit."""
+    found = _find_innermost_enclosing_node(
+        source_text,
+        unit,
+        (ast.FunctionDef, ast.AsyncFunctionDef),
+        tree=tree,
+    )
+    if found is None:
+        return set()
+    fn_node = found[0]
+    names: Set[str] = set()
+    for node in ast.walk(fn_node):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, ast.arg):
+            names.add(node.arg)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+            names.update(_extract_type_param_names(node))
+        elif isinstance(node, ast.ExceptHandler) and isinstance(node.name, str):
+            names.add(node.name)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            names.update(node.names)
+        elif isinstance(node, ast.alias):
+            names.add(node.asname or node.name.split(".")[0])
+        else:
+            pat_name = _extract_pattern_bound_name(node)
+            if pat_name is not None:
+                names.add(pat_name)
+    return names
+
+
 def _build_unit_delegation_call(
     target_unit: Dict[str, Any],
     orig_text: str,
@@ -760,8 +812,11 @@ def _build_unit_delegation_call(
     step: Optional[str] = None,
     preserve_boundary_pragmas: bool = True,
     positional_target_map: bool = False,
+    parsed_tree: Optional[ast.AST] = None,
+    helper_receiver_param: Optional[str] = None,
 ) -> str:
     """Constructs replacement delegation call statement for a clone unit in refactoring patches."""
+    nl = detect_line_ending(orig_text)
     u_start = max(1, parse_unit_coord(target_unit, "start", default=1))
     u_end_coord = max(u_start, parse_unit_coord(target_unit, "end", default=u_start))
     lead = orig_lines[u_start - 1] if 1 <= u_start <= len(orig_lines) else ""
@@ -807,15 +862,33 @@ def _build_unit_delegation_call(
         | set(scope.get("free_vars", ()))
         | set(scope.get("locals", ()))
     )
+    if bool(scope.get("has_yield")) and bool(scope.get("is_async")):
+        used_names.update(
+            _collect_enclosing_function_identifiers(
+                orig_text, target_unit, tree=parsed_tree
+            )
+        )
     async_gen_loop_var = _choose_async_gen_loop_var(used_names)
 
+    unit_rec_fallback = target_unit.get("receiver_param")
+    call_primary_receiver: Optional[str] = (
+        helper_receiver_param
+        or rec_param
+        or (str(unit_rec_fallback) if unit_rec_fallback else None)
+        or (
+            "cls"
+            if t_kind == "class"
+            else ("self" if t_kind == "instance" else None)
+        )
+    )
     is_expr_unit = target_unit.get("kind") in ("comprehension", "complex_expr")
     unit_args_str = _format_call_arguments(
         inputs,
         scope.get("param_details", []),
         receiver_to_omit=unit_receiver_omit,
         target_inputs=effective_targets,
-        positional_target_map=is_expr_unit or positional_target_map,
+        positional_target_map=positional_target_map,
+        primary_receiver=call_primary_receiver,
     )
 
     is_whole_method = target_unit.get("kind") in (
@@ -919,7 +992,8 @@ def _build_unit_delegation_call(
                             scope.get("param_details", []),
                             receiver_to_omit=unit_receiver_omit,
                             target_inputs=pruned_eff,
-                            positional_target_map=True,
+                            positional_target_map=positional_target_map,
+                            primary_receiver=call_primary_receiver,
                         )
                         call_expr = f"{unit_call_prefix}{helper_name}({pruned_args})"
             except (SyntaxError, IndexError, ValueError):
@@ -935,7 +1009,7 @@ def _build_unit_delegation_call(
                 )
             else:
                 delegated_rhs = f"{await_prefix}{call_expr}"
-            rep_call = f"{indent}{assign_prefix}{delegated_rhs}\n"
+            rep_call = f"{indent}{assign_prefix}{delegated_rhs}{nl}"
             if not preserve_boundary_pragmas:
                 return rep_call
             attached_pragmas = [
@@ -952,30 +1026,48 @@ def _build_unit_delegation_call(
                 dict.fromkeys(p for p in attached_pragmas if p not in rep_call)
             )
             if dedup_pragmas:
-                return rep_call.rstrip("\r\n") + "  " + "  ".join(dedup_pragmas) + "\n"
+                return rep_call.rstrip("\r\n") + "  " + "  ".join(dedup_pragmas) + nl
             return rep_call
         if is_sync_gen_expr:
             return f"(yield from {call_expr})"
         if await_prefix.strip():
             return f"({await_prefix}{call_expr})"
-        return call_expr
+        needs_parens = False
+        try:
+            span_item = resolve_unit_replacement(
+                orig_text,
+                target_unit,
+                call_expr,
+                lines=orig_lines,
+                preserve_boundary_pragmas=False,
+            )
+            span_text = orig_text[span_item.start_char : span_item.end_char].strip()
+            if span_text.startswith("(") and span_text.endswith(")"):
+                needs_parens = True
+            elif span_item.start_char > 0:
+                prev_ch = orig_text[span_item.start_char - 1]
+                if prev_ch.isalnum() or prev_ch in ("_", ")", "]"):
+                    needs_parens = True
+        except (ValueError, TypeError, IndexError):
+            pass
+        return f"({call_expr})" if needs_parens else call_expr
 
     call_expr = f"{unit_call_prefix}{helper_name}({unit_args_str})"
     rep_step = step or ("\t" if "\t" in indent else "    ")
     if bool(scope.get("has_yield")) and bool(scope.get("is_async")):
         async_gen_rep = (
-            f"{indent}async for {async_gen_loop_var} in {call_expr}:\n"
-            f"{indent}{rep_step}yield {async_gen_loop_var}\n"
+            f"{indent}async for {async_gen_loop_var} in {call_expr}:{nl}"
+            f"{indent}{rep_step}yield {async_gen_loop_var}{nl}"
         )
         if _has_unconditional_terminal_return(target_unit, orig_lines):
-            async_gen_rep += f"{indent}return\n"
+            async_gen_rep += f"{indent}return{nl}"
         return async_gen_rep
 
     is_sync_gen = bool(scope.get("has_yield"))
     if _has_unconditional_terminal_return(target_unit, orig_lines):
         if is_sync_gen:
-            return f"{indent}return (yield from {call_expr})\n"
-        return f"{indent}return {await_prefix}{call_expr}\n"
+            return f"{indent}return (yield from {call_expr}){nl}"
+        return f"{indent}return {await_prefix}{call_expr}{nl}"
 
     if effective_outputs:
         assign_target = ", ".join(effective_outputs) if len(effective_outputs) >= 2 else effective_outputs[0]
@@ -984,10 +1076,10 @@ def _build_unit_delegation_call(
             if is_sync_gen
             else f"{await_prefix}{call_expr}"
         )
-        return f"{indent}{assign_target} = {rhs}\n"
+        return f"{indent}{assign_target} = {rhs}{nl}"
 
     prefix = "yield from " if is_sync_gen else await_prefix
-    return f"{indent}{prefix}{call_expr}\n"
+    return f"{indent}{prefix}{call_expr}{nl}"
 
 
 def _module_imports_target(
@@ -1034,6 +1126,7 @@ class _PlanSnapshot(TypedDict):
     replacement_items: List[ReplacementItem]
     method_helpers: List[Tuple[int, str]]
     module_helpers: List[str]
+    module_helper_max_lines: List[Optional[int]]
     missing_imports: List[str]
     comments: List[str]
     used_helper_names: Set[str]
@@ -1064,6 +1157,7 @@ class _FilePatchPlan:
         self.replacement_items: List[ReplacementItem] = []
         self.method_helpers: List[Tuple[int, str]] = []
         self.module_helpers: List[str] = []
+        self.module_helper_max_lines: List[Optional[int]] = []
         self.missing_imports: List[str] = []
         self.comments: List[str] = []
         self.used_helper_names: Set[str] = set()
@@ -1098,6 +1192,7 @@ class _FilePatchPlan:
             "replacement_items": list(self.replacement_items),
             "method_helpers": list(self.method_helpers),
             "module_helpers": list(self.module_helpers),
+            "module_helper_max_lines": list(self.module_helper_max_lines),
             "missing_imports": list(self.missing_imports),
             "comments": list(self.comments),
             "used_helper_names": set(self.used_helper_names),
@@ -1110,6 +1205,7 @@ class _FilePatchPlan:
         self.replacement_items = list(snap.get("replacement_items", []))
         self.method_helpers = list(snap["method_helpers"])
         self.module_helpers = list(snap["module_helpers"])
+        self.module_helper_max_lines = list(snap.get("module_helper_max_lines", []))
         self.missing_imports = list(snap["missing_imports"])
         self.comments = list(snap["comments"])
         self.used_helper_names = set(snap["used_helper_names"])
@@ -1264,6 +1360,7 @@ def _delegate_unit_in_plan(
     binding: str = "module",
     step: Optional[str] = None,
     positional_target_map: bool = False,
+    helper_receiver_param: Optional[str] = None,
 ) -> None:
     """Builds and records a delegation call replacement for a unit inside a file plan.
 
@@ -1297,6 +1394,8 @@ def _delegate_unit_in_plan(
         step=step,
         preserve_boundary_pragmas=False,
         positional_target_map=positional_target_map,
+        parsed_tree=plan.parsed_tree,
+        helper_receiver_param=helper_receiver_param,
     )
     if not rep_stmt:
         raise _DelegationCallError(
@@ -1364,6 +1463,7 @@ def _wire_cross_module_host_delegation(
     await_prefix: str,
     *,
     positional_target_map: bool = False,
+    helper_receiver_param: Optional[str] = None,
 ) -> None:
     """Wires cross-module import and delegation from target module to host module."""
     if replace_clones:
@@ -1381,6 +1481,7 @@ def _wire_cross_module_host_delegation(
             await_prefix=await_prefix,
             binding="module",
             positional_target_map=positional_target_map,
+            helper_receiver_param=helper_receiver_param,
         )
     else:
         f1_plan.comments.append(
@@ -1395,12 +1496,17 @@ def _attach_helper_to_plan(
     insert_line: int,
     helper_code: str,
     missing_imports: Sequence[str],
+    *,
+    max_line: Optional[int] = None,
 ) -> None:
     """Attaches a synthesized helper and its missing imports to the designated file plan."""
     if binding == "method":
         plan.method_helpers.append((insert_line, helper_code))
     else:
+        while len(plan.module_helper_max_lines) < len(plan.module_helpers):
+            plan.module_helper_max_lines.append(None)
         plan.module_helpers.append(helper_code)
+        plan.module_helper_max_lines.append(max_line)
     plan.missing_imports.extend(missing_imports)
 
 
@@ -1421,6 +1527,8 @@ def _finalize_host_unit_and_helper(
     replace_clones: bool,
     *,
     positional_target_map: bool = False,
+    helper_receiver_param: Optional[str] = None,
+    max_line: Optional[int] = None,
 ) -> None:
     """Delegates host clone unit if replace_clones is enabled and attaches synthesized helper."""
     if replace_clones:
@@ -1437,13 +1545,18 @@ def _finalize_host_unit_and_helper(
             binding=binding,
             step=step,
             positional_target_map=positional_target_map,
+            helper_receiver_param=helper_receiver_param,
         )
+    eff_max_line = max_line
+    if eff_max_line is None and binding != "method":
+        eff_max_line = parse_unit_coord(unit, "start", default=None)
     _attach_helper_to_plan(
         plan,
         binding=binding,
         insert_line=insert_line,
         helper_code=helper_code,
         missing_imports=missing_imports,
+        max_line=eff_max_line,
     )
 
 
@@ -1461,25 +1574,34 @@ def _collect_helper_eager_refs(
         for stmt in h_tree.body:
             if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            eager_nodes: List[ast.AST] = list(stmt.decorator_list)
+            tp_names = set(_extract_type_param_names(stmt))
+            outer_eager: List[ast.AST] = list(stmt.decorator_list)
             for d_node in list(stmt.args.defaults) + list(stmt.args.kw_defaults):
                 if d_node is not None:
-                    eager_nodes.append(d_node)
-            if not has_future_annotations:
-                eager_nodes.extend(iter_func_def_annotation_nodes(stmt))
-            for expr in eager_nodes:
+                    outer_eager.append(d_node)
+            for expr in outer_eager:
                 try:
                     visitor = _OuterExprVisitor()
                     visitor.visit(expr)
                     refs.update(visitor.names)
                 except RecursionError:
                     pass
+            if not has_future_annotations:
+                for expr in iter_func_def_annotation_nodes(stmt):
+                    try:
+                        visitor = _OuterExprVisitor()
+                        visitor.visit(expr)
+                        refs.update(visitor.names - tp_names)
+                    except RecursionError:
+                        pass
     return refs
 
 
 def _find_safe_module_helper_insertion_index(
     lines: List[str],
     module_helpers: Sequence[str],
+    *,
+    max_line: Optional[int] = None,
 ) -> int:
     """Finds a module helper insertion index placed after all referenced top-level definitions."""
     base_idx = _find_module_helper_insertion_index(lines)
@@ -1500,13 +1622,37 @@ def _find_safe_module_helper_insertion_index(
     if not eager_refs:
         return base_idx
     safe_idx = base_idx
+    if max_line is None:
+        for stmt in mod_tree.body:
+            direct = _collect_scope_direct_bindings([stmt])
+            if set(direct.locals) & eager_refs:
+                stmt_end = int(
+                    getattr(stmt, "end_lineno", None) or getattr(stmt, "lineno", 0) or 0
+                )
+                safe_idx = max(safe_idx, stmt_end)
+        return min(max(safe_idx, base_idx), len(lines))
+
+    latest_before: Dict[str, int] = {}
+    earliest_any: Dict[str, int] = {}
     for stmt in mod_tree.body:
         direct = _collect_scope_direct_bindings([stmt])
-        if set(direct.locals) & eager_refs:
-            stmt_end = int(
-                getattr(stmt, "end_lineno", None) or getattr(stmt, "lineno", 0) or 0
-            )
-            safe_idx = max(safe_idx, stmt_end)
+        matched = set(direct.locals) & eager_refs
+        if not matched:
+            continue
+        stmt_end = int(
+            getattr(stmt, "end_lineno", None) or getattr(stmt, "lineno", 0) or 0
+        )
+        for ref in matched:
+            if ref not in earliest_any or stmt_end < earliest_any[ref]:
+                earliest_any[ref] = stmt_end
+            if stmt_end < max_line:
+                if ref not in latest_before or stmt_end > latest_before[ref]:
+                    latest_before[ref] = stmt_end
+    for ref in eager_refs:
+        if ref in latest_before:
+            safe_idx = max(safe_idx, latest_before[ref])
+        elif ref in earliest_any:
+            safe_idx = max(safe_idx, earliest_any[ref])
     return min(max(safe_idx, base_idx), len(lines))
 
 
@@ -1658,18 +1804,19 @@ def _render_file_patch_plan(
         current_text = plan.orig_text
 
     nl = detect_line_ending(plan.orig_text)
-    if plan.method_helpers:
-        deltas = (
-            _compute_replacement_line_deltas(
-                filtered_reps,
-                plan.orig_text,
-                lines=plan.orig_lines,
-                line_char_offsets=plan.line_char_offsets,
-                line_byte_offsets=plan.line_byte_offsets,
-            )
-            if replace_clones and filtered_reps
-            else []
+    deltas = (
+        _compute_replacement_line_deltas(
+            filtered_reps,
+            plan.orig_text,
+            lines=plan.orig_lines,
+            line_char_offsets=plan.line_char_offsets,
+            line_byte_offsets=plan.line_byte_offsets,
         )
+        if replace_clones and filtered_reps and (plan.method_helpers or plan.module_helpers)
+        else []
+    )
+    method_insert_shifts: List[Tuple[int, int]] = []
+    if plan.method_helpers:
         adjusted_methods = [
             (
                 _apply_line_deltas(ins_line, deltas),
@@ -1683,23 +1830,47 @@ def _render_file_patch_plan(
             idx = max(0, ins_line - 1)
             h_lines = [ln.rstrip("\r\n") + nl for ln in split_source_lines(h_code)] + [nl]
             current_text = "".join(c_lines[:idx] + h_lines + c_lines[idx:])
+            method_insert_shifts.append((ins_line, len(h_lines)))
 
     c_lines = split_source_lines(current_text)
     deduped_imports = list(dict.fromkeys(plan.missing_imports))
     lines_with_imports = _insert_imports_into_module(c_lines, deduped_imports)
+    import_delta = len(lines_with_imports) - len(c_lines)
 
     if plan.module_helpers:
-        ins_idx = _find_safe_module_helper_insertion_index(
-            lines_with_imports, plan.module_helpers
-        )
-        all_h_lines: List[str] = []
-        for h_code in plan.module_helpers:
-            all_h_lines.extend(
-                [nl]
-                + [ln.rstrip("\r\n") + nl for ln in split_source_lines(h_code)]
-                + [nl]
+        grouped_helpers: Dict[int, List[str]] = {}
+        for h_idx, h_code in enumerate(plan.module_helpers):
+            raw_max = (
+                plan.module_helper_max_lines[h_idx]
+                if h_idx < len(plan.module_helper_max_lines)
+                else None
             )
-        modified_lines = lines_with_imports[:ins_idx] + all_h_lines + lines_with_imports[ins_idx:]
+            adj_max: Optional[int] = None
+            if raw_max is not None:
+                adj_max = _apply_line_deltas(raw_max, deltas)
+                adj_max += sum(
+                    shift for m_line, shift in method_insert_shifts if m_line <= adj_max
+                )
+                adj_max += import_delta
+            ins_idx = _find_safe_module_helper_insertion_index(
+                lines_with_imports, [h_code], max_line=adj_max
+            )
+            grouped_helpers.setdefault(ins_idx, []).append(h_code)
+
+        modified_lines = list(lines_with_imports)
+        for ins_idx in sorted(grouped_helpers.keys(), reverse=True):
+            if ins_idx > 0 and not modified_lines[ins_idx - 1].endswith(("\n", "\r")):
+                modified_lines[ins_idx - 1] = modified_lines[ins_idx - 1] + nl
+            block_lines: List[str] = []
+            for h_code in grouped_helpers[ins_idx]:
+                block_lines.extend(
+                    [nl]
+                    + [ln.rstrip("\r\n") + nl for ln in split_source_lines(h_code)]
+                    + [nl]
+                )
+            modified_lines = (
+                modified_lines[:ins_idx] + block_lines + modified_lines[ins_idx:]
+            )
     else:
         modified_lines = lines_with_imports
 

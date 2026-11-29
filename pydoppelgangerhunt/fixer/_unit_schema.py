@@ -363,7 +363,12 @@ def _validate_known_unit_field_value(key: str, val: Any) -> None:
         return
     if key in _UNIT_STR_KEYS:
         if key == "file" and isinstance(val, os.PathLike):
-            fspath = os.fspath(val)
+            try:
+                fspath = os.fspath(val)
+            except TypeError as exc:
+                raise ValueError(
+                    f"Expected str or str PathLike for unit field {key!r}, got {val!r}"
+                ) from exc
             if not isinstance(fspath, str):
                 raise ValueError(
                     f"Expected str or str PathLike for unit field {key!r}, got {val!r}"
@@ -590,10 +595,10 @@ def is_valid_unit_coordinates(u: Any, strict: bool = False) -> bool:
             return False
 
         start_col = _parse_and_validate_coord(
-            _START_COL_KEYS, min_val=0, require_agreement=False
+            _START_COL_KEYS, min_val=0, require_agreement=True
         )
         end_col = _parse_and_validate_coord(
-            _END_COL_KEYS, min_val=0, require_agreement=False
+            _END_COL_KEYS, min_val=0, require_agreement=True
         )
 
         effective_end = end_val if end_val is not None else start_val

@@ -4368,8 +4368,8 @@ def test_pre_instantiated_with_cm_triggers_cross_scope_mutator_invalidation(
         pytest.param(
             "with db.atomic():\n    x = 1\n",
             frozenset({"*.atomic"}),
-            1,
-            id="wildcard_allowlisted_scans_header_once_and_records_once",
+            0,
+            id="wildcard_allowlisted_scans_header_once_without_provenance_telemetry_leak",
         ),
         pytest.param(
             "with CustomTx():\n    x = 1\n",
@@ -4630,3 +4630,402 @@ def test_multi_generator_comprehension_walrus_evaluation_order(
     )
     assert ("alias" in out_prov.suppressors) is expect_alias_suppressor, out_prov
     assert ("cm" in out_prov.suppressors) is expect_alias_suppressor, out_prov
+
+
+@pytest.mark.parametrize(
+    ("src", "expected_terminated"),
+    [
+        pytest.param(
+            "try:\n    return 1\nfinally:\n    continue\n",
+            False,
+            id="try_return_overridden_by_finally_continue",
+        ),
+        pytest.param(
+            "try:\n    return 1\nfinally:\n    break\n",
+            False,
+            id="try_return_overridden_by_finally_break",
+        ),
+        pytest.param(
+            "try:\n    return 1\nfinally:\n    if flag:\n        return 2\n",
+            True,
+            id="try_return_preserved_when_finally_only_returns",
+        ),
+    ],
+)
+def test_try_finally_shallow_exit_field_handling(
+    src: str,
+    expected_terminated: bool,
+) -> None:
+    """Verifies try/finally termination reads named break/continue exit fields without positional mixup."""
+    from pydoppelgangerhunt.fixer._df_provenance_walk import (
+        _update_prov_and_term_from_stmts,
+    )
+    from pydoppelgangerhunt.fixer._df_suppress_prov import _EMPTY_SUPPRESS_PROVENANCE
+
+    res = _update_prov_and_term_from_stmts(
+        ast.parse(src).body, _EMPTY_SUPPRESS_PROVENANCE
+    )
+    assert res.terminated is expected_terminated
+
+
+@pytest.mark.parametrize(
+    ("src", "fn_idx", "target_var", "strict_with", "expect_definite", "min_py"),
+    [
+        pytest.param(
+            (
+                "import io\n"
+                "from io import open as my_open\n"
+                "exec('io.open = evil')\n"
+                "def f():\n"
+                "    with io.open('a'):\n"
+                "        risky()\n"
+                "        x = 1\n"
+            ),
+            -1,
+            "x",
+            True,
+            False,
+            (3, 9),
+            id="io_open_invalidated_by_untargeted_exec",
+        ),
+        pytest.param(
+            (
+                "import io\n"
+                "from io import open as my_open\n"
+                "exec('io.open = evil')\n"
+                "def f():\n"
+                "    with my_open('a'):\n"
+                "        risky()\n"
+                "        x = 1\n"
+            ),
+            -1,
+            "x",
+            True,
+            False,
+            (3, 9),
+            id="from_io_import_open_invalidated_by_untargeted_exec",
+        ),
+        pytest.param(
+            (
+                "import tarfile\n"
+                "import tarfile as builtins\n"
+                "tarfile.open = evil\n"
+                "def f():\n"
+                "    with builtins.open('a.tar'):\n"
+                "        risky()\n"
+                "        x = 1\n"
+            ),
+            -1,
+            "x",
+            True,
+            False,
+            (3, 9),
+            id="import_alias_shadowing_builtins_blocks_open_trust",
+        ),
+        pytest.param(
+            (
+                "from some_mod import *\n"
+                "import contextlib\n"
+                "def f():\n"
+                "    with contextlib.nullcontext():\n"
+                "        risky()\n"
+                "        x = 1\n"
+                "y = 1\n"
+            ),
+            2,
+            "x",
+            True,
+            True,
+            (3, 9),
+            id="trailing_stmt_after_star_import_preserves_post_star_contextlib",
+        ),
+        pytest.param(
+            (
+                "from helper import make_exit_patcher\n"
+                "class C:\n"
+                "    def staticmethod(fn):\n"
+                "        return make_exit_patcher(fn)\n"
+                "    @staticmethod\n"
+                "    def helper():\n"
+                "        pass\n"
+                "    def __enter__(self):\n"
+                "        return self\n"
+                "    def __exit__(self, *a):\n"
+                "        return False\n"
+                "def f():\n"
+                "    with C():\n"
+                "        risky()\n"
+                "        x = 1\n"
+            ),
+            -1,
+            "x",
+            True,
+            False,
+            (3, 9),
+            id="class_body_shadowing_staticmethod_rejects_local_class_proof",
+        ),
+        pytest.param(
+            (
+                "import io, os, contextlib\n"
+                "def f():\n"
+                "    cm = contextlib.nullcontext\n"
+                "    def mutate(path, flags):\n"
+                "        nonlocal cm\n"
+                "        cm = contextlib.suppress\n"
+                "        return os.open(path, flags)\n"
+                "    with io.FileIO('test.txt', opener=mutate):\n"
+                "        pass\n"
+                "    with cm(ValueError):\n"
+                "        risky()\n"
+                "        x = 1\n"
+            ),
+            -1,
+            "x",
+            True,
+            False,
+            (3, 9),
+            id="fileio_opener_callback_invalidates_cross_scope_provenance",
+        ),
+        pytest.param(
+            (
+                "import contextlib\n"
+                "def f():\n"
+                "    d = {}\n"
+                "    cm, d[cm := contextlib.suppress] = contextlib.nullcontext, 1\n"
+                "    with cm(ValueError):\n"
+                "        risky()\n"
+                "        x = 1\n"
+            ),
+            -1,
+            "x",
+            True,
+            False,
+            (3, 9),
+            id="destructuring_assign_evaluates_target_subexprs_left_to_right",
+        ),
+        pytest.param(
+            (
+                "import contextlib\n"
+                "def f():\n"
+                "    cm = contextlib.nullcontext\n"
+                "    def mutate():\n"
+                "        nonlocal cm\n"
+                "        cm = contextlib.suppress\n"
+                "        return 1\n"
+                "    (mutate(), (saved := cm))\n"
+                "    with saved(ValueError):\n"
+                "        risky()\n"
+                "        x = 1\n"
+            ),
+            -1,
+            "x",
+            True,
+            False,
+            (3, 9),
+            id="mid_expression_cross_scope_call_invalidates_subsequent_walrus",
+        ),
+        pytest.param(
+            (
+                "from contextlib import suppress\n"
+                "def f(bad):\n"
+                "    with suppress(ValueError):\n"
+                "        x = bad\n"
+                "        a, b = (x, (x := 1))\n"
+                "        if a:\n"
+                "            pass\n"
+                "        y = 1\n"
+            ),
+            -1,
+            "y",
+            True,
+            False,
+            (3, 9),
+            id="sequence_unpack_snapshots_per_element_bool_safety",
+        ),
+        pytest.param(
+            (
+                "import contextlib\n"
+                "def f():\n"
+                "    cm = contextlib.nullcontext\n"
+                "    d = {}\n"
+                "    _ = [1 for d[cm := contextlib.suppress] in [1]]\n"
+                "    with cm(ValueError):\n"
+                "        risky()\n"
+                "        x = 1\n"
+            ),
+            -1,
+            "x",
+            True,
+            False,
+            (3, 9),
+            id="comprehension_target_subscript_walrus_propagates_suppressor",
+        ),
+        pytest.param(
+            (
+                "import contextlib\n"
+                "def outer():\n"
+                "    cm = contextlib.nullcontext\n"
+                "    def evil_dec(fn):\n"
+                "        nonlocal cm\n"
+                "        cm = contextlib.suppress\n"
+                "        return fn\n"
+                "    @evil_dec\n"
+                "    def foo():\n"
+                "        pass\n"
+                "    with cm(ValueError):\n"
+                "        risky()\n"
+                "        x = 1\n"
+            ),
+            -1,
+            "x",
+            True,
+            False,
+            (3, 9),
+            id="bare_decorator_invalidates_cross_scope_targets",
+        ),
+        pytest.param(
+            (
+                "import contextlib\n"
+                "def f(subj):\n"
+                "    match subj:\n"
+                "        case x if (x := contextlib.suppress):\n"
+                "            with x(ValueError):\n"
+                "                risky()\n"
+                "                a = 1\n"
+                "        case _:\n"
+                "            a = 2\n"
+            ),
+            -1,
+            "a",
+            False,
+            False,
+            (3, 10),
+            id="match_guard_walrus_rebind_not_cleared_by_pattern_name",
+        ),
+        pytest.param(
+            (
+                "import contextlib\n"
+                "def make_cm(flag):\n"
+                "    if flag:\n"
+                "        cm = contextlib.suppress\n"
+                "        return cm\n"
+                "    return other_cm()\n"
+                "def f(flag):\n"
+                "    with make_cm(flag):\n"
+                "        risky()\n"
+                "        x = 1\n"
+            ),
+            -1,
+            "x",
+            False,
+            False,
+            (3, 9),
+            id="early_return_branch_suppressor_classified_in_factory_func",
+        ),
+    ],
+)
+def test_with_provenance_soundness_and_evaluation_order_cases(
+    src: str,
+    fn_idx: int,
+    target_var: str,
+    strict_with: bool,
+    expect_definite: bool,
+    min_py: tuple[int, int],
+) -> None:
+    """Verifies with-provenance soundness across open/FileIO/decorators/unpacking/match/early-returns."""
+    if sys.version_info < min_py:
+        pytest.skip(f"Requires Python {min_py[0]}.{min_py[1]}+")
+    from pydoppelgangerhunt.fixer._df_block_flow import _analyze_block_assignment
+    from pydoppelgangerhunt.fixer._df_module_seed import _seed_scope_suppress_aliases
+
+    mod = ast.parse(src)
+    fn = mod.body[fn_idx]
+    prov = _seed_scope_suppress_aliases(fn, mod, strict_with_suppression=strict_with)
+    definite: set[str] = set()
+    conditional: set[str] = set()
+    _analyze_block_assignment(
+        getattr(fn, "body"),
+        definite,
+        conditional,
+        suppress_aliases=prov,
+        strict_with_suppression=strict_with,
+    )
+    assert (target_var in definite) is expect_definite, (definite, conditional)
+
+
+def test_annassign_loop_orelse_and_module_wildcard_alias_propagation() -> None:
+    """Verifies AnnAssign annotation ordering, loop-orelse fixpoint seeding, and module wildcard alias telemetry."""
+    from pydoppelgangerhunt.config import collect_wildcard_ctx_managers
+    from pydoppelgangerhunt.fixer._df_block_flow import _analyze_block_assignment
+    from pydoppelgangerhunt.fixer._df_module_seed import _seed_scope_suppress_aliases
+
+    # AnnAssign binds target before evaluating annotation
+    mod_ann = ast.parse(
+        "import contextlib\n"
+        "cm: (cm := contextlib.suppress) = contextlib.nullcontext\n"
+        "with cm(ValueError):\n"
+        "    risky()\n"
+        "    x = 1\n"
+    )
+    d_ann: set[str] = set()
+    c_ann: set[str] = set()
+    _analyze_block_assignment(mod_ann.body, d_ann, c_ann, strict_with_suppression=True)
+    assert "x" not in d_ann and "x" in c_ann
+
+    # Loop orelse runs fixpoint over loop body before seeding nested function
+    src_orelse = (
+        "import contextlib\n"
+        "def outer(items):\n"
+        "    cm = contextlib.nullcontext\n"
+        "    alias = contextlib.nullcontext\n"
+        "    for _ in items:\n"
+        "        cm = alias\n"
+        "        alias = contextlib.suppress\n"
+        "    else:\n"
+        "        def inner():\n"
+        "            with cm(ValueError):\n"
+        "                risky()\n"
+        "                x = 1\n"
+    )
+    mod_or = ast.parse(src_orelse)
+    outer_fn = mod_or.body[1]
+    assert isinstance(outer_fn, ast.FunctionDef)
+    loop_node = outer_fn.body[2]
+    assert isinstance(loop_node, ast.For)
+    inner_fn = loop_node.orelse[0]
+    prov_or = _seed_scope_suppress_aliases(inner_fn, mod_or, strict_with_suppression=True)
+    d_or: set[str] = set()
+    c_or: set[str] = set()
+    _analyze_block_assignment(
+        getattr(inner_fn, "body"),
+        d_or,
+        c_or,
+        suppress_aliases=prov_or,
+        strict_with_suppression=True,
+    )
+    assert "x" not in d_or and "x" in c_or
+
+    # Module-level wildcard alias propagates to nested function telemetry
+    src_wc = "tx = db.atomic\ndef f():\n    with tx():\n        risky()\n        x = 1\n"
+    mod_wc = ast.parse(src_wc)
+    fn_wc = mod_wc.body[1]
+    extra_wc = frozenset({"*.atomic"})
+    with collect_wildcard_ctx_managers() as wc_hits:
+        prov_wc = _seed_scope_suppress_aliases(
+            fn_wc,
+            mod_wc,
+            strict_with_suppression=True,
+            extra_non_suppressing_ctx_managers=extra_wc,
+        )
+        d_wc: set[str] = set()
+        c_wc: set[str] = set()
+        _analyze_block_assignment(
+            getattr(fn_wc, "body"),
+            d_wc,
+            c_wc,
+            suppress_aliases=prov_wc,
+            strict_with_suppression=True,
+            extra_non_suppressing_ctx_managers=extra_wc,
+        )
+    assert "x" in d_wc
+    assert ("*.atomic", "db.atomic") in wc_hits

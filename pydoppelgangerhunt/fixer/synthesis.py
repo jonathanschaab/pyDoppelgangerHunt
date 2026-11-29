@@ -49,11 +49,23 @@ from pydoppelgangerhunt.fixer.binding import (
 )
 from pydoppelgangerhunt._ast_compat import (
     is_cpython_parser_stack_overflow,
+    is_match_as_node,
+    is_match_mapping_node,
+    is_match_star_node,
     safe_parse_ast,
 )
 from pydoppelgangerhunt.fixer._df_cache import (
     _get_or_parse_tree,
     _with_analysis_session,
+)
+from pydoppelgangerhunt.fixer._df_cfg import (
+    _collect_scope_direct_bindings,
+    _extract_import_bound_names,
+    _iter_target_leaves,
+)
+from pydoppelgangerhunt.fixer._df_closures import (
+    _extract_comprehension_walrus_names,
+    iter_nested_scope_header_nodes,
 )
 from pydoppelgangerhunt.fixer._df_visitors import _OuterExprVisitor
 from pydoppelgangerhunt.fixer.dataflow import (
@@ -74,13 +86,13 @@ from pydoppelgangerhunt.fixer.scope import (
 )
 from pydoppelgangerhunt.fixer.source import (
     _detect_indent_step,
-    _extract_unit_body_lines,
     _extract_unit_token_lines_with_state,
     _find_multiline_string_continuation_lines,
     _load_unit_file_text,
     dedent_source_text,
     extract_unit_comments_and_pragmas,
     lines_end_with_unconditional_return,
+    resolve_unit_declared_outputs,
     split_source_lines,
     validate_unit_schema,
 )
@@ -478,12 +490,25 @@ def _format_call_arguments(
     target_inputs: Optional[List[str]] = None,
     *,
     positional_target_map: bool = False,
+    primary_receiver: Optional[str] = None,
 ) -> str:
     """Formats argument strings for helper call sites, preserving keyword-only, vararg, and kwarg syntax."""
     param_map: Dict[str, str] = {
         p["name"].lstrip("*"): p.get("kind", "pos") for p in param_details
     }
-    sorted_inputs = sorted(inputs, key=lambda v: _rank_param_kind(v, param_map))
+    rank_receivers: Optional[Sequence[str]] = (
+        (primary_receiver,)
+        if primary_receiver is not None
+        else (
+            (receiver_to_omit,)
+            if receiver_to_omit is not None and receiver_to_omit != "receivers"
+            else ("self",)
+        )
+    )
+    sorted_inputs = sorted(
+        inputs,
+        key=lambda v: _rank_param_kind(v, param_map, receiver_names=rank_receivers),
+    )
     if target_inputs is not None and len(target_inputs) == len(inputs):
         if not positional_target_map and set(inputs) == set(target_inputs):
             inp_to_target = {k: k for k in inputs}
@@ -493,19 +518,47 @@ def _format_call_arguments(
     else:
         sorted_targets = sorted_inputs
 
+    paired = list(zip(sorted_inputs, sorted_targets))
+    has_exact_receiver_match = bool(
+        receiver_to_omit
+        and receiver_to_omit != "receivers"
+        and any(
+            param_map.get(h_v.lstrip("*"), "pos") == "pos"
+            and (
+                t_v.lstrip("*") == receiver_to_omit
+                or h_v.lstrip("*") == receiver_to_omit
+            )
+            for h_v, t_v in paired
+        )
+    )
+    omitted_receiver = False
     formatted_args: List[str] = []
-    for h_var, t_var in zip(sorted_inputs, sorted_targets):
+    for h_var, t_var in paired:
         clean_h = h_var.lstrip("*")
         clean_t = t_var.lstrip("*")
-        if receiver_to_omit and (
-            clean_t == receiver_to_omit
-            or clean_h == receiver_to_omit
-            or (receiver_to_omit == "self" and clean_t in ("self", "this"))
-            or (receiver_to_omit == "cls" and clean_t in ("cls", "klass"))
-            or (receiver_to_omit == "receivers" and clean_t in ("self", "cls", "this", "klass"))
-        ):
-            continue
         kind = param_map.get(clean_h, "")
+        is_pos_slot = (
+            kind in ("", "pos")
+            and not h_var.startswith("*")
+        )
+        if receiver_to_omit and is_pos_slot:
+            if receiver_to_omit == "receivers":
+                if clean_t in ("self", "cls", "this", "klass"):
+                    continue
+            elif not omitted_receiver:
+                if receiver_to_omit in (clean_t, clean_h):
+                    omitted_receiver = True
+                    continue
+                if (
+                    primary_receiver is None
+                    and not has_exact_receiver_match
+                    and (
+                        (receiver_to_omit == "self" and clean_t == "this")
+                        or (receiver_to_omit == "cls" and clean_t == "klass")
+                    )
+                ):
+                    omitted_receiver = True
+                    continue
         if kind == "kwonly":
             formatted_args.append(f"{clean_h}={clean_t}")
         elif kind == "vararg" or (h_var.startswith("*") and not h_var.startswith("**")):
@@ -623,6 +676,314 @@ class _ResolvedSynthesisBinding(NamedTuple):
     positional_input_map: bool = False
 
 
+class _CanonicalScopeFrame:
+    """Lexical scope frame for scope-aware alpha-canonical AST renaming."""
+
+    __slots__ = (
+        "mapping",
+        "local_binds",
+        "globals",
+        "nonlocals",
+        "is_class",
+        "is_comp",
+    )
+
+    def __init__(
+        self,
+        *,
+        mapping: Optional[Dict[str, str]] = None,
+        local_binds: Optional[Set[str]] = None,
+        globals_: Optional[Set[str]] = None,
+        nonlocals: Optional[Set[str]] = None,
+        is_class: bool = False,
+        is_comp: bool = False,
+    ) -> None:
+        self.mapping: Dict[str, str] = {} if mapping is None else dict(mapping)
+        self.local_binds: Set[str] = set() if local_binds is None else set(local_binds)
+        self.globals: Set[str] = set() if globals_ is None else set(globals_)
+        self.nonlocals: Set[str] = set() if nonlocals is None else set(nonlocals)
+        self.is_class = is_class
+        self.is_comp = is_comp
+
+
+def _collect_direct_import_names(stmts: Sequence[ast.stmt]) -> Set[str]:
+    """Collects names bound by direct Import/ImportFrom statements in the current block."""
+    imported: Set[str] = set()
+    stack: List[ast.AST] = list(stmts)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            imported.update(_extract_import_bound_names(node))
+            continue
+        if isinstance(
+            node,
+            (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
+        ):
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+    return imported
+
+
+class _CanonicalRenameTransformer(ast.NodeTransformer):
+    """Alpha-normalizes local and nested-scope bindings while remapping outer inputs."""
+
+    def __init__(
+        self,
+        top_frame: _CanonicalScopeFrame,
+    ) -> None:
+        self._stack: List[_CanonicalScopeFrame] = [top_frame]
+        self._loc_counter = 0
+        self._param_counter = 0
+        self._tp_counter = 0
+
+    def _resolve_name(
+        self,
+        name: str,
+        *,
+        skip_comp: bool = False,
+        skip_top_n: int = 0,
+    ) -> str:
+        top_idx = len(self._stack) - 1 - skip_top_n
+        for idx in range(top_idx, -1, -1):
+            frame = self._stack[idx]
+            if skip_comp and frame.is_comp:
+                continue
+            if frame.is_class and idx < top_idx:
+                continue
+            if name in frame.globals:
+                return name
+            if name in frame.nonlocals:
+                continue
+            if name in frame.mapping:
+                return frame.mapping[name]
+            if name in frame.local_binds:
+                if frame.is_class:
+                    return name
+                canon = f"__pdh_loc_{self._loc_counter}__"
+                self._loc_counter += 1
+                frame.mapping[name] = canon
+                return canon
+        return name
+
+    def _bind_arg_list(self, args: ast.arguments) -> Dict[str, str]:
+        p_map: Dict[str, str] = {}
+        all_args: List[ast.arg] = (
+            list(getattr(args, "posonlyargs", ()))
+            + list(args.args)
+            + ([args.vararg] if args.vararg else [])
+            + list(args.kwonlyargs)
+            + ([args.kwarg] if args.kwarg else [])
+        )
+        for arg in all_args:
+            canon = f"__pdh_p_{self._param_counter}__"
+            self._param_counter += 1
+            p_map[arg.arg] = canon
+            arg.arg = canon
+        return p_map
+
+    def _push_type_params(self, node: ast.AST) -> bool:
+        tp_list = list(getattr(node, "type_params", ()) or ())
+        if not tp_list:
+            return False
+        tp_map: Dict[str, str] = {}
+        for tp in tp_list:
+            tp_name = getattr(tp, "name", None)
+            if isinstance(tp_name, str):
+                canon = f"__pdh_tp_{self._tp_counter}__"
+                self._tp_counter += 1
+                tp_map[tp_name] = canon
+                setattr(tp, "name", canon)
+        self._stack.append(_CanonicalScopeFrame(mapping=tp_map))
+        for tp in tp_list:
+            for attr in ("bound", "default_value"):
+                sub = getattr(tp, attr, None)
+                if isinstance(sub, ast.AST):
+                    setattr(tp, attr, self.visit(sub))
+        return True
+
+    def _visit_func_def(
+        self, node: Union[ast.FunctionDef, ast.AsyncFunctionDef]
+    ) -> ast.AST:
+        node.decorator_list = [self.visit(d) for d in node.decorator_list]
+        node.args.defaults = [self.visit(d) for d in node.args.defaults]
+        node.args.kw_defaults = [
+            self.visit(d) if d is not None else None for d in node.args.kw_defaults
+        ]
+        node.name = self._resolve_name(node.name)
+        pushed_tp = self._push_type_params(node)
+        try:
+            all_args = (
+                list(getattr(node.args, "posonlyargs", ()))
+                + list(node.args.args)
+                + ([node.args.vararg] if node.args.vararg else [])
+                + list(node.args.kwonlyargs)
+                + ([node.args.kwarg] if node.args.kwarg else [])
+            )
+            for arg in all_args:
+                if arg.annotation is not None:
+                    arg.annotation = self.visit(arg.annotation)
+            if node.returns is not None:
+                node.returns = self.visit(node.returns)
+
+            p_map = self._bind_arg_list(node.args)
+            direct = _collect_scope_direct_bindings(
+                node.body,
+                iter_header_nodes=iter_nested_scope_header_nodes,
+                extract_comp_walrus=_extract_comprehension_walrus_names,
+            )
+            direct_imps = _collect_direct_import_names(node.body)
+            fn_mapping = dict(p_map)
+            for imp_n in direct_imps:
+                if imp_n not in fn_mapping:
+                    fn_mapping[imp_n] = imp_n
+            fn_locals = (
+                set(direct.locals)
+                - set(fn_mapping.keys())
+                - set(direct.globals)
+                - set(direct.nonlocals)
+            )
+            self._stack.append(
+                _CanonicalScopeFrame(
+                    mapping=fn_mapping,
+                    local_binds=fn_locals,
+                    globals_=set(direct.globals),
+                    nonlocals=set(direct.nonlocals),
+                )
+            )
+            try:
+                node.body = [self.visit(s) for s in node.body]
+            finally:
+                self._stack.pop()
+        finally:
+            if pushed_tp:
+                self._stack.pop()
+        return node
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        return self._visit_func_def(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AST:
+        return self._visit_func_def(node)
+
+    def visit_Lambda(self, node: ast.Lambda) -> ast.AST:
+        node.args.defaults = [self.visit(d) for d in node.args.defaults]
+        node.args.kw_defaults = [
+            self.visit(d) if d is not None else None for d in node.args.kw_defaults
+        ]
+        p_map = self._bind_arg_list(node.args)
+        self._stack.append(_CanonicalScopeFrame(mapping=p_map))
+        try:
+            node.body = self.visit(node.body)
+        finally:
+            self._stack.pop()
+        return node
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
+        node.decorator_list = [self.visit(d) for d in node.decorator_list]
+        node.name = self._resolve_name(node.name)
+        pushed_tp = self._push_type_params(node)
+        try:
+            node.bases = [self.visit(b) for b in node.bases]
+            node.keywords = [self.visit(k) for k in node.keywords]
+            direct = _collect_scope_direct_bindings(
+                node.body,
+                iter_header_nodes=iter_nested_scope_header_nodes,
+                extract_comp_walrus=_extract_comprehension_walrus_names,
+            )
+            cls_locals = (
+                set(direct.locals) - set(direct.globals) - set(direct.nonlocals)
+            )
+            self._stack.append(
+                _CanonicalScopeFrame(
+                    local_binds=cls_locals,
+                    globals_=set(direct.globals),
+                    nonlocals=set(direct.nonlocals),
+                    is_class=True,
+                )
+            )
+            try:
+                node.body = [self.visit(s) for s in node.body]
+            finally:
+                self._stack.pop()
+        finally:
+            if pushed_tp:
+                self._stack.pop()
+        return node
+
+    def _visit_comp(
+        self,
+        node: ast.AST,
+        generators: List[ast.comprehension],
+        elt_attrs: Tuple[str, ...],
+    ) -> ast.AST:
+        if generators:
+            generators[0].iter = self.visit(generators[0].iter)
+        comp_binds: Set[str] = set()
+        for gen in generators:
+            for leaf in _iter_target_leaves(gen.target):
+                if isinstance(leaf, ast.Name) and isinstance(leaf.ctx, ast.Store):
+                    comp_binds.add(leaf.id)
+        self._stack.append(_CanonicalScopeFrame(local_binds=comp_binds, is_comp=True))
+        try:
+            for idx, gen in enumerate(generators):
+                if idx > 0:
+                    gen.iter = self.visit(gen.iter)
+                gen.target = self.visit(gen.target)
+                gen.ifs = [self.visit(c) for c in gen.ifs]
+            for attr in elt_attrs:
+                setattr(node, attr, self.visit(getattr(node, attr)))
+        finally:
+            self._stack.pop()
+        return node
+
+    def visit_ListComp(self, node: ast.ListComp) -> ast.AST:
+        return self._visit_comp(node, node.generators, ("elt",))
+
+    def visit_SetComp(self, node: ast.SetComp) -> ast.AST:
+        return self._visit_comp(node, node.generators, ("elt",))
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> ast.AST:
+        return self._visit_comp(node, node.generators, ("elt",))
+
+    def visit_DictComp(self, node: ast.DictComp) -> ast.AST:
+        return self._visit_comp(node, node.generators, ("key", "value"))
+
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> ast.AST:
+        node.value = self.visit(node.value)
+        if isinstance(node.target, ast.Name):
+            node.target.id = self._resolve_name(node.target.id, skip_comp=True)
+        else:
+            node.target = self.visit(node.target)
+        return node
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> ast.AST:
+        if node.type is not None:
+            node.type = self.visit(node.type)
+        if isinstance(node.name, str):
+            node.name = self._resolve_name(node.name)
+        node.body = [self.visit(s) for s in node.body]
+        return node
+
+    def visit_Nonlocal(self, node: ast.Nonlocal) -> ast.AST:
+        node.names = [self._resolve_name(n, skip_top_n=1) for n in node.names]
+        return node
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        node.id = self._resolve_name(node.id)
+        return node
+
+    def generic_visit(self, node: ast.AST) -> ast.AST:
+        if is_match_as_node(node) or is_match_star_node(node):
+            pat_name = getattr(node, "name", None)
+            if isinstance(pat_name, str):
+                setattr(node, "name", self._resolve_name(pat_name))
+        elif is_match_mapping_node(node):
+            rest_name = getattr(node, "rest", None)
+            if isinstance(rest_name, str):
+                setattr(node, "rest", self._resolve_name(rest_name))
+        return super().generic_visit(node)
+
+
 def _canonical_stmts_dump(
     stmts: Sequence[ast.stmt],
     input_remap: Dict[str, str],
@@ -630,39 +991,34 @@ def _canonical_stmts_dump(
 ) -> str:
     """Returns a canonical AST dump with inputs remapped and non-input locals alpha-normalized."""
     copied = copy.deepcopy(list(stmts))
-    local_binds: Set[str] = set()
-    for stmt in copied:
-        for node in ast.walk(stmt):
-            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-                if node.id not in input_names:
-                    local_binds.add(node.id)
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                if node.name not in input_names:
-                    local_binds.add(node.name)
-            elif isinstance(node, ast.ExceptHandler) and isinstance(node.name, str):
-                if node.name not in input_names:
-                    local_binds.add(node.name)
-    local_canon: Dict[str, str] = {}
-
-    def _canon_local(name: str) -> str:
-        if name not in local_canon:
-            local_canon[name] = f"__pdh_loc_{len(local_canon)}__"
-        return local_canon[name]
-
-    for stmt in copied:
-        for node in ast.walk(stmt):
-            if isinstance(node, ast.Name):
-                if node.id in input_remap:
-                    node.id = input_remap[node.id]
-                elif node.id in local_binds:
-                    node.id = _canon_local(node.id)
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                if node.name in local_binds:
-                    node.name = _canon_local(node.name)
-            elif isinstance(node, ast.ExceptHandler) and isinstance(node.name, str):
-                if node.name in local_binds:
-                    node.name = _canon_local(node.name)
-    return ast.dump(ast.Module(body=copied, type_ignores=[]), include_attributes=False)
+    direct = _collect_scope_direct_bindings(
+        copied,
+        iter_header_nodes=iter_nested_scope_header_nodes,
+        extract_comp_walrus=_extract_comprehension_walrus_names,
+    )
+    direct_imps = _collect_direct_import_names(copied)
+    top_mapping: Dict[str, str] = {n: input_remap.get(n, n) for n in input_names}
+    for k, v in input_remap.items():
+        top_mapping[k] = v
+    for imp_n in direct_imps:
+        if imp_n not in top_mapping:
+            top_mapping[imp_n] = imp_n
+    top_locals = (
+        set(direct.locals)
+        - set(top_mapping.keys())
+        - set(direct.globals)
+        - set(direct.nonlocals)
+    )
+    transformer = _CanonicalRenameTransformer(
+        _CanonicalScopeFrame(
+            mapping=top_mapping,
+            local_binds=top_locals,
+            globals_=set(direct.globals),
+            nonlocals=set(direct.nonlocals),
+        )
+    )
+    normalized = [transformer.visit(stmt) for stmt in copied]
+    return ast.dump(ast.Module(body=normalized, type_ignores=[]), include_attributes=False)
 
 
 def _resolve_pair_input_mapping(
@@ -696,14 +1052,16 @@ def _resolve_pair_input_mapping(
     raw2 = list(lines2) if lines2 is not None else _extract_unit_token_lines_with_state(u2, repo_root=repo_root).lines
     if not raw1 or not raw2:
         return None
-    if u1.get("kind") in ("comprehension", "complex_expr"):
-        body1 = _strip_stmt_target_lines(raw1)
-    else:
-        body1 = _extract_unit_body_lines(u1, raw1)
-    if u2.get("kind") in ("comprehension", "complex_expr"):
-        body2 = _strip_stmt_target_lines(raw2)
-    else:
-        body2 = _extract_unit_body_lines(u2, raw2)
+    body1 = (
+        _strip_stmt_target_lines(raw1)
+        if u1.get("kind") in ("comprehension", "complex_expr")
+        else raw1
+    )
+    body2 = (
+        _strip_stmt_target_lines(raw2)
+        if u2.get("kind") in ("comprehension", "complex_expr")
+        else raw2
+    )
     stmts1 = _parse_dedented_stmts("\n".join(body1))
     stmts2 = _parse_dedented_stmts("\n".join(body2))
     if not stmts1 or not stmts2:
@@ -1231,6 +1589,7 @@ def _normalize_synthesis_body_lines(
     step: Optional[str],
     preserve_pragmas: bool,
     all_pragmas: Sequence[Dict[str, Any]],
+    is_subroutine: bool = True,
 ) -> Optional[Tuple[List[str], List[str]]]:
     """Dedents body lines, prepends global/conditional guards, and adds return statements."""
     lines = [
@@ -1242,9 +1601,10 @@ def _normalize_synthesis_body_lines(
         g_vars = sorted(set(scope["globals"]))
         if not any(ln.strip().startswith("global ") for ln in lines):
             prefix_stmts.append(f"global {', '.join(g_vars)}")
-    for out_var in helper_outputs:
-        if out_var in conditional_outs and out_var not in inputs:
-            prefix_stmts.append(f"{out_var} = None")
+    if is_subroutine:
+        for out_var in helper_outputs:
+            if out_var in conditional_outs and out_var not in inputs:
+                prefix_stmts.append(f"{out_var} = None")
     if prefix_stmts:
         lines = prefix_stmts + lines
 
@@ -1299,7 +1659,8 @@ def _normalize_synthesis_body_lines(
                 lines = _attach_pragmas(lines, all_pragmas)
         final_outputs = []
     elif (
-        not has_trailing_return
+        is_subroutine
+        and not has_trailing_return
         and final_outputs
         and not (bool(scope.get("has_yield")) and is_async)
     ):
@@ -1535,7 +1896,7 @@ def synthesize_shared_helper_code(
         type_merge_strategy=type_merge_strategy,
         inputs2=binding.inputs2 if len(binding.inputs2) == len(binding.inputs) else None,
         receiver_param=rec_param,
-        positional_target_map=prep.is_expr_unit or binding.positional_input_map,
+        positional_target_map=binding.positional_input_map,
     )
     resolved_ret = _merge_types(
         scopes.scope1.get("return_type"),
@@ -1563,6 +1924,15 @@ def synthesize_shared_helper_code(
     )
     params_str = ", ".join(params) if params else "*args: Any, **kwargs: Any"
 
+    has_explicit_outputs = bool(
+        outputs is not None
+        or outputs2 is not None
+        or resolve_unit_declared_outputs(prep.u1) is not None
+        or resolve_unit_declared_outputs(prep.u2) is not None
+    )
+    should_synthesize_return = scopes.is_sub or (
+        has_explicit_outputs and not bool(scopes.scope.get("has_return"))
+    )
     body_result = _normalize_synthesis_body_lines(
         prep.common_lines,
         scope=scopes.scope,
@@ -1575,6 +1945,7 @@ def synthesize_shared_helper_code(
         step=step,
         preserve_pragmas=preserve_pragmas,
         all_pragmas=prep.pragmas1 + prep.pragmas2,
+        is_subroutine=should_synthesize_return,
     )
     if body_result is None:
         return ""

@@ -214,7 +214,7 @@ from pydoppelgangerhunt import (
 - **`refactor_module_units(source_text, replacements, lines=None, line_char_offsets=None, line_byte_offsets=None, dry_run=False, tier1=True, tier2=True, strict=True)`**: Applies multiple non-overlapping unit replacements in strict **reverse source order** (descending byte offsets) using single-pass buffer slicing, guaranteeing that downstream text expansions or contractions never invalidate upstream coordinates.
 - **`validate_module_unit_replacements(source_text, replacements, lines=None, line_char_offsets=None, line_byte_offsets=None, tier1=True, tier2=True, strict=True)`**: Non-mutating validation helper that verifies candidate replacements for collisions across Tier 1 (AST coordinate overlap) and Tier 2 (physical byte interval sweep) without modifying or allocating new source string buffers.
 - **`heuristic_ctx_manager_session(*, warn=None)`**: Context manager that isolates unproven context-manager heuristic diagnostics to the active `contextvars` execution context (propagating to worker threads via `contextvars.copy_context().run` without cross-session leakage) and emits a single consolidated summary on exit (`warn=None` defaults to `True` on outermost sessions and inherits the enclosing session's `warn` setting when nested; an explicit nested `warn=True` session with findings merges into and escalates an enclosing `warn=False` session's summary to `WARNING`).
-- **`generate_refactoring_patch(candidate_pairs, repo_root=..., replace_clones=..., ...)`**:
+- **`generate_refactoring_patch(clones, repo_root=..., replace_clones=..., ...)`**:
   Synthesizes a multi-file unified diff (`git apply` compatible) with dependency cycle detection
   and per-pair transactional snapshot rollback. For generator subroutines (within function or
   method definitions; module-level yields are a syntax error in Python), downstream variable
@@ -273,9 +273,10 @@ callback tables or event loops, strict mode treats these captured names as live 
 escaping callbacks across lexical scopes.
 
 - **Memoization, `AnalysisSession`, & Cache Invalidation**: Process-global memoization is
-  restricted strictly to immutable SHA-256 source-text caches (`_parsed_tree_cache` and
-  `_downstream_reads_cache`, keyed by full 256-bit source digests, unit line/column coordinates,
-  candidate outputs, closure strictness, and enclosing unit inputs). All AST-keyed derived maps
+  restricted strictly to two immutable SHA-256 source-text caches: a parsed-AST cache keyed by
+  full 256-bit source digest and character length, and a downstream-read liveness cache keyed by
+  full 256-bit source digest, unit line/column coordinates, candidate outputs, closure strictness,
+  non-suppressing context-manager allowlist, and enclosing unit inputs. All AST-keyed derived maps
   (parent maps, statement line indexes, closure/loop/try-with/cell-info tables, and registered
   tree source lines) live strictly inside a run-scoped `AnalysisSession` bound via
   `contextvars.ContextVar` (publicly exported as `AnalysisSession` and `analysis_session()` from
@@ -304,7 +305,7 @@ escaping callbacks across lexical scopes.
   `synthesize_shared_helper_code`, and `synthesize_refactoring_suggestion`) raise `ValueError`, whereas passing an unrecognized string to the
   `closure_strictness=` keyword parameter (in `resolve_closure_strictness_mode()`,
   `generate_refactoring_patch()`, `synthesize_shared_helper_code()`, etc.) logs a deduplicated
-  warning and falls back monotonically to `max(unit_mode, entrypoint_default)` (`combine_closure_strictness`), so an unrecognized caller override never weakens the entrypoint default:
+  warning and falls back monotonically to `max(unit_mode, entrypoint_default)` (`config.combine_closure_strictness`), so an unrecognized caller override never weakens the entrypoint default:
   - `strict` (default for reporting, `--suggest`, and `--html`): **Heuristic context-manager safety mode** with conservative closure-cell
     analysis. Treats pre-unit closures capturing candidate outputs as live escaping callbacks and
     enforces all closure-cell hazard checks. For `with` / `async with` blocks, calls to standard

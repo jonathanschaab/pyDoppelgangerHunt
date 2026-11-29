@@ -620,3 +620,30 @@ def test_tree_containment_ephemeral_weakset_and_span_index_hardening() -> None:
     # Top-level use-before-declaration detected even when mod_tree is None
     bad_stmts = ast.parse("x = 1\nglobal x\n").body
     assert _has_invalid_lexical_scope_declarations(bad_stmts, mod_tree=None) is True
+
+
+def test_fn_scope_context_uses_module_parent_map_after_isolated_child_cache() -> None:
+    """Verifies _get_fn_scope_context borrows mod_tree parent_map even if child scope was cached alone first."""
+    from pydoppelgangerhunt.fixer._df_cache import analysis_session  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer._df_scope_ctx import (  # pylint: disable=import-outside-toplevel,protected-access
+        _get_fn_scope_context,
+    )
+
+    mod = ast.parse("res = sum(x for x in items)\n")
+    genexp = next(n for n in ast.walk(mod) if isinstance(n, ast.GeneratorExp))
+    with analysis_session():
+        ctx_isolated = _get_fn_scope_context(genexp)
+        assert ctx_isolated.parent_map.get(genexp) is None
+        ctx_with_mod = _get_fn_scope_context(genexp, mod_tree=mod)
+        assert isinstance(ctx_with_mod.parent_map.get(genexp), ast.Call)
+
+
+def test_has_unresolved_span_bounds_detects_multiline_semicolon_stmt_at_u_end() -> None:
+    """Verifies _has_unresolved_span_bounds detects a multi-line statement starting on u_end after a semicolon."""
+    from pydoppelgangerhunt.fixer._df_span_index import (  # pylint: disable=import-outside-toplevel,protected-access
+        _has_unresolved_span_bounds,
+    )
+
+    src = "def outer():\n    f = 1\n    f; a = (\n        f,\n        2,\n    )\n"
+    fn = ast.parse(src).body[0]
+    assert _has_unresolved_span_bounds(fn, 2, 3, None, None) is True

@@ -81,8 +81,8 @@ def _normalize_receiver_attr_name(
     attr: str,
     receiver_param: Optional[str] = None,
 ) -> str:
-    """Normalizes receiver attribute prefix (e.g. 'self.x', 'this.x', 'cls.x') to canonical '<rec>.x'."""
-    pfxs = ["self.", "cls."]
+    """Normalizes receiver attribute prefix (e.g. 'self.x', 'this.x', 'cls.x', 'klass.x') to canonical '<rec>.x'."""
+    pfxs = ["self.", "cls.", "this.", "klass."]
     if receiver_param:
         pfxs.append(f"{receiver_param}.")
     for pfx in pfxs:
@@ -234,8 +234,6 @@ class _ScopeVisitor(ast.NodeVisitor):
         if arg_node is None:
             return
         self._check_mangled_ident(arg_node.arg)
-        if arg_node.arg in BUILTIN_NAMES:
-            return
         arg_name = arg_node.arg
         if arg_name not in self.params:
             self.params.append(arg_name)
@@ -318,8 +316,7 @@ class _ScopeVisitor(ast.NodeVisitor):
             self.deleted_names.discard(name)
         if is_active_nonlocal:
             if (
-                name not in BUILTIN_NAMES
-                and name not in self.stores
+                name not in self.stores
                 and name not in self._unit_top_stored_locals
             ):
                 self.stores.append(name)
@@ -332,7 +329,7 @@ class _ScopeVisitor(ast.NodeVisitor):
                 and not (comp_depth > 0 and target_frame.is_class)
             ):
                 target_frame.names.add(name)
-        elif name not in BUILTIN_NAMES and name not in self.stores:
+        elif name not in self.stores:
             self.stores.append(name)
 
     def _process_func(self, node: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> None:
@@ -358,6 +355,8 @@ class _ScopeVisitor(ast.NodeVisitor):
             return
 
         tp_names = _extract_type_param_names(node)
+        for tp_name in tp_names:
+            self._check_mangled_ident(tp_name)
         is_top = (
             len(self._scope_stack) == 0
             and not self.is_subroutine
@@ -409,6 +408,7 @@ class _ScopeVisitor(ast.NodeVisitor):
                     + ([node.args.vararg] if node.args.vararg else [])
                     + ([node.args.kwarg] if node.args.kwarg else [])
                 ):
+                    self._check_mangled_ident(arg.arg)
                     if arg.annotation is not None:
                         self.visit(arg.annotation)
                 if node.returns is not None:
@@ -446,6 +446,8 @@ class _ScopeVisitor(ast.NodeVisitor):
         for kw_default in node.args.kw_defaults:
             if kw_default is not None:
                 self.visit(kw_default)
+        for arg_name in self._extract_arg_names(node.args):
+            self._check_mangled_ident(arg_name)
         created_outer = False
         if not self._scope_stack:
             self._scope_stack.append(_ScopeFrame(names=set(self.unit_top_locals)))
@@ -486,6 +488,8 @@ class _ScopeVisitor(ast.NodeVisitor):
         for dec in node.decorator_list:
             self.visit(dec)
         tp_names = _extract_type_param_names(node)
+        for tp_name in tp_names:
+            self._check_mangled_ident(tp_name)
         if tp_names:
             self._type_param_scopes.append(tp_names)
         try:
@@ -494,6 +498,7 @@ class _ScopeVisitor(ast.NodeVisitor):
             for base in node.bases:
                 self.visit(base)
             for keyword in node.keywords:
+                self._check_mangled_ident(keyword.arg)
                 self.visit(keyword)
             self._check_mangled_ident(node.name)
             self._record_store_name(node.name)
@@ -533,6 +538,8 @@ class _ScopeVisitor(ast.NodeVisitor):
                 self.type_aliases.add(alias_name)
             self._record_store_name(alias_name)
         tp_names = _extract_type_param_names(node)
+        for tp_name in tp_names:
+            self._check_mangled_ident(tp_name)
         if tp_names:
             self._type_param_scopes.append(tp_names)
         created_outer = False
@@ -610,7 +617,7 @@ class _ScopeVisitor(ast.NodeVisitor):
         is_inner = self._is_inner_bound(name) or any(
             name in s for s in self._type_param_scopes
         )
-        if not is_inner and name not in BUILTIN_NAMES:
+        if not is_inner:
             if name not in self.loads:
                 self.loads.append(name)
             if (

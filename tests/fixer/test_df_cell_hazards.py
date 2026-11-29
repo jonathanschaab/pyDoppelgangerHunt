@@ -3048,3 +3048,459 @@ def test_pedantic_closure_cell_and_carrier_soundness_cases(
     )
     assert sc["is_control_flow_safe"] is False, sc
     assert "severed_closure_cell" in sc["control_flow_hazards"], sc
+
+
+@pytest.mark.parametrize(
+    ("src", "start_marker", "end_marker", "kind", "expect_safe", "expected_reason"),
+    [
+        pytest.param(
+            (
+                "def outer():\n"
+                "    x = 1\n"
+                "    holder = []\n"
+                "    def cb():\n"
+                "        return x\n"
+                "    def middle():\n"
+                "        tmp = holder\n"
+                "        tmp.append(cb)\n"
+                "        def inner():\n"
+                "            nonlocal x\n"
+                "            tmp = 0\n"
+                "            x = 2\n"
+                "            res = holder[0]()\n"
+                "            return res\n"
+                "        return inner()\n"
+                "    return middle()\n"
+            ),
+            "x = 2",
+            "res = holder[0]()",
+            "basic_block",
+            False,
+            "cell_severing",
+            id="cross_level_shadowed_alias_propagates_outer_closure",
+        ),
+        pytest.param(
+            (
+                "def outer():\n"
+                "    x = 1\n"
+                "    def cb():\n"
+                "        return x\n"
+                "    box = []\n"
+                "    _ = [box.append(f) for f in [cb]]\n"
+                "    x = 2\n"
+                "    res = box[0]()\n"
+                "    return res\n"
+            ),
+            "x = 2",
+            "res = box[0]()",
+            "basic_block",
+            False,
+            "cell_severing",
+            id="comprehension_iter_var_container_mutation_tracked",
+        ),
+        pytest.param(
+            (
+                "def outer():\n"
+                "    v = 1\n"
+                "    def cb():\n"
+                "        return v\n"
+                "    def factory(fn=cb):\n"
+                "        return fn\n"
+                "    f = factory()\n"
+                "    v = 2\n"
+                "    res = f()\n"
+                "    return res\n"
+            ),
+            "v = 2",
+            "res = f()",
+            "basic_block",
+            False,
+            "cell_severing",
+            id="factory_default_argument_closure_tracked",
+        ),
+        pytest.param(
+            (
+                "def outer():\n"
+                "    x = 1\n"
+                "    def cb():\n"
+                "        return x\n"
+                "    class Holder:\n"
+                "        def __init__(self, fn):\n"
+                "            self.fn = fn\n"
+                "        def run(self):\n"
+                "            nonlocal x\n"
+                "            x = 2\n"
+                "            res = self.fn()\n"
+                "            return res\n"
+                "    h = Holder(cb)\n"
+                "    return h.run()\n"
+            ),
+            "x = 2",
+            "res = self.fn()",
+            "basic_block",
+            False,
+            "cell_severing",
+            id="constructor_injected_closure_propagated_to_method",
+        ),
+        pytest.param(
+            (
+                "def outer():\n"
+                "    x = 1\n"
+                "    def cb():\n"
+                "        return x\n"
+                "    class Holder:\n"
+                "        def __init__(self):\n"
+                "            self.buckets = [[]]\n"
+                "        def attach(self):\n"
+                "            for _, b in enumerate(self.buckets):\n"
+                "                b.append(cb)\n"
+                "        def run(self):\n"
+                "            nonlocal x\n"
+                "            x = 2\n"
+                "            res = self.buckets[0][0]()\n"
+                "            return res\n"
+                "    h = Holder()\n"
+                "    h.attach()\n"
+                "    return h.run()\n"
+            ),
+            "x = 2",
+            "res = self.buckets[0][0]()",
+            "basic_block",
+            False,
+            "cell_severing",
+            id="enumerate_receiver_alias_propagates_closure",
+        ),
+        pytest.param(
+            (
+                "def outer():\n"
+                "    class C:\n"
+                "        def m():\n"
+                "            def get_cls():\n"
+                "                return C\n"
+                "            return get_cls\n"
+                "        def trigger(x=m()):\n"
+                "            pass\n"
+                "    return C\n"
+            ),
+            "def get_cls():",
+            "return C",
+            "closure",
+            False,
+            "cell_severing",
+            id="class_method_default_calling_sibling_marks_class_unprebound",
+        ),
+        pytest.param(
+            (
+                "G = 1\n"
+                "def bump():\n"
+                "    global G\n"
+                "    G = 2\n"
+                "def outer():\n"
+                "    global G\n"
+                "    class C:\n"
+                "        def inner(self):\n"
+                "            a = G\n"
+                "            bump()\n"
+                "            b = G\n"
+                "            return a, b\n"
+                "    return C().inner()\n"
+            ),
+            "a = G",
+            "b = G",
+            "basic_block",
+            False,
+            "global_escape",
+            id="outer_global_preserved_across_enclosing_class_scope",
+        ),
+        pytest.param(
+            (
+                "def outer():\n"
+                "    x = 1\n"
+                "    class Holder:\n"
+                "        class Inner:\n"
+                "            def get_x(self):\n"
+                "                return x\n"
+                "        def run(self):\n"
+                "            nonlocal x\n"
+                "            x = 2\n"
+                "            res = self.Inner().get_x()\n"
+                "            return res\n"
+                "    return Holder().run()\n"
+            ),
+            "x = 2",
+            "res = self.Inner().get_x()",
+            "basic_block",
+            False,
+            "cell_severing",
+            id="nested_class_attribute_closure_tracked_on_receiver",
+        ),
+        pytest.param(
+            (
+                "def outer():\n"
+                "    x = 1\n"
+                "    def cb():\n"
+                "        return x\n"
+                "    def run(fn):\n"
+                "        nonlocal x\n"
+                "        x = 2\n"
+                "        res = fn()\n"
+                "        return res\n"
+                "    return run(cb)\n"
+            ),
+            "x = 2",
+            "res = fn()",
+            "basic_block",
+            False,
+            "cell_severing",
+            id="enclosing_call_argument_closure_propagated_to_callee_param",
+        ),
+        pytest.param(
+            (
+                "def outer():\n"
+                "    x = 1\n"
+                "    def cb():\n"
+                "        return x\n"
+                "    try:\n"
+                "        raise ValueError(cb)\n"
+                "    except ValueError as err:\n"
+                "        x = 2\n"
+                "        res = err.args[0]()\n"
+                "        return res\n"
+            ),
+            "x = 2",
+            "res = err.args[0]()",
+            "basic_block",
+            False,
+            "cell_severing",
+            id="exception_carried_closure_propagated_to_handler_alias",
+        ),
+        pytest.param(
+            (
+                "def outer():\n"
+                "    a: (x := 1)\n"
+                "    def get_x():\n"
+                "        return x\n"
+                "    return get_x\n"
+            ),
+            "def get_x():",
+            "return x",
+            "closure",
+            False,
+            "cell_severing",
+            id="function_local_annassign_annotation_walrus_not_prebound",
+        ),
+        pytest.param(
+            (
+                "def outer(box):\n"
+                "    x = 1\n"
+                "    def cb():\n"
+                "        return x\n"
+                "    setattr(*[box, 'f', cb])\n"
+                "    x = 2\n"
+                "    res = box.f()\n"
+                "    return res\n"
+            ),
+            "x = 2",
+            "res = box.f()",
+            "basic_block",
+            False,
+            "cell_severing",
+            id="single_starred_setattr_propagates_closure_carrier",
+        ),
+        pytest.param(
+            (
+                "G = 1\n"
+                "def outer(evil_str):\n"
+                "    global G\n"
+                "    a = G\n"
+                "    class C:\n"
+                "        __slots__ = (evil_str,)\n"
+                "    b = G\n"
+                "    return a, b, C\n"
+            ),
+            "a = G",
+            "b = G",
+            "compound_block",
+            False,
+            "global_escape",
+            id="non_literal_slots_rejected_in_global_reading_unit",
+        ),
+        pytest.param(
+            (
+                "G = 1\n"
+                "def outer():\n"
+                "    global G\n"
+                "    a = G\n"
+                "    class C:\n"
+                "        __slots__ = ('x',)\n"
+                "    b = G\n"
+                "    return a, b, C\n"
+            ),
+            "a = G",
+            "b = G",
+            "compound_block",
+            True,
+            "",
+            id="literal_str_slots_allowed_in_global_reading_unit",
+        ),
+    ],
+)
+def test_closure_cell_carriers_receivers_and_scope_invariants(
+    src: str,
+    start_marker: str,
+    end_marker: str,
+    kind: str,
+    expect_safe: bool,
+    expected_reason: str,
+) -> None:
+    """Verifies closure propagation across carriers, constructors, receivers, exceptions, annotations, and slots."""
+    lines = src.splitlines()
+    start_ln = next(i for i, ln in enumerate(lines, start=1) if start_marker in ln)
+    end_ln = next(i for i, ln in enumerate(lines, start=1) if end_marker in ln)
+    clear_dataflow_cache()
+    sc = inspect_single_unit_scope(
+        {
+            "start": start_ln,
+            "end": end_ln,
+            "kind": kind,
+            "source_text": src,
+            "closure_strictness": "pedantic",
+        },
+        tree=ast.parse(src),
+    )
+    assert sc["is_control_flow_safe"] is expect_safe, sc
+    if expected_reason:
+        assert "severed_closure_cell" in sc["control_flow_hazards"], sc
+        assert expected_reason in sc["closure_hazard_reasons"], sc
+
+
+@pytest.mark.parametrize(
+    ("src", "node_type", "pad_parens", "kind"),
+    [
+        pytest.param(
+            (
+                "def outer():\n"
+                "    x = 1\n"
+                "    def bump():\n"
+                "        nonlocal x\n"
+                "        x = 2\n"
+                "        return 10\n"
+                "    return [x + bump() for _ in range(2)]\n"
+            ),
+            ast.ListComp,
+            False,
+            "comprehension",
+            id="comprehension_reading_sibling_mutated_cell",
+        ),
+        pytest.param(
+            (
+                "def outer():\n"
+                "    x = 0\n"
+                "    out = []\n"
+                "    for _ in range(3):\n"
+                "        out.append((x := x + 1))\n"
+                "    return out\n"
+            ),
+            ast.NamedExpr,
+            True,
+            "complex_expr",
+            id="loop_carried_unreturned_walrus_self_read",
+        ),
+        pytest.param(
+            (
+                "def outer():\n"
+                "    x = 0\n"
+                "    out = []\n"
+                "    for _ in range(3):\n"
+                "        out.append(x)\n"
+                "        y = (x := 1)\n"
+                "    return out\n"
+            ),
+            ast.NamedExpr,
+            True,
+            "complex_expr",
+            id="loop_carried_unreturned_walrus_pre_span_read",
+        ),
+        pytest.param(
+            (
+                "def outer(flag):\n"
+                "    if flag:\n"
+                "        x = 1\n"
+                "    res = x if flag else None\n"
+                "    return res\n"
+            ),
+            ast.IfExp,
+            False,
+            "complex_expr",
+            id="conditional_expression_input_requires_definite_prebinding",
+        ),
+        pytest.param(
+            (
+                "def outer(a):\n"
+                "    x = 1\n"
+                "    def cb():\n"
+                "        return x\n"
+                "    _ = [(x := 2) for a[[x for x in [0]][0]] in [1]]\n"
+                "    return cb()\n"
+            ),
+            ast.ListComp,
+            False,
+            "comprehension",
+            id="comprehension_subscript_target_does_not_shadow_outer_walrus",
+        ),
+        pytest.param(
+            (
+                "def outer(it):\n"
+                "    fns = []\n"
+                "    while (x := next(it, 0)) and (fns.append(lambda: x) or True):\n"
+                "        pass\n"
+                "    return fns\n"
+            ),
+            ast.BoolOp,
+            True,
+            "complex_expr",
+            id="while_test_expression_observes_loop_carried_walrus_mutation",
+        ),
+    ],
+)
+def test_expression_unit_closure_cell_and_loop_invariants(
+    src: str,
+    node_type: type[ast.AST],
+    pad_parens: bool,
+    kind: str,
+) -> None:
+    """Verifies expression units check sibling mutations, loop-carried walruses, and conditional pre-binding."""
+    tree = ast.parse(src)
+    matches = [n for n in ast.walk(tree) if isinstance(n, node_type)]
+    target = matches[0] if node_type is ast.ListComp else matches[-1]
+    sc_col = getattr(target, "col_offset") - (1 if pad_parens else 0)
+    ec_col = getattr(target, "end_col_offset") + (1 if pad_parens else 0)
+    clear_dataflow_cache()
+    sc = inspect_single_unit_scope(
+        {
+            "start": getattr(target, "lineno"),
+            "end": getattr(target, "end_lineno"),
+            "start_col": sc_col,
+            "end_col": ec_col,
+            "kind": kind,
+            "source_text": src,
+            "closure_strictness": "pedantic",
+        },
+        tree=tree,
+    )
+    assert sc["is_control_flow_safe"] is False, sc
+    assert "severed_closure_cell" in sc["control_flow_hazards"], sc
+
+
+def test_dunder_builtins_import_from_not_exempted_as_stdlib_builtins() -> None:
+    """Verifies `from __builtins__ import ...` is treated as a local binding rather than stdlib `builtins`."""
+    from pydoppelgangerhunt.fixer._df_closures import _extract_single_node_local_names
+
+    mod_dunder = ast.parse("def f():\n    from __builtins__ import len\n    return len\n")
+    mod_stdlib = ast.parse("def f():\n    from builtins import len\n    return len\n")
+    assert "len" in _extract_single_node_local_names(
+        mod_dunder.body[0], ignore_stdlib_builtin_imports=True
+    )
+    assert "len" not in _extract_single_node_local_names(
+        mod_stdlib.body[0], ignore_stdlib_builtin_imports=True
+    )

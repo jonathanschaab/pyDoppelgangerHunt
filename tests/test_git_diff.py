@@ -1556,3 +1556,35 @@ def test_parse_git_diff_hunks_preserves_body_dashes_and_diff_range_map_case_fold
         assert drm.get_ranges_for_unit({"file": "src/foo.py"}, unit_basis="repo") == [(1, 10)]
     else:
         assert drm.get_ranges_for_unit({"file": "Src/Foo.py"}, unit_basis="repo") == [(1, 10)]
+
+
+def test_parse_git_diff_hunks_ignores_body_header_lookalikes_in_git_diff() -> None:
+    """Verifies active git diff hunks do not treat deleted '-- ' / added '++ ' lines as new file headers."""
+    from pydoppelgangerhunt.git_diff import parse_git_diff_hunks  # pylint: disable=import-outside-toplevel
+
+    diff_text = (
+        "diff --git a/real.py b/real.py\n"
+        "--- a/real.py\n"
+        "+++ b/real.py\n"
+        "@@ -10,1 +10,1 @@\n"
+        "--- foo\n"
+        "+++ bar\n"
+        "@@ -20,0 +20,3 @@\n"
+        "+x = 1\n"
+        "+y = 2\n"
+        "+z = 3\n"
+    )
+    hunks = parse_git_diff_hunks(diff_text, strip_prefix=True)
+    assert "bar" not in hunks
+    assert hunks == {"real.py": [(10, 10), (20, 22)]}
+
+
+def test_diff_range_map_case_folds_tagged_keys_on_lowercase_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies tagged DiffRangeMap keys match lowercase queries on case-folding platforms."""
+    from pydoppelgangerhunt.git_diff import DiffRangeMap  # pylint: disable=import-outside-toplevel
+
+    monkeypatch.setattr("os.name", "nt")
+    drm = DiffRangeMap({"repo:Pkg/Foo.py": [(1, 10)]})
+    assert drm.get_ranges_for_unit({"file": "pkg/foo.py"}, unit_basis="repo") == [(1, 10)]

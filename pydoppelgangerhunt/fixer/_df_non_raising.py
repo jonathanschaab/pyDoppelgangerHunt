@@ -16,7 +16,10 @@ from __future__ import annotations
 import ast
 from typing import (
     AbstractSet,
+    Dict,
+    FrozenSet,
     List,
+    Mapping,
     Optional,
     Sequence,
     Set,
@@ -422,6 +425,72 @@ def _non_raising_stmt_terminates(stmt: ast.AST, *, _depth: int = 0) -> bool:
     return False
 
 
+def _snapshot_non_raising_rhs_states(
+    value: Optional[ast.AST],
+    cur_safe: Set[str],
+    cur_bool: Set[str],
+    *,
+    strict_names: bool,
+    _depth: int = 0,
+) -> Dict[int, Tuple[FrozenSet[str], FrozenSet[str]]]:
+    """Evaluates value left-to-right, snapshotting per-element (safe, bool) states before later walruses."""
+    snapshots: Dict[int, Tuple[FrozenSet[str], FrozenSet[str]]] = {}
+    if value is None:
+        return snapshots
+    if _depth > _MAX_AST_RECURSION_DEPTH:
+        _apply_non_raising_expr_walrus_updates(
+            value, cur_safe, cur_bool, strict_names=strict_names, _depth=_depth + 1
+        )
+        snapshots[id(value)] = (frozenset(cur_safe), frozenset(cur_bool))
+        return snapshots
+    if isinstance(value, ast.NamedExpr):
+        val_snaps = _snapshot_non_raising_rhs_states(
+            value.value,
+            cur_safe,
+            cur_bool,
+            strict_names=strict_names,
+            _depth=_depth + 1,
+        )
+        snapshots.update(val_snaps)
+        val_snap = val_snaps.get(
+            id(value.value), (frozenset(cur_safe), frozenset(cur_bool))
+        )
+        if isinstance(value.target, ast.Name):
+            is_bool_safe = _is_non_raising_bool_expr(
+                value.value,
+                val_snap[0],
+                val_snap[1],
+                strict_names=strict_names,
+                _depth=_depth + 1,
+            )
+            cur_safe.add(value.target.id)
+            if is_bool_safe:
+                cur_bool.add(value.target.id)
+            else:
+                cur_bool.discard(value.target.id)
+        snapshots[id(value)] = val_snap
+        return snapshots
+    if isinstance(value, (ast.Tuple, ast.List)):
+        for elt in value.elts:
+            elt_inner = elt.value if isinstance(elt, ast.Starred) else elt
+            snapshots.update(
+                _snapshot_non_raising_rhs_states(
+                    elt_inner,
+                    cur_safe,
+                    cur_bool,
+                    strict_names=strict_names,
+                    _depth=_depth + 1,
+                )
+            )
+        snapshots[id(value)] = (frozenset(cur_safe), frozenset(cur_bool))
+        return snapshots
+    _apply_non_raising_expr_walrus_updates(
+        value, cur_safe, cur_bool, strict_names=strict_names, _depth=_depth + 1
+    )
+    snapshots[id(value)] = (frozenset(cur_safe), frozenset(cur_bool))
+    return snapshots
+
+
 def _collect_target_unpack_bool_flags(
     target: ast.AST,
     value: Optional[ast.AST],
@@ -429,6 +498,7 @@ def _collect_target_unpack_bool_flags(
     rhs_bool: AbstractSet[str],
     *,
     strict_names: bool,
+    rhs_snapshots: Optional[Mapping[int, Tuple[AbstractSet[str], AbstractSet[str]]]] = None,
     _depth: int = 0,
 ) -> List[Tuple[str, bool]]:
     """Collects left-to-right (target_name, is_bool_safe) pairs evaluated against RHS state."""
@@ -439,13 +509,18 @@ def _collect_target_unpack_bool_flags(
         while isinstance(curr_value, ast.NamedExpr):
             curr_value = curr_value.value
         if isinstance(curr_target, ast.Name):
+            elt_safe, elt_bool = (
+                rhs_snapshots.get(id(curr_value), (rhs_safe, rhs_bool))
+                if (rhs_snapshots is not None and curr_value is not None)
+                else (rhs_safe, rhs_bool)
+            )
             pairs.append(
                 (
                     curr_target.id,
                     _is_non_raising_bool_expr(
                         curr_value,
-                        rhs_safe,
-                        rhs_bool,
+                        elt_safe,
+                        elt_bool,
                         strict_names=strict_names,
                         _depth=_depth + 1,
                     ),
@@ -470,6 +545,7 @@ def _apply_target_unpack_safe_updates(
     cur_bool: Set[str],
     *,
     strict_names: bool,
+    rhs_snapshots: Optional[Mapping[int, Tuple[AbstractSet[str], AbstractSet[str]]]] = None,
     _depth: int = 0,
 ) -> None:
     """Updates cur_safe and cur_bool for an assignment target matched against value."""
@@ -479,6 +555,7 @@ def _apply_target_unpack_safe_updates(
         frozenset(cur_safe),
         frozenset(cur_bool),
         strict_names=strict_names,
+        rhs_snapshots=rhs_snapshots,
         _depth=_depth,
     ):
         cur_safe.add(t_name)
@@ -515,7 +592,7 @@ def _apply_non_raising_stmt_safe_updates(
             _depth=_depth + 1,
         )
     elif isinstance(b_stmt, ast.Assign):
-        _apply_non_raising_expr_walrus_updates(
+        rhs_snaps = _snapshot_non_raising_rhs_states(
             b_stmt.value,
             cur_safe,
             cur_bool,
@@ -531,6 +608,7 @@ def _apply_non_raising_stmt_safe_updates(
                 rhs_safe,
                 rhs_bool,
                 strict_names=strict_names,
+                rhs_snapshots=rhs_snaps,
                 _depth=_depth + 1,
             ):
                 cur_safe.add(t_name)
@@ -545,7 +623,7 @@ def _apply_non_raising_stmt_safe_updates(
         ann_walrus_names = ann_def | ann_cond
         cur_bool.difference_update(ann_walrus_names)
         if b_stmt.value is not None:
-            _apply_non_raising_expr_walrus_updates(
+            rhs_snaps = _snapshot_non_raising_rhs_states(
                 b_stmt.value,
                 cur_safe,
                 cur_bool,
@@ -558,6 +636,7 @@ def _apply_non_raising_stmt_safe_updates(
                 cur_safe,
                 cur_bool,
                 strict_names=strict_names,
+                rhs_snapshots=rhs_snaps,
                 _depth=_depth + 1,
             )
         elif not isinstance(b_stmt.target, ast.Name):

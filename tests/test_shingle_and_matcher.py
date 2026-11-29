@@ -2320,3 +2320,66 @@ def test_scan_target_conservative_candidate_pruning_accounts_for_deleted_baselin
         or ("b.py" in str(c[1].get("file")) and "a.py" in str(c[2].get("file")))
         for c in clones
     )
+
+
+def test_matcher_subclone_reverse_orientation_and_vectorless_lcs() -> None:
+    """Verifies suppress_subclones handles reversed same-file pairs and gapped LCS works without vectors."""
+    from pydoppelgangerhunt.matcher import (  # pylint: disable=import-outside-toplevel
+        _split_exemption_endpoint,
+        compute_pair_similarity,
+        merge_adjacent_clones,
+        suppress_subclones,
+    )
+
+    assert _split_exemption_endpoint("2026-01-01T12:00/mod.py:outer:inner") == (
+        "2026-01-01T12:00/mod.py",
+        "outer:inner",
+    )
+    assert (
+        compute_pair_similarity(
+            {"tokens": ["a", "b", "c", "d"]},
+            {"tokens": ["a", "b", "c", "d"]},
+            gapped_tolerance=True,
+            threshold=0.5,
+        )
+        == 1.0
+    )
+
+    parent = (
+        0.95,
+        {"file": "m.py", "start": 1, "end": 20, "name": "p1"},
+        {"file": "m.py", "start": 30, "end": 50, "name": "p2"},
+    )
+    child_reversed = (
+        0.95,
+        {"file": "m.py", "start": 35, "end": 45, "name": "c2"},
+        {"file": "m.py", "start": 5, "end": 15, "name": "c1"},
+    )
+    kept = suppress_subclones([parent, child_reversed])
+    assert len(kept) == 1
+
+    u1_a = {"file": "a.py", "start": 1, "end": 3, "name": "f:1", "tokens": ["A", "B"], "structural_hash": "old1"}
+    u1_b = {"file": "a.py", "start": 4, "end": 6, "name": "f:2", "tokens": ["C", "D"], "structural_hash": "old2"}
+    u2_a = {"file": "b.py", "start": 1, "end": 3, "name": "g:1", "tokens": ["A", "B"], "structural_hash": "old1"}
+    u2_b = {"file": "b.py", "start": 4, "end": 6, "name": "g:2", "tokens": ["C", "D"], "structural_hash": "old2"}
+    merged = merge_adjacent_clones([(1.0, u1_a, u2_a), (1.0, u1_b, u2_b)], line_tolerance=1)
+    assert len(merged) == 1
+    assert merged[0][1]["structural_hash"] != "old1"
+
+
+def test_scan_target_detects_disjoint_same_line_comprehensions(tmp_path: Path) -> None:
+    """Verifies disjoint comprehensions on the same line are not dropped as overlapping."""
+    src = tmp_path / "same_line.py"
+    src.write_text(
+        "def run(a, b):\n"
+        "    return ([x * 2 + 1 for x in a if x > 0], [y * 2 + 1 for y in b if y > 0])\n",
+        encoding="utf-8",
+    )
+    clones = scan_target(
+        str(tmp_path),
+        comprehensions=True,
+        min_lines=1,
+        min_tokens=5,
+        threshold=0.90,
+    )
+    assert len(clones) >= 1

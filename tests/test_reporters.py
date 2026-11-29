@@ -771,15 +771,14 @@ def test_extract_unit_source_code_notebook_with_literal_hash_in_filename(tmp_pat
     }
     nb_file.write_text(json.dumps(nb_content), encoding="utf-8")
 
-    # 1. Whole file without cell anchor does not misparse #cellular as an anchor
+    # 1. Unanchored notebook fails closed instead of leaking raw nbformat JSON lines
     unit_whole = {
         "file": "report#cellular.ipynb",
         "start": 1,
         "end": 2,
     }
     whole_lines = extract_unit_source_code(unit_whole, repo_root=str(tmp_path))
-    assert len(whole_lines) >= 1
-    assert "{" in "".join(whole_lines)  # reads notebook raw JSON lines without crashing
+    assert whole_lines == []
 
     # 2. File with valid cell anchor extracts code from that specific cell
     unit_cell1 = {
@@ -800,7 +799,7 @@ def test_extract_unit_source_code_notebook_with_literal_hash_in_filename(tmp_pat
     lines_cell2 = extract_unit_source_code(unit_cell2, repo_root=str(tmp_path))
     assert lines_cell2 == ["def run_cell_two():\n", "    return 2\n"]
 
-    # 3. Notebook file with literal #cellular in filename must not be treated as a cell anchor
+    # 3. Unanchored notebook with .ipynb# fragment in basename also fails closed without leaking JSON
     nb_cell_file = tmp_path / "report.ipynb#cellular.ipynb"
     nb_cell_file.write_text(json.dumps(nb_content), encoding="utf-8")
     unit_literal_cell = {
@@ -809,8 +808,7 @@ def test_extract_unit_source_code_notebook_with_literal_hash_in_filename(tmp_pat
         "end": 2,
     }
     literal_lines = extract_unit_source_code(unit_literal_cell, repo_root=str(tmp_path))
-    assert len(literal_lines) >= 1
-    assert "{" in "".join(literal_lines)
+    assert literal_lines == []
 
 
 def test_extract_unit_source_code_source_lines_is_sliced_flag_and_source_text() -> None:
@@ -2462,3 +2460,55 @@ def test_reporters_security_escaping_identifiers_medoid_and_pathlike(tmp_path: P
     sug = synthesize_refactoring_suggestion(u_a, u_b)
     assert "def _shared_stmts_2_4(" in sug, sug
     assert "skipped as structurally incompatible" not in sug, sug
+
+
+def test_sarif_uri_encoding_and_markdown_html_escaping() -> None:
+    """Verifies SARIF encodes URIs/omits %SRCROOT% on absolute paths and Markdown/HTML reports escape inputs."""
+    from pydoppelgangerhunt.reporters import (  # pylint: disable=import-outside-toplevel
+        _render_html_family_cards,
+        format_markdown_summary,
+        format_sarif_report,
+    )
+
+    u_nb = {
+        "file": "my dir/100% nb.ipynb#cell_1",
+        "start": 1,
+        "end": 1,
+        "start_col": 10,
+        "end_col": 4,
+        "name": "calc",
+    }
+    u_abs = {
+        "file": "/abs/path/mod.py",
+        "start": 2,
+        "end": 5,
+        "name": "calc",
+    }
+    sarif = format_sarif_report([(0.95, u_nb, u_abs)], "repo", 0.9)
+    res = sarif["runs"][0]["results"][0]
+    loc0 = res["locations"][0]["physicalLocation"]
+    assert loc0["artifactLocation"]["uri"] == "my%20dir/100%25%20nb.ipynb"
+    assert loc0["region"]["startColumn"] == 11
+    assert "endColumn" not in loc0["region"]
+    loc1 = res["relatedLocations"][0]["physicalLocation"]
+    assert "uriBaseId" not in loc1["artifactLocation"]
+
+    md = format_markdown_summary(
+        stats={
+            "sloc": 10,
+            "dloc": 0,
+            "duplication_pct": 0.0,
+            "grade": "A|\nB",
+            "package_sloc": {"pkg|\nx": 10},
+            "package_dloc": {"pkg|\nx": 0},
+        },
+        target="pkg|\n<script>alert(1)</script>",
+    )
+    assert "<script>" not in md
+    assert "&lt;script&gt;" in md
+
+    html_cards = _render_html_family_cards(
+        [{"family_id": 1, "member_count": "<script>x</script>", "avg_similarity": 0.9, "members": []}],
+    )
+    assert "<script>x</script>" not in html_cards
+    assert "&lt;script&gt;x&lt;/script&gt;" in html_cards

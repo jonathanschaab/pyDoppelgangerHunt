@@ -77,13 +77,14 @@ class DiffRangeMap(Dict[str, List[Tuple[int, int]]]):
         if tagged_key in self:
             return self[tagged_key]
         tagged_folded = f"{unit_basis}:{canonical_path_key(f_norm, strip_anchor=True)}"
-        if tagged_folded != tagged_key:
-            for k, val in self.items():
-                if k.startswith(f"{unit_basis}:") and (
-                    f"{unit_basis}:{canonical_path_key(k[len(unit_basis) + 1:], strip_anchor=True)}"
-                    == tagged_folded
-                ):
-                    return val
+        prefix = f"{unit_basis}:"
+        prefix_len = len(prefix)
+        for k, val in self.items():
+            if k.startswith(prefix) and (
+                f"{prefix}{canonical_path_key(k[prefix_len:], strip_anchor=True)}"
+                == tagged_folded
+            ):
+                return val
 
         # 3. Direct un-tagged dict key lookup
         # Do not fall back to un-tagged dictionary keys if the requested coordinate
@@ -210,11 +211,13 @@ def parse_git_diff_hunks(
     last_source_file: Optional[str] = None
     old_rem = 0
     new_rem = 0
+    seen_diff_git = False
     lines = diff_text.splitlines()
     num_lines = len(lines)
 
     for idx, line in enumerate(lines):
         if line.startswith("diff --git "):
+            seen_diff_git = True
             current_file = None
             last_source_file = None
             old_rem = 0
@@ -222,7 +225,9 @@ def parse_git_diff_hunks(
             continue
         if old_rem > 0 or new_rem > 0:
             is_next_file_header = (
-                line.startswith("--- ")
+                not seen_diff_git
+                and not (old_rem == 1 and new_rem == 1)
+                and line.startswith("--- ")
                 and idx + 1 < num_lines
                 and lines[idx + 1].startswith("+++ ")
                 and (

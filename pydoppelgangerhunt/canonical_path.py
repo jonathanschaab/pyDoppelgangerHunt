@@ -133,6 +133,22 @@ def _resolve_relative_segments(rel: str) -> Optional[str]:
     return "/".join(resolved_segments)
 
 
+def _is_unc_prefix(path_posix: str) -> bool:
+    """Returns True for 2-slash UNC prefixes (//host...) and False for 3+-slash POSIX roots (///...)."""
+    return path_posix.startswith("//") and not path_posix.startswith("///")
+
+
+def _is_windows_drive_relative(path_posix: str) -> bool:
+    """Returns True for Windows drive-relative paths like 'C:foo.py' or 'D:'."""
+    return (
+        len(path_posix) >= 2
+        and path_posix[1] == ":"
+        and path_posix[0].isascii()
+        and path_posix[0].isalpha()
+        and (len(path_posix) == 2 or path_posix[2] != "/")
+    )
+
+
 def lexical_relative_to(
     path_posix: str,
     base_posix: str,
@@ -154,9 +170,11 @@ def lexical_relative_to(
     p_clean = path_posix.rstrip("/")
     b_clean = base_posix.rstrip("/")
 
-    # Handle filesystem root base ("/") as a special case
-    if base_posix and not base_posix.startswith("//") and set(base_posix) == {"/"}:
-        if not path_posix.startswith("/") or path_posix.startswith("//"):
+    # Handle slash-only bases ("/" / "///" POSIX root vs "//" UNC prefix)
+    if base_posix and set(base_posix) == {"/"}:
+        if _is_unc_prefix(base_posix):
+            return None
+        if not path_posix.startswith("/") or _is_unc_prefix(path_posix):
             return None
         if not p_clean:
             return ""
@@ -168,9 +186,9 @@ def lexical_relative_to(
         is_abs = p_clean.startswith("/") or (len(p_clean) >= 2 and p_clean[1] == ":")
         return None if is_abs else _resolve_relative_segments(p_clean)
 
-    if p_clean.startswith("/") != b_clean.startswith("/") or p_clean.startswith(
-        "//"
-    ) != b_clean.startswith("//"):
+    if p_clean.startswith("/") != b_clean.startswith("/") or _is_unc_prefix(
+        p_clean
+    ) != _is_unc_prefix(b_clean):
         return None
 
     p_segs = [seg for seg in p_clean.split("/") if seg]
@@ -381,7 +399,7 @@ class CanonicalPathResolver:
             return
         norm_target = normalize_lexical_posix(raw_str)
         norm_target_cmp = norm_target.lower() if self.case_fold else norm_target
-        target_has_anchor = "#" in norm_target_cmp
+        target_has_anchor = parse_notebook_cell_anchor(raw_str) is not None
 
         keys_to_remove: List[Tuple[str, str, bool]] = []
         for k in self._cache:
@@ -393,8 +411,14 @@ class CanonicalPathResolver:
                 k_norm = k_norm.lower()
             if k_norm == norm_target_cmp:
                 keys_to_remove.append(k)
-            elif not target_has_anchor and k_norm.split("#", 1)[0] == norm_target_cmp:
-                keys_to_remove.append(k)
+            elif not target_has_anchor:
+                k_parsed = parse_notebook_cell_anchor(k[0])
+                if k_parsed is not None:
+                    k_base = normalize_lexical_posix(k_parsed[0])
+                    if self.case_fold:
+                        k_base = k_base.lower()
+                    if k_base == norm_target_cmp:
+                        keys_to_remove.append(k)
 
         for k in keys_to_remove:
             self._cache.pop(k, None)
@@ -439,6 +463,16 @@ class CanonicalPathResolver:
         norm = normalize_lexical_posix(raw_str, strip_anchor=strip_anchor)
         if not norm:
             res = CanonicalPath(raw=raw_str, repo_relative="", target_relative="", absolute_lexical="")
+            self._cache_set(cache_key, res)
+            return res
+
+        if self.is_windows and _is_windows_drive_relative(norm):
+            res = CanonicalPath(
+                raw=raw_str,
+                repo_relative=None,
+                target_relative=None,
+                absolute_lexical=norm,
+            )
             self._cache_set(cache_key, res)
             return res
 
@@ -642,13 +676,17 @@ class CanonicalPathResolver:
                     r_cand = self.repo_path / p
                     if r_cand.is_file():
                         return r_cand
-                if self.repo_path is not None and self.target_path != self.repo_path and self.target_in_repo:
-                    curr = self.target_path.parent
+                if (
+                    self.repo_resolved is not None
+                    and self.target_resolved != self.repo_resolved
+                    and self.target_in_repo
+                ):
+                    curr = self.target_resolved.parent
                     while curr != curr.parent:
                         cand = curr / p
                         if cand.is_file():
                             return cand
-                        if curr == self.repo_path:
+                        if curr == self.repo_resolved:
                             break
                         curr = curr.parent
                 return None

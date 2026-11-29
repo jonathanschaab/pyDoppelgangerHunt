@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import sys
+from urllib.parse import quote as _url_quote
 from typing import (
     Any,
     Callable,
@@ -169,12 +170,12 @@ def generate_clone_diff(
 ) -> str:
     """Produces unified line diff between two cloned code blocks, with optional syntax coloring."""
     lines1 = (
-        extract_unit_source_code(u1, repo_root)
+        resolve_unit_source_buffer(u1, repo_root=repo_root).lines
         if isinstance(source_text1, _UnsetType)
         else _extract_unit_lines_for_report(u1, repo_root, source_text1, preloaded=True)
     )
     lines2 = (
-        extract_unit_source_code(u2, repo_root)
+        resolve_unit_source_buffer(u2, repo_root=repo_root).lines
         if isinstance(source_text2, _UnsetType)
         else _extract_unit_lines_for_report(u2, repo_root, source_text2, preloaded=True)
     )
@@ -812,6 +813,44 @@ def synthesize_refactoring_suggestion(
     )
 
 
+def _build_sarif_physical_location(
+    unit: Dict[str, Any], start_line: int, end_line: int
+) -> Dict[str, Any]:
+    """Builds a SARIF 2.1.0 physicalLocation with RFC 3986 URI encoding and validated region bounds."""
+    raw_uri = normalize_path_string(unit_file_str(unit), strip_anchor=True)
+    is_abs = raw_uri.startswith("/") or (
+        len(raw_uri) >= 3 and raw_uri[0].isalpha() and raw_uri[1] == ":" and raw_uri[2] == "/"
+    )
+    if is_abs:
+        try:
+            encoded_uri = Path(raw_uri).as_uri()
+        except ValueError:
+            encoded_uri = _url_quote(raw_uri, safe="/:")
+        artifact_loc: Dict[str, Any] = {"uri": encoded_uri}
+    else:
+        artifact_loc = {
+            "uri": _url_quote(raw_uri, safe="/"),
+            "uriBaseId": "%SRCROOT%",
+        }
+    region: Dict[str, Any] = {
+        "startLine": start_line,
+        "endLine": end_line,
+    }
+    sc = _safe_unit_coord(unit, "start_col")
+    ec = _safe_unit_coord(unit, "end_col")
+    if sc is not None:
+        sc_1 = max(1, sc + 1)
+        region["startColumn"] = sc_1
+        if ec is not None:
+            ec_1 = max(1, ec + 1)
+            if end_line > start_line or ec_1 >= sc_1:
+                region["endColumn"] = ec_1
+    return {
+        "artifactLocation": artifact_loc,
+        "region": region,
+    }
+
+
 def format_sarif_report(
     clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
     target: Union[str, os.PathLike[str]],
@@ -833,27 +872,6 @@ def format_sarif_report(
             f"is {sim:.1%} structurally identical to '{n2}' in {f2_norm}:{s2}-{e2} "
             f"(threshold >= {threshold:.0%})."
         )
-        r1: Dict[str, Any] = {
-            "startLine": s1,
-            "endLine": e1,
-        }
-        sc1 = _safe_unit_coord(u1, "start_col")
-        if sc1 is not None:
-            r1["startColumn"] = max(1, sc1 + 1)
-        ec1 = _safe_unit_coord(u1, "end_col")
-        if ec1 is not None:
-            r1["endColumn"] = max(1, ec1 + 1)
-
-        r2: Dict[str, Any] = {
-            "startLine": s2,
-            "endLine": e2,
-        }
-        sc2 = _safe_unit_coord(u2, "start_col")
-        if sc2 is not None:
-            r2["startColumn"] = max(1, sc2 + 1)
-        ec2 = _safe_unit_coord(u2, "end_col")
-        if ec2 is not None:
-            r2["endColumn"] = max(1, ec2 + 1)
 
         result_item: Dict[str, Any] = {
             "ruleId": rule_id,
@@ -862,26 +880,14 @@ def format_sarif_report(
             "message": {"text": message},
             "locations": [
                 {
-                    "physicalLocation": {
-                        "artifactLocation": {
-                            "uri": f1_norm,
-                            "uriBaseId": "%SRCROOT%",
-                        },
-                        "region": r1,
-                    }
+                    "physicalLocation": _build_sarif_physical_location(u1, s1, e1)
                 }
             ],
             "relatedLocations": [
                 {
                     "id": idx + 1,
                     "message": {"text": f"Clone twin: '{n2}' in {f2_norm}:{s2}-{e2}"},
-                    "physicalLocation": {
-                        "artifactLocation": {
-                            "uri": f2_norm,
-                            "uriBaseId": "%SRCROOT%",
-                        },
-                        "region": r2,
-                    },
+                    "physicalLocation": _build_sarif_physical_location(u2, s2, e2),
                 }
             ],
             "properties": {
@@ -997,11 +1003,22 @@ def format_json_report(
     return data
 
 
+def _sanitize_markdown_cell(value: Any) -> str:
+    """Flattens newlines and escapes table/HTML/backtick characters for Markdown summaries."""
+    text = str(value).replace("\r", " ").replace("\n", " ")
+    return (
+        text.replace("`", "'")
+        .replace("|", "\\|")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
 def format_markdown_summary(stats: Dict[str, Any], target: Union[str, os.PathLike[str]]) -> str:
     """Formats GitHub Step Summary Markdown report."""
-    clean_target = coerce_unit_file_str(target).replace("`", "'")
+    clean_target = _sanitize_markdown_cell(coerce_unit_file_str(target))
     dry_score = float(stats.get("dry_score", 100.0))
-    grade = str(stats.get("grade", "A+"))
+    grade = _sanitize_markdown_cell(stats.get("grade", "A+"))
     sloc = int(stats.get("sloc", 0))
     dloc = int(stats.get("dloc", 0))
     dup_pct = float(stats.get("duplication_pct", 0.0))
@@ -1028,7 +1045,7 @@ def format_markdown_summary(stats: Dict[str, Any], target: Union[str, os.PathLik
         md_lines.append("| Package / Directory | SLOC |")
         md_lines.append("| :--- | :--- |")
         for pkg, lines in sorted(stats["package_sloc"].items(), key=lambda x: x[1], reverse=True):
-            clean_pkg = str(pkg).replace("|", "\\|").replace("`", "'")
+            clean_pkg = _sanitize_markdown_cell(pkg)
             md_lines.append(f"| `{clean_pkg}` | {lines:,} |")
         md_lines.append("")
 
@@ -1367,10 +1384,11 @@ def _render_html_family_cards(families: Sequence[Dict[str, Any]]) -> str:
                 f"({html.escape(raw_m_name)}){medoid_tag}</li>"
             )
         fam_id = html.escape(str(fam.get("family_id", "")))
+        member_count_str = html.escape(str(fam.get("member_count", 0)))
         families_html.append(
             f"""
             <div class="family-card">
-                <h3>{fam_id} &mdash; {fam['member_count']} Members ({fam['avg_similarity']:.1%} avg sim{coherence_str})</h3>
+                <h3>{fam_id} &mdash; {member_count_str} Members ({fam['avg_similarity']:.1%} avg sim{coherence_str})</h3>
                 <ul>{"".join(members_li_parts)}</ul>
             </div>
             """

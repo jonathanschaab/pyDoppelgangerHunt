@@ -942,11 +942,11 @@ def test_notebook_source_code_and_matcher_path_robustness(tmp_path: Any) -> None
     assert lines_oob == []
 
 
-    # 2. format_sarif_report normalizes leading dot-slash while retaining cell anchors
+    # 2. format_sarif_report normalizes leading dot-slash and strips synthetic cell anchors from artifact URI
     u_dot_cell = {"file": "./notebook.ipynb#cell_1", "start": 1, "end": 3, "name": "calc"}
     sarif = format_sarif_report([(1.0, u_dot_cell, u_dot_cell)], "repo", 0.9)
     uri = sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
-    assert uri == "notebook.ipynb#cell_1"
+    assert uri == "notebook.ipynb"
 
     # 3. merge_adjacent_clones consolidates hits across dot-slash file representations
     u1_w1 = {"file": "./mod.py", "name": "f:w1", "start": 10, "end": 15, "lines": 6, "shingles": {"s1"}, "token_count": 20, "kind": "sliding_window"}
@@ -3689,3 +3689,124 @@ def test_record_baseline_flat_dictionary_records(tmp_path: Path) -> None:
     assert "pkg/mod_b.py:calculate_metric" in fp_rec["fingerprint"]
     assert "pkg/mod_a.py#aaaa1111bbbb2222" in fp_rec["structural_fingerprint"]
     assert "pkg/mod_b.py#cccc3333dddd4444" in fp_rec["structural_fingerprint"]
+
+
+def test_load_baseline_normalizes_absent_and_zero_max_index_frequency(tmp_path: Path) -> None:
+    """Verifies absent max_index_frequency defaults to 0.25 while explicit 0 disables pruning."""
+    legacy_path = tmp_path / "legacy.json"
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "version": "1.0.0",
+                "fingerprints": [],
+                "corpus_calibration": {"total_units": 50, "shingle_frequencies": {"a": 2}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_legacy = load_baseline(str(legacy_path))
+    assert loaded_legacy.corpus_calibration is not None
+    assert loaded_legacy.corpus_calibration["max_index_frequency"] == 0.25
+
+    zero_path = tmp_path / "zero.json"
+    zero_path.write_text(
+        json.dumps(
+            {
+                "version": "1.5.0",
+                "fingerprints": [],
+                "corpus_calibration": {
+                    "total_units": 50,
+                    "max_index_frequency": 0,
+                    "shingle_frequencies": {"a": 2},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_zero = load_baseline(str(zero_path))
+    assert loaded_zero.corpus_calibration is not None
+    assert loaded_zero.corpus_calibration["max_index_frequency"] is None
+
+
+def test_load_baseline_preserves_tampered_config_hash_for_verification(tmp_path: Path) -> None:
+    """Verifies an explicit corrupted config_hash is not silently re-signed during load_baseline."""
+    tampered = "a" * 64
+    path = tmp_path / "tampered.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": "1.5.0",
+                "config_hash": tampered,
+                "fingerprints": [],
+                "corpus_calibration": {
+                    "total_units": 10,
+                    "config_hash": tampered,
+                    "shingle_frequencies": {},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_baseline(str(path))
+    assert loaded.config_hash == tampered
+    assert loaded.corpus_calibration is not None
+    assert loaded.corpus_calibration["config_hash"] == tampered
+
+
+def test_baseline_windows_case_folding_and_endpoint_colon_splitting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies case-folded baseline filtering without base_offset and colon-safe endpoint splitting."""
+    from pydoppelgangerhunt import baseline  # pylint: disable=import-outside-toplevel
+
+    assert baseline._split_fingerprint_endpoint("2026-01-01T12:00/mod.py:outer:inner") == (
+        "2026-01-01T12:00/mod.py",
+        "outer:inner",
+    )
+    assert baseline._derive_target_offsets(None, ".", None, None) == (None, None)
+
+    monkeypatch.setattr(baseline, "_CASE_FOLD_PLATFORM", True)
+    rec = {
+        "file_a": "Pkg/Alpha.py",
+        "file_b": "Pkg/Beta.py",
+        "name_a": "orig_a",
+        "name_b": "orig_b",
+        "hash_a": "h111",
+        "hash_b": "h222",
+        "fingerprint": "Pkg/Alpha.py:orig_a <===> Pkg/Beta.py:orig_b",
+        "structural_fingerprint": "Pkg/Alpha.py#h111 <===> Pkg/Beta.py#h222",
+        "namespaced_structural_fingerprint": "Pkg#h111 <===> Pkg#h222",
+        "pure_structural_fingerprint": "h111 <===> h222",
+    }
+    bf = baseline.BaselineFingerprints({rec["fingerprint"]}, records=[rec])
+    rem, suppressed = baseline.filter_clones_by_baseline(
+        [
+            (
+                1.0,
+                {"file": "pkg/alpha.py", "name": "renamed_a", "structural_hash": "h111"},
+                {"file": "pkg/beta.py", "name": "renamed_b", "structural_hash": "h222"},
+            )
+        ],
+        bf,
+    )
+    assert suppressed == 1
+    assert rem == []
+
+
+def test_build_baseline_path_resolver_respects_explicit_enclosing_repo_root(tmp_path: Path) -> None:
+    """Verifies explicit repo_root is preserved when both baseline_target and target are nested inside it."""
+    from pydoppelgangerhunt.baseline import (  # pylint: disable=import-outside-toplevel
+        _build_baseline_path_resolver,
+    )
+
+    repo = tmp_path / "repo"
+    sub_a = repo / "a"
+    sub_b = sub_a / "b"
+    sub_b.mkdir(parents=True)
+    resolver = _build_baseline_path_resolver(
+        root=repo,
+        baseline_target=sub_a,
+        target=sub_b,
+    )
+    assert resolver is not None
+    assert resolver.repo_resolved == repo.resolve()

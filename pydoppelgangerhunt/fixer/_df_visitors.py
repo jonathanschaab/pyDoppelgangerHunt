@@ -7,9 +7,11 @@ import builtins
 from enum import Enum
 import logging
 from typing import (
+    AbstractSet,
     Any,
     Callable,
     Dict,
+    FrozenSet,
     Iterable,
     List,
     Mapping,
@@ -383,6 +385,53 @@ class _FuncScopeVisitor(_BaseScopeVisitor):
         )
 
 
+_CLASS_BODY_NESTED_SCOPE_TYPES: Tuple[type, ...] = (
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.Lambda,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+)
+
+
+def _extract_direct_or_builtin_callee_name(func: ast.AST) -> Optional[str]:
+    """Returns callee name when func is a bare Name or builtins/__builtins__ attribute."""
+    if isinstance(func, ast.Name):
+        return func.id
+    if (
+        isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name)
+        and func.value.id in ("builtins", "__builtins__")
+    ):
+        return func.attr
+    return None
+
+
+def _collect_class_body_shallow_deletions(stmts: Sequence[ast.AST]) -> Set[str]:
+    """Collects names deleted in class-body statements outside nested scopes."""
+    deleted: Set[str] = set()
+    stack: List[ast.AST] = list(stmts)
+    while stack:
+        curr = stack.pop()
+        if isinstance(curr, _CLASS_BODY_NESTED_SCOPE_TYPES):
+            continue
+        if isinstance(curr, ast.Delete):
+            for target in curr.targets:
+                for leaf in _iter_target_leaves(target):
+                    if isinstance(leaf, ast.Name) and isinstance(leaf.ctx, ast.Del):
+                        deleted.add(leaf.id)
+        elif isinstance(curr, ast.ExceptHandler):
+            if curr.name:
+                deleted.add(curr.name)
+            stack.extend(curr.body)
+            continue
+        stack.extend(ast.iter_child_nodes(curr))
+    return deleted
+
+
 class _ClassScopeVisitor(_BaseScopeVisitor):
     """Tracks class attributes and free variable reads escaping an executed class body."""
 
@@ -484,12 +533,23 @@ class _ClassScopeVisitor(_BaseScopeVisitor):
             self.visit(node.value)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        before_ann = set(self.class_stores)
         self.visit(node.annotation)
+        self.class_stores = before_ann
         if node.value is not None:
             self.visit(node.value)
             self.visit(node.target)
         elif not isinstance(node.target, ast.Name):
+            before_t = set(self.class_stores)
             self.visit(node.target)
+            self.class_stores = before_t
+
+    def visit_Assert(self, node: ast.Assert) -> None:
+        before = set(self.class_stores)
+        self.visit(node.test)
+        if node.msg is not None:
+            self.visit(node.msg)
+        self.class_stores = before
 
     def visit_If(self, node: ast.If) -> None:
         self.visit(node.test)
@@ -501,7 +561,9 @@ class _ClassScopeVisitor(_BaseScopeVisitor):
         for stmt in node.orelse:
             self.visit(stmt)
         else_stores = set(self.class_stores)
-        self.class_stores = (then_stores & else_stores) if node.orelse else before
+        self.class_stores = (
+            (then_stores & else_stores) if node.orelse else (before & then_stores)
+        )
 
     def _visit_loop_stores(
         self,
@@ -512,14 +574,17 @@ class _ClassScopeVisitor(_BaseScopeVisitor):
     ) -> None:
         self.visit(header_expr)
         before = set(self.class_stores)
+        body_dels = _collect_class_body_shallow_deletions(body)
+        self.class_stores = before - body_dels
         if target is not None:
             self.visit(target)
         for stmt in body:
             self.visit(stmt)
-        self.class_stores = set(before)
+        body_stores = set(self.class_stores)
+        self.class_stores = before & body_stores
         for stmt in orelse:
             self.visit(stmt)
-        self.class_stores = before
+        self.class_stores = before & body_stores & set(self.class_stores)
 
     def visit_While(self, node: ast.While) -> None:
         self._visit_loop_stores(node.test, node.body, node.orelse)
@@ -533,51 +598,77 @@ class _ClassScopeVisitor(_BaseScopeVisitor):
     def visit_With(self, node: Union[ast.With, ast.AsyncWith]) -> None:
         before = set(self.class_stores)
         self.generic_visit(node)
-        self.class_stores = before
+        self.class_stores = before & set(self.class_stores)
 
     def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
         self.visit_With(node)
 
     def visit_Try(self, node: Union[ast.Try, ast.AST]) -> None:
         before = set(self.class_stores)
-        for stmt in getattr(node, "body", []):
+        try_body = getattr(node, "body", [])
+        handlers = getattr(node, "handlers", [])
+        orelse = getattr(node, "orelse", [])
+        finalbody = getattr(node, "finalbody", [])
+        try_dels = _collect_class_body_shallow_deletions(try_body)
+
+        for stmt in try_body:
             self.visit(stmt)
         body_stores = set(self.class_stores)
 
         handler_stores: List[Set[str]] = []
-        for handler in getattr(node, "handlers", []):
-            self.class_stores = set(before)
+        handler_dels: Set[str] = set()
+        for handler in handlers:
+            self.class_stores = before - try_dels
             self.visit(handler)
             handler_stores.append(set(self.class_stores))
+            handler_dels.update(_collect_class_body_shallow_deletions((handler,)))
 
-        self.class_stores = body_stores
-        for stmt in getattr(node, "orelse", []):
+        self.class_stores = set(body_stores)
+        for stmt in orelse:
             self.visit(stmt)
         else_stores = set(self.class_stores)
+        orelse_dels = _collect_class_body_shallow_deletions(orelse)
 
-        surviving = else_stores
+        surviving = set(else_stores)
         for h_s in handler_stores:
             surviving = surviving & h_s
 
-        self.class_stores = set(before)
-        for stmt in getattr(node, "finalbody", []):
-            self.visit(stmt)
-        self.class_stores = surviving | set(self.class_stores)
+        if finalbody:
+            final_dels = _collect_class_body_shallow_deletions(finalbody)
+            self.class_stores = (before & surviving) - (try_dels | orelse_dels | handler_dels)
+            for stmt in finalbody:
+                self.visit(stmt)
+            final_after = set(self.class_stores)
+            self.class_stores = (surviving - final_dels) | final_after
+        else:
+            self.class_stores = surviving
 
     def visit_TryStar(self, node: ast.AST) -> None:
         self.visit_Try(node)
 
     def visit_Match(self, node: ast.AST) -> None:
-        def _commit_class_pattern(clause: _CompoundClause) -> None:
+        self.visit(getattr(node, "subject"))
+        before = set(self.class_stores)
+        clauses = _lower_compound_clauses(node)
+        post_states: List[Set[str]] = []
+        has_irrefutable = False
+        for clause in clauses:
+            self.class_stores = set(before)
+            if clause.pattern is not None:
+                self.visit(clause.pattern)
             for bound in clause.bound_names:
                 self._record_class_store(bound)
-
-        self._traverse_isolated_cases(
-            node,
-            lambda: self.class_stores,
-            lambda s: setattr(self, "class_stores", s),
-            commit_pattern_binds=_commit_class_pattern,
-        )
+            if clause.guard_or_header is not None:
+                self.visit(clause.guard_or_header)
+            for stmt in clause.body:
+                self.visit(stmt)
+            post_states.append(set(self.class_stores))
+            if clause.is_irrefutable:
+                has_irrefutable = True
+        surviving = set(post_states[0]) if (post_states and has_irrefutable) else set(before)
+        for state in post_states:
+            surviving &= state
+        self.class_stores = surviving
 
     def visit_BoolOp(self, node: ast.BoolOp) -> None:
         self._visit_short_circuit_boolop(node, "class_stores")
@@ -644,7 +735,6 @@ class _OuterExprVisitor(_BaseScopeVisitor):
         self.names.add(name)
 
     def _sync_added_names(self, before: Set[str], before_nodes_len: int) -> None:
-        self.names -= self.stored - before
         added = self.names - before
         if not added:
             return
@@ -662,6 +752,17 @@ class _OuterExprVisitor(_BaseScopeVisitor):
         for name in sorted(added):
             if name not in self.ordered_names:
                 self.ordered_names.append(name)
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+        if not node.generators:
+            return
+        self.visit(node.generators[0].iter)
+        saved_stored = self.stored
+        self.stored = set()
+        try:
+            self._visit_comprehension(node, include_first_iter=False)
+        finally:
+            self.stored = saved_stored
 
     def visit_Name(self, node: ast.Name) -> None:
         if (
@@ -1201,6 +1302,16 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
         self.visit_FunctionDef(node)
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
+        if (
+            not self._should_inspect_read(node)
+            and self._node_encloses_unit_span(node.body)
+        ):
+            killed_before = set(self.killed)
+            try:
+                self.visit(node.body)
+            finally:
+                self.killed = killed_before
+            return
         self.visit_FunctionDef(node)
 
     def visit_TypeAlias(self, node: ast.AST) -> None:
@@ -1324,7 +1435,11 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
             self.killed = set(killed_before)
             if handler.type is not None:
                 self.visit(handler.type)
-            if handler.name and self._should_inspect_read(handler):
+            if (
+                handler.name
+                and self._should_inspect_read(handler)
+                and not (getattr(handler, "lineno", None) == self.u_end and self.u_end_col is None)
+            ):
                 self.killed.add(handler.name)
             for stmt in handler.body:
                 self.visit(stmt)
@@ -1415,15 +1530,7 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         self.generic_visit(node)
         if self._should_inspect_read(node):
-            func_name = None
-            if isinstance(node.func, ast.Name):
-                func_name = node.func.id
-            elif (
-                isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id in ("builtins", "__builtins__")
-            ):
-                func_name = node.func.attr
+            func_name = _extract_direct_or_builtin_callee_name(node.func)
             if func_name in self._DYNAMIC_READ_FUNCS:
                 if func_name == "globals" and not self.is_module_scope:
                     return
@@ -1487,6 +1594,7 @@ class _UnitLiveInVisitor(_BaseScopeVisitor):
         scope_node: Optional[ast.AST] = None,
         *,
         include_annotations: bool = True,
+        shadowed_builtins: AbstractSet[str] = frozenset(),
     ) -> None:
         super().__init__()
         self.u_start = u_start
@@ -1496,6 +1604,9 @@ class _UnitLiveInVisitor(_BaseScopeVisitor):
         self.candidates = candidates
         self.scope_node = scope_node
         self.include_annotations = include_annotations
+        self._unshadowed_builtins: FrozenSet[str] = frozenset(_BUILTIN_NAMES) - frozenset(
+            shadowed_builtins
+        )
         self.live_ins: Set[str] = set()
         self.stored: Set[str] = set()
         self._branch_depth: int = 0
@@ -1543,7 +1654,7 @@ class _UnitLiveInVisitor(_BaseScopeVisitor):
             name not in self.stored
             and not self._is_in_comp(name)
             and (self.candidates is None or name in self.candidates)
-            and name not in _BUILTIN_NAMES
+            and name not in self._unshadowed_builtins
         ):
             if deferred_fn is not None:
                 if name not in self.live_ins:
@@ -1660,12 +1771,35 @@ class _UnitLiveInVisitor(_BaseScopeVisitor):
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         if self.include_annotations:
-            self.visit(node.annotation)
+            before_ann = set(self.stored)
+            self._branch_depth += 1
+            try:
+                self.visit(node.annotation)
+            finally:
+                self._branch_depth -= 1
+            self.stored = before_ann
         if node.value is not None:
             self.visit(node.value)
             self.visit(node.target)
         elif not isinstance(node.target, ast.Name):
-            self.visit(node.target)
+            before_t = set(self.stored)
+            self._branch_depth += 1
+            try:
+                self.visit(node.target)
+            finally:
+                self._branch_depth -= 1
+            self.stored = before_t
+
+    def visit_Assert(self, node: ast.Assert) -> None:
+        before = set(self.stored)
+        self._branch_depth += 1
+        try:
+            self.visit(node.test)
+            if node.msg is not None:
+                self.visit(node.msg)
+        finally:
+            self._branch_depth -= 1
+        self.stored = before
 
     def _visit_delete_target(self, target: ast.AST) -> None:
         if isinstance(target, (ast.Tuple, ast.List)):

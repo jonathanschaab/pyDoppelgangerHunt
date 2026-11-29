@@ -146,16 +146,26 @@ from pydoppelgangerhunt.unit_boundary import normalize_unit_boundary
 logger = logging.getLogger(__name__)
 
 
+class _EnclosingClassDefs(NamedTuple):
+    """Class-body definitions visible at helper insertion and class type parameters."""
+
+    header_defs: Set[str]
+    type_params: Set[str]
+
+
 def _extract_enclosing_class_defs(
     tree: Optional[ast.AST],
     enc_class: Optional[Dict[str, Any]],
-) -> Set[str]:
-    """Extracts names bound in the body and type parameters of the enclosing class."""
+    *,
+    insert_line: Optional[int] = None,
+) -> _EnclosingClassDefs:
+    """Extracts class-body names defined before insert_line and class type parameters."""
     if tree is None or not enc_class:
-        return set()
+        return _EnclosingClassDefs(set(), set())
     enc_start = enc_class.get("start")
     enc_name = enc_class.get("name")
-    defs: Set[str] = set()
+    header_defs: Set[str] = set()
+    type_params: Set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef):
             decs = getattr(node, "decorator_list", ()) or ()
@@ -166,11 +176,23 @@ def _extract_enclosing_class_defs(
             if (enc_start is not None and enc_start in (node.lineno, earliest)) or (
                 enc_start is None and enc_name and node.name == enc_name
             ):
-                defs.update(_collect_scope_direct_bindings(node.body).locals)
-                defs.update(_extract_type_param_names(node))
-                defs.add(node.name)
+                if insert_line is not None:
+                    prior_stmts = [
+                        stmt
+                        for stmt in node.body
+                        if int(
+                            getattr(stmt, "end_lineno", None)
+                            or getattr(stmt, "lineno", 0)
+                            or 0
+                        )
+                        < insert_line
+                    ]
+                else:
+                    prior_stmts = list(node.body)
+                header_defs.update(_collect_scope_direct_bindings(prior_stmts).locals)
+                type_params.update(_extract_type_param_names(node))
                 break
-    return defs
+    return _EnclosingClassDefs(header_defs, type_params)
 
 
 def _safely_prepare_helper_and_imports(
@@ -183,6 +205,8 @@ def _safely_prepare_helper_and_imports(
     host_mod: Optional[str] = None,
     is_host_pkg: bool = False,
     enclosing_class_defs: Optional[AbstractSet[str]] = None,
+    enclosing_class_type_params: Optional[AbstractSet[str]] = None,
+    extra_scopes: Sequence[Dict[str, Any]] = (),
 ) -> Tuple[str, Optional[List[str]]]:
     """Canonicalizes helper relative imports and collects host imports, handling conflicts."""
     try:
@@ -199,6 +223,8 @@ def _safely_prepare_helper_and_imports(
             host_mod=host_mod,
             is_host_pkg=is_host_pkg,
             enclosing_class_defs=enclosing_class_defs,
+            enclosing_class_type_params=enclosing_class_type_params,
+            extra_scopes=extra_scopes,
         )
         return canon_code, imports
     except ValueError as err:
@@ -1565,10 +1591,14 @@ def _prepare_host_module_imports(
         else _derive_module_import_path(host_plan.path, batch.import_root)
     )
     is_host_pkg = host_plan.path.name == "__init__.py"
-    enclosing_class_defs: Set[str] = (
-        _extract_enclosing_class_defs(host_plan.parsed_tree, prep.validated.enc1)
+    enclosing_defs = (
+        _extract_enclosing_class_defs(
+            host_plan.parsed_tree,
+            prep.validated.enc1,
+            insert_line=prep.insert_line,
+        )
         if prep.validated.effective_binding == "method"
-        else set()
+        else _EnclosingClassDefs(set(), set())
     )
     helper_code, maybe_imports = _safely_prepare_helper_and_imports(
         host_plan=host_plan,
@@ -1579,7 +1609,9 @@ def _prepare_host_module_imports(
         f2_plan=f2_plan,
         host_mod=mod_host,
         is_host_pkg=is_host_pkg,
-        enclosing_class_defs=enclosing_class_defs or None,
+        enclosing_class_defs=enclosing_defs.header_defs or None,
+        enclosing_class_type_params=enclosing_defs.type_params or None,
+        extra_scopes=(prep.validated.s1, prep.validated.s2),
     )
     if maybe_imports is None:
         batch.skip_reasons["circular import or unresolvable import"] += 1
@@ -1600,6 +1632,9 @@ def _apply_same_file_pair_plan(
     helper_code, host_imports, _, _, _ = prepared_imports
     loaded.f1_plan.used_helper_names.add(prep.helper_name)
     loaded.f1_plan.comments.append(prep.pair_comment)
+    helper_rec_param = (
+        loaded.u1_eff.get("receiver_param") or loaded.u2_eff.get("receiver_param")
+    )
     if batch.replace_clones:
         _delegate_unit_in_plan(
             loaded.u1_eff,
@@ -1614,6 +1649,7 @@ def _apply_same_file_pair_plan(
             binding=val.effective_binding,
             step=val.step,
             positional_target_map=val.positional_input_map,
+            helper_receiver_param=helper_rec_param,
         )
         if len(prep.candidate_units) > 1:
             _delegate_unit_in_plan(
@@ -1629,6 +1665,7 @@ def _apply_same_file_pair_plan(
                 binding=val.effective_binding,
                 step=val.step,
                 positional_target_map=val.positional_input_map,
+                helper_receiver_param=helper_rec_param,
             )
     _attach_helper_to_plan(
         loaded.f1_plan,
@@ -1636,6 +1673,7 @@ def _apply_same_file_pair_plan(
         insert_line=prep.insert_line,
         helper_code=helper_code,
         missing_imports=host_imports,
+        max_line=prep.insert_line if val.effective_binding != "method" else None,
     )
     return True
 
@@ -1820,8 +1858,19 @@ def _apply_shared_module_pair_plan(
         )
         return False
 
-    host_plan.module_helpers.append(helper_code)
-    host_plan.missing_imports.extend(host_imports)
+    shared_max_line: Optional[int] = None
+    if host_plan is loaded.f1_plan:
+        shared_max_line = _unit_start(loaded.u1_eff)
+    elif host_plan is f2_plan:
+        shared_max_line = _unit_start(loaded.u2_eff)
+    _attach_helper_to_plan(
+        host_plan,
+        binding="module",
+        insert_line=prep.insert_line,
+        helper_code=helper_code,
+        missing_imports=host_imports,
+        max_line=shared_max_line,
+    )
     host_plan.used_helper_names.add(prep.helper_name)
     loaded.f1_plan.used_helper_names.add(prep.helper_name)
     f2_plan.used_helper_names.add(prep.helper_name)
@@ -1832,6 +1881,9 @@ def _apply_shared_module_pair_plan(
             dg, mod_host, host_plan.path, host_imports
         )
 
+    helper_rec_param = (
+        loaded.u1_eff.get("receiver_param") or loaded.u2_eff.get("receiver_param")
+    )
     if batch.replace_clones:
         if host_plan is loaded.f1_plan:
             _delegate_unit_in_plan(
@@ -1847,6 +1899,7 @@ def _apply_shared_module_pair_plan(
                 binding=val.effective_binding,
                 step=val.step,
                 positional_target_map=val.positional_input_map,
+                helper_receiver_param=helper_rec_param,
             )
         elif host_plan is f2_plan:
             _delegate_unit_in_plan(
@@ -1861,6 +1914,7 @@ def _apply_shared_module_pair_plan(
                 await_prefix=prep.await_prefix,
                 binding="module",
                 positional_target_map=val.positional_input_map,
+                helper_receiver_param=helper_rec_param,
             )
 
     for c_plan, c_unit, c_tin, c_tout, mod_caller, cycle in caller_evaluations:
@@ -1894,6 +1948,7 @@ def _apply_shared_module_pair_plan(
                     await_prefix=prep.await_prefix,
                     binding="module",
                     positional_target_map=val.positional_input_map,
+                    helper_receiver_param=helper_rec_param,
                 )
             else:
                 c_plan.comments.append(
@@ -1918,6 +1973,9 @@ def _apply_host_module_pair_plan(
     if prepared_imports is None:
         return False
     helper_code, host_imports, mod1, is_pkg1, mod2 = prepared_imports
+    helper_rec_param = (
+        loaded.u1_eff.get("receiver_param") or loaded.u2_eff.get("receiver_param")
+    )
     if f2_plan is None:
         loaded.f1_plan.used_helper_names.add(prep.helper_name)
         loaded.f1_plan.comments.append(prep.pair_comment)
@@ -1941,6 +1999,7 @@ def _apply_host_module_pair_plan(
             await_prefix=prep.await_prefix,
             replace_clones=batch.replace_clones,
             positional_target_map=val.positional_input_map,
+            helper_receiver_param=helper_rec_param,
         )
         return True
 
@@ -2015,6 +2074,7 @@ def _apply_host_module_pair_plan(
         target_outs2=val.target_outs2,
         await_prefix=prep.await_prefix,
         positional_target_map=val.positional_input_map,
+        helper_receiver_param=helper_rec_param,
     )
     if batch.replace_clones and mod1 and mod2:
         dg.add_dependency(mod2, mod1)
@@ -2034,6 +2094,7 @@ def _apply_host_module_pair_plan(
         await_prefix=prep.await_prefix,
         replace_clones=batch.replace_clones,
         positional_target_map=val.positional_input_map,
+        helper_receiver_param=helper_rec_param,
     )
     return True
 

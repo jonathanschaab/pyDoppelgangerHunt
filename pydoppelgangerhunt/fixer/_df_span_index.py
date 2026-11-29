@@ -43,6 +43,7 @@ from pydoppelgangerhunt.fixer._df_cache import (
 )
 from pydoppelgangerhunt.fixer._df_closures import (
     _COMPREHENSION_TYPES,
+    _extract_direct_scope_decls,
     _INNER_SCOPE_TYPES,
     _extract_node_type_param_names,
     _extract_strict_fn_local_names,
@@ -869,26 +870,43 @@ def _has_unresolved_span_bounds(
     ):
         return True
 
-    start_line_stmts: List[ast.stmt] = [
-        stmt
-        for stmt in line_index.stmts_by_start_line.get(u_start, ())
-        if isinstance(getattr(stmt, "end_lineno", None), int)
-        and getattr(stmt, "end_lineno", 0) >= u_start
-        and not _node_strictly_encloses_bounds(
-            stmt, u_start, u_end, u_start_col=u_start_col, u_end_col=u_end_col
-        )
-    ]
-    end_line_stmts: List[ast.stmt] = [
-        stmt
+    def _collect_boundary_stmts(line_no: int) -> List[ast.stmt]:
+        seen_ids: Set[int] = set()
+        combined: List[ast.stmt] = []
+        for stmt in line_index.stmts_by_start_line.get(line_no, ()):
+            s_id = id(stmt)
+            if s_id in seen_ids:
+                continue
+            if (
+                isinstance(getattr(stmt, "end_lineno", None), int)
+                and getattr(stmt, "end_lineno", 0) >= line_no
+                and not _node_strictly_encloses_bounds(
+                    stmt, u_start, u_end, u_start_col=u_start_col, u_end_col=u_end_col
+                )
+            ):
+                seen_ids.add(s_id)
+                combined.append(stmt)
         for stmt, n_start, has_compound_child in line_index.stmts_by_end_line.get(
-            u_end, ()
-        )
-        if n_start <= u_end
-        and not has_compound_child
-        and not _node_strictly_encloses_bounds(
-            stmt, u_start, u_end, u_start_col=u_start_col, u_end_col=u_end_col
-        )
-    ]
+            line_no, ()
+        ):
+            s_id = id(stmt)
+            if s_id in seen_ids:
+                continue
+            if (
+                n_start <= line_no
+                and not has_compound_child
+                and not _node_strictly_encloses_bounds(
+                    stmt, u_start, u_end, u_start_col=u_start_col, u_end_col=u_end_col
+                )
+            ):
+                seen_ids.add(s_id)
+                combined.append(stmt)
+        return combined
+
+    start_line_stmts = _collect_boundary_stmts(u_start)
+    end_line_stmts = (
+        start_line_stmts if u_end == u_start else _collect_boundary_stmts(u_end)
+    )
     is_expr_cand = len(candidate_stmts) == 1 and isinstance(
         candidate_stmts[0], ast.Expr
     )
@@ -915,21 +933,7 @@ def _extract_direct_nonlocals(
     is_global: bool = False,
 ) -> Set[str]:
     """Extracts variable names declared nonlocal (or global) directly in scope_node."""
-    names: Set[str] = set()
-    raw_body = getattr(scope_node, "body", None)
-    if not isinstance(raw_body, (list, tuple)):
-        return names
-    stack: List[ast.AST] = list(raw_body)
-    while stack:
-        curr = stack.pop()
-        if isinstance(curr, _INNER_SCOPE_TYPES):
-            continue
-        if isinstance(curr, (ast.Global, ast.Nonlocal)):
-            if is_global == isinstance(curr, ast.Global):
-                names.update(curr.names)
-            continue
-        stack.extend(ast.iter_child_nodes(curr))
-    return names
+    return _extract_direct_scope_decls(scope_node, is_global=is_global)
 
 
 def _collect_comp_walrus_target_names(comp_node: ast.AST) -> Set[str]:

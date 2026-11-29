@@ -315,8 +315,8 @@ def classify_pair_rejection_reasons(
     )
     if expr_kind_mismatch:
         _add_unique(structural_reasons, "mismatched expression kinds")
-    f1 = normalize_path_string(norm1.file_path)
-    f2 = normalize_path_string(norm2.file_path)
+    f1 = normalize_path_string(norm1.file_path, strip_anchor=False)
+    f2 = normalize_path_string(norm2.file_path, strip_anchor=False)
     if f1 and f2 and f1 != f2 and (
         sc1.get("globals")
         or sc2.get("globals")

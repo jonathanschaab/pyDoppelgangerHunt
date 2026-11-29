@@ -241,3 +241,80 @@ def test_boundary_and_path_hardening_invariants(tmp_path: Path) -> None:
     assert resolver.matches_diff("a.py", diff_set) is False
     assert resolver.matches_diff("b.py", diff_set) is True
     assert resolver.resolve(_CustomPathLike("pkg/mod.py")).target_relative == "pkg/mod.py"
+
+
+def test_canonical_path_unc_slash_bases_drive_relative_and_hash_invalidation(
+    tmp_path: Path,
+) -> None:
+    """Verifies UNC vs 3-slash POSIX bases, Windows drive-relative paths, and hash-dir cache invalidation."""
+    from pydoppelgangerhunt.canonical_path import (  # pylint: disable=import-outside-toplevel
+        CanonicalPathResolver,
+        lexical_relative_to,
+    )
+
+    assert lexical_relative_to("sub/file.py", "//") is None
+    assert lexical_relative_to("sub/file.py", "///") is None
+    assert lexical_relative_to("///server/share/file.py", "//server/share") is None
+    assert lexical_relative_to("///a/file.py", "/a") == "file.py"
+    assert lexical_relative_to("///a/file.py", "///") == "a/file.py"
+
+    win_resolver = CanonicalPathResolver("C:/repo/pkg", repo_root="C:/repo", is_windows=True)
+    drive_rel = win_resolver.resolve("D:foo.py")
+    assert drive_rel.repo_relative is None
+    assert drive_rel.target_relative is None
+    assert drive_rel.absolute_lexical == "D:foo.py"
+
+    hash_resolver = CanonicalPathResolver(str(tmp_path))
+    hash_resolver.resolve("C#/nb.ipynb#cell_1")
+    hash_resolver.invalidate_path("C#/nb.ipynb")
+    assert not any("nb.ipynb#cell_1" in str(k[0]) for k in hash_resolver._cache)  # pylint: disable=protected-access
+
+
+def test_unanchored_ipynb_and_strict_coordinate_validation(tmp_path: Path) -> None:
+    """Verifies unanchored .ipynb disk/in-memory JSON fail closed and strict coord/schema guards agree."""
+    from decimal import Decimal  # pylint: disable=import-outside-toplevel
+    import os  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer._unit_schema import (  # pylint: disable=import-outside-toplevel
+        is_valid_unit_coordinates,
+        validate_unit_schema,
+    )
+    from pydoppelgangerhunt.source_lines import (  # pylint: disable=import-outside-toplevel
+        _has_malformed_notebook_anchor,
+        extract_unit_source_lines_with_state,
+        resolve_unit_line_bounds,
+    )
+
+    nb_json = '{"cells": [{"cell_type": "code", "source": ["x = 1\\n"]}], "nbformat": 4}\n'
+    (tmp_path / "analysis.ipynb").write_text(nb_json, encoding="utf-8")
+
+    disk_lines, disk_origin = extract_unit_source_lines_with_state(
+        {"file": "analysis.ipynb", "start": 1, "end": 1}, repo_root=str(tmp_path)
+    )
+    assert disk_lines == []
+    assert disk_origin is SourceLinesOrigin.PLACEHOLDER
+
+    mem_buf = resolve_unit_source_buffer(
+        {"file": "analysis.ipynb", "file_source": nb_json, "start": 1, "end": 1}
+    )
+    assert mem_buf.is_invalid_notebook is True
+    assert mem_buf.lines == []
+    assert mem_buf.full_text is None
+
+    assert _has_malformed_notebook_anchor("dir.ipynb#1/data.txt") is False
+
+    assert is_valid_unit_coordinates({"start": True, "end": True}, strict=False) is False
+    assert is_valid_unit_coordinates({"start": Decimal("1.9"), "end": Decimal("2.7")}, strict=True) is False
+    assert is_valid_unit_coordinates(
+        {"start": 1, "end": 1, "start_col": 2, "col_offset": 10, "end_col": 5}, strict=True
+    ) is False
+    with pytest.raises(ValueError):
+        resolve_unit_line_bounds({"start": 1, "lineno": 99, "end": 5}, strict=True)
+    with pytest.raises(ValueError):
+        resolve_unit_line_bounds({"start": Decimal("1.9"), "end": Decimal("2.7")}, strict=True)
+
+    class _BadFspath(os.PathLike):  # type: ignore[type-arg]
+        def __fspath__(self) -> object:
+            return 123
+
+    with pytest.raises(ValueError):
+        validate_unit_schema({"file": _BadFspath(), "start": 1, "end": 1})

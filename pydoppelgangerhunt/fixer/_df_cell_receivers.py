@@ -16,15 +16,16 @@ from typing import (
     Union,
 )
 
-from pydoppelgangerhunt._ast_compat import is_match_node
+from pydoppelgangerhunt._ast_compat import is_match_node, is_try_or_trystar_node
 from pydoppelgangerhunt.fixer._df_cache import _get_scope_ancestor_map
 from pydoppelgangerhunt.fixer._df_cell_carriers import (
+    _collect_shallow_raised_exprs,
     _extract_carrier_value_closure_and_load_info,
-    _extract_store_names_in_node,
     _iter_carrier_target_entries,
     _iter_class_body_methods,
+    _iter_class_body_nested_classes,
     _iter_class_body_non_method_stmts,
-    _propagate_sibling_closures,
+    _propagate_lexically_scoped_chain_closures,
 )
 from pydoppelgangerhunt.fixer._df_scope_ctx import (
     _EnclosingFnCellInfo,
@@ -186,16 +187,74 @@ def _extract_receiver_alias_attrs(
     rec_param: str,
     alias_to_attrs: Mapping[str, Set[str]],
 ) -> Set[str]:
-    """Returns receiver attributes referenced directly or via a local alias in expr."""
-    curr_expr, root_attr = _unwrap_receiver_expr(
-        expr, ("get", "setdefault", "values", "items", "keys")
-    )
-    if isinstance(curr_expr, ast.Name):
-        if curr_expr.id == rec_param and root_attr is not None:
-            return {root_attr}
-        if curr_expr.id in alias_to_attrs:
-            return set(alias_to_attrs[curr_expr.id])
-    return set()
+    """Returns receiver attributes referenced directly or via local aliases, readonly builtins, .copy(), or compound exprs."""
+    attrs: Set[str] = set()
+    call_attrs = ("get", "setdefault", "values", "items", "keys", "copy")
+    worklist: List[ast.AST] = [expr]
+    while worklist:
+        curr = worklist.pop()
+        if isinstance(curr, ast.Name):
+            if curr.id in alias_to_attrs:
+                attrs.update(alias_to_attrs[curr.id])
+            continue
+        if isinstance(curr, ast.NamedExpr):
+            worklist.append(curr.value)
+            continue
+        if isinstance(curr, ast.Starred):
+            worklist.append(curr.value)
+            continue
+        if isinstance(curr, ast.IfExp):
+            worklist.append(curr.body)
+            worklist.append(curr.orelse)
+            continue
+        if isinstance(curr, ast.BoolOp):
+            worklist.extend(curr.values)
+            continue
+        if isinstance(curr, (ast.Tuple, ast.List, ast.Set)):
+            worklist.extend(curr.elts)
+            continue
+        if isinstance(curr, ast.Dict):
+            worklist.extend(curr.values)
+            worklist.extend(k for k in curr.keys if k is not None)
+            continue
+        if isinstance(curr, _COMPREHENSION_TYPES):
+            for gen in curr.generators:
+                worklist.append(gen.iter)
+            if isinstance(curr, ast.DictComp):
+                worklist.append(curr.key)
+                worklist.append(curr.value)
+            else:
+                worklist.append(curr.elt)
+            continue
+        if isinstance(curr, ast.Call):
+            if (
+                isinstance(curr.func, ast.Name)
+                and curr.func.id in _ALIAS_READONLY_CALL_BUILTINS
+            ):
+                worklist.extend(curr.args)
+                worklist.extend(kw.value for kw in curr.keywords if kw.value is not None)
+                continue
+            if (
+                isinstance(curr.func, ast.Attribute)
+                and curr.func.attr in call_attrs
+            ):
+                worklist.append(curr.func.value)
+                if curr.func.attr in ("get", "setdefault"):
+                    if len(curr.args) >= 2:
+                        worklist.append(curr.args[1])
+                    for kw in curr.keywords:
+                        if kw.arg == "default" and kw.value is not None:
+                            worklist.append(kw.value)
+                continue
+        unwrapped, root_attr = _unwrap_receiver_expr(curr, call_attrs)
+        if isinstance(unwrapped, ast.Name):
+            if unwrapped.id == rec_param and root_attr is not None:
+                attrs.add(root_attr)
+            elif unwrapped.id in alias_to_attrs:
+                attrs.update(alias_to_attrs[unwrapped.id])
+        elif unwrapped is not curr:
+            worklist.append(unwrapped)
+    return attrs
 
 
 def _collect_receiver_local_aliases(
@@ -236,10 +295,18 @@ def _collect_receiver_local_aliases(
             and node.target.id != rec_param
         ):
             pairs.append((node.target.id, node.value))
-        elif isinstance(node, (ast.For, ast.AsyncFor)):
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
             for t_name in _extract_target_bound_names(node.target):
                 if t_name != rec_param:
                     pairs.append((t_name, node.iter))
+        elif is_try_or_trystar_node(node):
+            raised_exprs = _collect_shallow_raised_exprs(getattr(node, "body", ()))
+            if raised_exprs:
+                for handler in getattr(node, "handlers", ()):
+                    h_name = getattr(handler, "name", None)
+                    if isinstance(h_name, str) and h_name and h_name != rec_param:
+                        for r_exc in raised_exprs:
+                            pairs.append((h_name, r_exc))
         elif isinstance(node, (ast.With, ast.AsyncWith)):
             for item in node.items:
                 if item.optional_vars is not None:
@@ -546,11 +613,35 @@ def _push_nested_receiver_scope(
         ):
             stack.append((hdr, cur_shadowed))
         return True
+    if isinstance(curr, ast.ClassDef):
+        cls_locals = _extract_single_node_local_names(
+            curr, include_globals=True, include_nonlocals=False
+        )
+        cls_tp_names = set(_extract_type_param_names(curr))
+        extra_cls_shadowed = (cls_locals | cls_tp_names) & _RECEIVER_TRACKED_BUILTINS
+        inner_shadowed = (
+            cur_shadowed | extra_cls_shadowed if extra_cls_shadowed else cur_shadowed
+        )
+        rec_shadowed_in_cls = rec_param in cls_locals or rec_param in cls_tp_names
+        visited_nodes.append((curr, cur_shadowed))
+        for stmt in reversed(curr.body):
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                stack.append((stmt, cur_shadowed))
+            elif not rec_shadowed_in_cls:
+                stack.append((stmt, inner_shadowed))
+        for hdr in reversed(
+            [
+                *iter_nested_scope_header_nodes(curr),
+                *getattr(curr, "type_params", ()),
+            ]
+        ):
+            stack.append((hdr, cur_shadowed))
+        return True
     if isinstance(curr, _COMPREHENSION_TYPES):
         comp_targets = {
             n
             for gen in curr.generators
-            for n in _extract_store_names_in_node(gen.target)
+            for n in _extract_target_bound_names(gen.target)
         }
         if rec_param in comp_targets:
             if curr.generators:
@@ -715,6 +806,20 @@ def _collect_class_attr_closure_entries(
                     frozenset(c_refs),
                 )
             )
+    for nested_cls in _iter_class_body_nested_classes(cls_node):
+        nc_reads = _extract_cached_scope_free_reads(nested_cls)
+        nc_muts, _ = _extract_closure_nonlocal_mutations_and_deletions(nested_cls)
+        entries.append(
+            _ClassAttrClosureEntry(
+                frozenset((nested_cls.name,)),
+                frozenset(nc_reads),
+                frozenset(nc_muts),
+                frozenset(),
+                frozenset(),
+                False,
+                frozenset(),
+            )
+        )
     return entries
 
 
@@ -895,32 +1000,7 @@ def _collect_propagated_prefix_closures(
     upto_idx: int,
 ) -> Tuple[Tuple[Optional[str], frozenset[str], frozenset[str]], ...]:
     """Propagates unshadowed sibling closures and alias/mutation edges across chain_infos[:upto_idx + 1]."""
-    sibs: List[Tuple[Optional[str], AbstractSet[str], AbstractSet[str]]] = []
-    edges: List[Tuple[str, AbstractSet[str]]] = []
-    mut_edges: List[Tuple[str, AbstractSet[str]]] = []
-    for j in range(upto_idx + 1):
-        sub_info = chain_infos[j]
-        inner_shadowed: Set[str] = (
-            set().union(
-                *(chain_infos[k].fn_locals for k in range(j + 1, upto_idx + 1))
-            )
-            if j < upto_idx
-            else set()
-        )
-        for s_name, s_reads, s_muts in sub_info.sibling_closures:
-            eff_name = (
-                None if (s_name is not None and s_name in inner_shadowed) else s_name
-            )
-            sibs.append((eff_name, s_reads - inner_shadowed, s_muts - inner_shadowed))
-        for t_name, srcs in sub_info.alias_edges:
-            if t_name not in inner_shadowed:
-                edges.append((t_name, srcs - inner_shadowed))
-        for t_name, srcs in sub_info.mutation_edges:
-            if t_name not in inner_shadowed:
-                mut_edges.append((t_name, srcs - inner_shadowed))
-    propagated = _propagate_sibling_closures(
-        sibs, alias_edges=edges, mutation_edges=mut_edges
-    )
+    propagated = _propagate_lexically_scoped_chain_closures(chain_infos, upto_idx)
     return tuple((n, frozenset(r), frozenset(m)) for n, r, m in propagated)
 
 

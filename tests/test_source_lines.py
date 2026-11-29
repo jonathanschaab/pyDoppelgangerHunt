@@ -392,15 +392,19 @@ def test_is_valid_unit_coordinates_strict_mode() -> None:
 
 
 def test_parse_unit_coord_strict_rejects_bool() -> None:
-    """Verifies that parse_unit_coord with strict=True rejects boolean literals."""
+    """Verifies that parse_unit_coord rejects boolean literals in both strict and default modes."""
     with pytest.raises(ValueError, match="boolean coordinate not allowed in strict mode"):
         parse_unit_coord({"start": True}, "start", strict=True)
 
     with pytest.raises(ValueError, match="boolean coordinate not allowed in strict mode"):
         parse_unit_coord({"start": False}, "start", strict=True)
 
-    # In lenient mode, int(True) evaluates to 1
-    assert parse_unit_coord({"start": True}, "start", strict=False) == 1
+    with pytest.raises(ValueError, match="boolean coordinate not allowed"):
+        parse_unit_coord({"start": True}, "start", strict=False)
+
+    with pytest.raises(ValueError, match="boolean coordinate not allowed"):
+        parse_unit_coord({"start": False}, "start", strict=False)
+
     # Valid int in strict mode succeeds
     assert parse_unit_coord({"start": 42}, "start", strict=True) == 42
 
@@ -2652,8 +2656,10 @@ def test_non_sequence_source_lines_fail_closed_even_with_source_text_and_disk(
         pytest.param("dir.ipynb#1/nb.ipynb#bad.py", True, id="nested_malformed_anchor_ending_in_py"),
         pytest.param(r"C:\work\nb.ipynb#bad.py", True, id="windows_malformed_anchor_ending_in_py"),
         pytest.param("dir.ipynb#1/mod.py", False, id="control_py_module_in_dir_with_ipynb_hash"),
+        pytest.param("dir.ipynb#1/data.txt", False, id="control_non_py_file_in_dir_with_ipynb_hash"),
         pytest.param("dir.ipynb#1/nb.ipynb#cell_1", False, id="control_valid_cell_anchor_in_dir_with_ipynb_hash"),
-        pytest.param("report.ipynb#cellular.ipynb", False, id="control_literal_ipynb_filename_with_hash"),
+        pytest.param("report#cellular.ipynb", False, id="control_literal_ipynb_filename_with_hash"),
+        pytest.param("nb.ipynb#bad.ipynb", True, id="malformed_anchor_ending_in_ipynb"),
     ],
 )
 def test_malformed_notebook_anchor_with_py_suffix_and_slashes_fails_closed(

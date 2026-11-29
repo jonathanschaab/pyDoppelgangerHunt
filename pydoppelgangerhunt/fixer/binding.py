@@ -6,7 +6,7 @@ import ast
 import os
 from pathlib import Path
 import re
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 from pydoppelgangerhunt.canonical_path import parse_notebook_cell_anchor
 from pydoppelgangerhunt.config import normalize_path_string, paths_match_boundary
@@ -134,6 +134,11 @@ def find_enclosing_class(
     return meta
 
 
+_IMPLICIT_CLASS_METHODS: FrozenSet[str] = frozenset(
+    {"__init_subclass__", "__class_getitem__", "__new__"}
+)
+
+
 def find_enclosing_function(
     source_text: str,
     unit: Dict[str, Any],
@@ -152,6 +157,15 @@ def find_enclosing_function(
     meta["enclosing_is_async"] = meta["is_async"]
     meta["is_static"] = any(is_decorator_named(d, "staticmethod") for d in decs)
     meta["is_class_method"] = any(is_decorator_named(d, "classmethod") for d in decs)
+    if (
+        not meta["is_static"]
+        and not meta["is_class_method"]
+        and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name in _IMPLICIT_CLASS_METHODS
+    ):
+        cls_meta = find_enclosing_class(source_text, unit, tree=tree)
+        if _is_method_of_class(meta, cls_meta):
+            meta["is_class_method"] = True
     receiver_param = None
     if not meta["is_static"] and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         all_pos = list(getattr(node.args, "posonlyargs", [])) + list(node.args.args)
@@ -366,6 +380,11 @@ def _unit_ast_has_async_or_yield(
             stack.extend(iter_nested_scope_header_nodes(node))
             continue
 
+        if node is not root_node and isinstance(node, ast.GeneratorExp):
+            if node.generators:
+                stack.append(node.generators[0].iter)
+            continue
+
         bound_node = node.target if isinstance(node, ast.comprehension) else node
         if _is_ast_node_within_unit_bounds(
             bound_node, u_start, u_end, u_end_col=u_end_col, u_start_col=u_start_col
@@ -375,7 +394,7 @@ def _unit_ast_has_async_or_yield(
             elif isinstance(node, (ast.Await, ast.AsyncFor, ast.AsyncWith)):
                 has_await = True
             elif isinstance(
-                node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+                node, (ast.ListComp, ast.SetComp, ast.DictComp)
             ) and any(
                 bool(getattr(g, "is_async", False))
                 for g in getattr(node, "generators", [])

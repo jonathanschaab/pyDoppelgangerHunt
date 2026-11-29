@@ -9,6 +9,7 @@ from typing import (
     AbstractSet,
     Any,
     Dict,
+    FrozenSet,
     List,
     Optional,
     Sequence,
@@ -17,7 +18,7 @@ from typing import (
     Union,
 )
 
-from pydoppelgangerhunt._ast_compat import safe_parse_ast
+from pydoppelgangerhunt._ast_compat import is_type_alias_node, safe_parse_ast
 from pydoppelgangerhunt.fixer._df_cfg import (
     _collect_scope_direct_bindings,
     _extract_arg_names,
@@ -44,9 +45,22 @@ from pydoppelgangerhunt.fixer.source import (
     detect_line_ending,
     split_source_lines,
 )
-from pydoppelgangerhunt.fixer._synthesis_types import _extract_required_typing_imports
+from pydoppelgangerhunt.fixer._synthesis_types import (
+    _collect_typing_names_from_annotation,
+    _extract_required_typing_imports,
+)
 
 _BUILTIN_NAMES: Set[str] = set(dir(builtins))
+_SYNTHESIZED_TYPING_SYMBOLS: FrozenSet[str] = frozenset({
+    "Any",
+    "Optional",
+    "Union",
+    "Tuple",
+    "Iterator",
+    "Generator",
+    "AsyncIterator",
+    "AsyncGenerator",
+})
 
 
 def _is_or_contains_bitor(node: ast.AST) -> bool:
@@ -107,6 +121,7 @@ class _ModuleImportsResult(Tuple[Dict[str, str], List[str]]):
     unconditional_names: Set[str]
     guarded_names: Set[str]
     rebound_conflicts: Set[str]
+    guarded_additive_names: Set[str]
 
     def __new__(
         cls,
@@ -115,6 +130,7 @@ class _ModuleImportsResult(Tuple[Dict[str, str], List[str]]):
         unconditional_names: Optional[Set[str]] = None,
         guarded_names: Optional[Set[str]] = None,
         rebound_conflicts: Optional[Set[str]] = None,
+        guarded_additive_names: Optional[Set[str]] = None,
     ) -> "_ModuleImportsResult":
         instance = super().__new__(cls, (stmts, wildcards))
         instance.stmts = stmts
@@ -127,6 +143,9 @@ class _ModuleImportsResult(Tuple[Dict[str, str], List[str]]):
         )
         instance.rebound_conflicts = (
             set() if rebound_conflicts is None else rebound_conflicts
+        )
+        instance.guarded_additive_names = (
+            set() if guarded_additive_names is None else guarded_additive_names
         )
         return instance
 
@@ -236,6 +255,7 @@ def _extract_module_import_statements(
     unconditional_names: Set[str] = set()
     guarded_names: Set[str] = set()
     rebound_conflicts: Set[str] = set()
+    guarded_additive_names: Set[str] = set()
 
     if not source_text.strip():
         return _ModuleImportsResult(stmts, wildcards)
@@ -279,6 +299,8 @@ def _extract_module_import_statements(
                                 is None
                             ):
                                 rebound_conflicts.add(name)
+                            else:
+                                guarded_additive_names.add(name)
                         elif name not in stmts:
                             stmts[name] = stmt_str
     except RecursionError:
@@ -290,6 +312,7 @@ def _extract_module_import_statements(
         unconditional_names=unconditional_names,
         guarded_names=guarded_names,
         rebound_conflicts=rebound_conflicts,
+        guarded_additive_names=guarded_additive_names,
     )
 
 
@@ -397,13 +420,43 @@ def _canonicalize_helper_relative_imports(
                 replaced_single = True
         if not replaced_single:
             first_line = lines[start_idx]
-            indent = first_line[: len(first_line) - len(first_line.lstrip())]
-            trailing_comment = ""
-            last_line = lines[end_idx - 1] if 0 <= end_idx - 1 < len(lines) else first_line
-            hash_pos = last_line.find("#")
-            if hash_pos != -1:
-                trailing_comment = f"  {last_line[hash_pos:].strip()}"
-            new_stmt = f"{indent}from {resolved} import {names_str}{trailing_comment}"
+            prefix = first_line[: len(first_line) - len(first_line.lstrip())]
+            if col_start is not None:
+                start_shift = (
+                    orig_indent_shifts[start_idx]
+                    if start_idx < len(orig_indent_shifts)
+                    else 0
+                )
+                raw_start_b = col_start + start_shift
+                if 0 <= raw_start_b <= len(
+                    first_line.encode("utf-8", errors="surrogatepass")
+                ):
+                    prefix = first_line[
+                        : col_offset_to_char_offset(first_line, raw_start_b)
+                    ]
+            last_idx = end_idx - 1
+            last_line = lines[last_idx] if 0 <= last_idx < len(lines) else first_line
+            suffix = ""
+            used_col_end = False
+            if col_end is not None and 0 <= last_idx < len(lines):
+                end_shift = (
+                    orig_indent_shifts[last_idx]
+                    if last_idx < len(orig_indent_shifts)
+                    else 0
+                )
+                raw_end_b = col_end + end_shift
+                if 0 <= raw_end_b <= len(
+                    last_line.encode("utf-8", errors="surrogatepass")
+                ):
+                    suffix = last_line[
+                        col_offset_to_char_offset(last_line, raw_end_b) :
+                    ]
+                    used_col_end = True
+            if not used_col_end:
+                hash_pos = last_line.find("#")
+                if hash_pos != -1:
+                    suffix = f"  {last_line[hash_pos:].strip()}"
+            new_stmt = f"{prefix}from {resolved} import {names_str}{suffix}"
             lines[start_idx:end_idx] = [new_stmt]
 
     result = nl.join(lines)
@@ -459,18 +512,27 @@ class _HelperSymbolVisitor(ast.NodeVisitor):
     def __init__(self, max_helper_scope_depth: int) -> None:
         self._max_helper_scope_depth = max_helper_scope_depth
         self.free_names: Set[str] = set()
+        self.header_free_names: Set[str] = set()
+        self.body_free_names: Set[str] = set()
         self.defined_names: Set[str] = set()
         self.module_defined_names: Set[str] = set()
         self.local_imported_names: Set[str] = set()
         self._scope_stack: List[_HelperScopeFrame] = [_HelperScopeFrame()]
         self._type_param_scopes: List[Set[str]] = []
 
+    def _record_free_name(self, name: str) -> None:
+        self.free_names.add(name)
+        if len(self._scope_stack) == 1:
+            self.header_free_names.add(name)
+        else:
+            self.body_free_names.add(name)
+
     def _bind_to_frame(
         self, frame: _HelperScopeFrame, names: Union[Set[str], Sequence[str]]
     ) -> None:
         for n in names:
             if n in frame.globals:
-                self.free_names.add(n)
+                self._record_free_name(n)
             elif n in frame.nonlocals:
                 self._check_load_name(n)
             else:
@@ -497,7 +559,7 @@ class _HelperSymbolVisitor(ast.NodeVisitor):
             for frame in reversed(self._scope_stack)
             if not frame.is_class or frame is self._scope_stack[-1]
         ):
-            self.free_names.add(name)
+            self._record_free_name(name)
 
     def _visit_with_type_params(
         self,
@@ -733,7 +795,7 @@ class _HelperSymbolVisitor(ast.NodeVisitor):
     def visit_Global(self, node: ast.Global) -> None:
         for name in node.names:
             self._scope_stack[-1].globals.add(name)
-            self.free_names.add(name)
+            self._record_free_name(name)
 
     def visit_Nonlocal(self, node: ast.Nonlocal) -> None:
         for name in node.names:
@@ -955,8 +1017,11 @@ def _resolve_symbol_unit_bindings(
                     f"conflicting imported symbol '{loaded_name}' rebound within source module"
                 )
             if not is_same_file_host and (
-                loaded_name in s_res.guarded_names
-                and loaded_name not in s_res.unconditional_names
+                (
+                    loaded_name in s_res.guarded_names
+                    and loaded_name not in s_res.unconditional_names
+                )
+                or loaded_name in s_res.guarded_additive_names
             ):
                 raise ValueError(
                     f"symbol '{loaded_name}' relies on runtime-guarded import in source module"
@@ -1117,7 +1182,11 @@ def _reconcile_symbol_imports_with_host(
     host_queued_res = _extract_module_import_statements(
         "\n".join(host_plan.missing_imports), source_mod=host_mod, is_package=is_host_pkg
     )
-    all_host_stmts: Dict[str, str] = dict(host_existing_res.stmts)
+    all_host_stmts: Dict[str, str] = {
+        k: v
+        for k, v in host_existing_res.stmts.items()
+        if k in host_existing_res.unconditional_names
+    }
     for qname, qstmt in host_queued_res.stmts.items():
         if qname in all_host_stmts and all_host_stmts[qname] != qstmt:
             merged_q = _merge_additive_submodule_import(
@@ -1154,6 +1223,27 @@ def _reconcile_symbol_imports_with_host(
                         f"conflicting imported symbol '{hname}' across clone sources"
                     )
 
+    for gname in host_existing_res.guarded_names - host_existing_res.unconditional_names:
+        if gname not in symbol_to_stmt:
+            continue
+        if host_defs is not None and gname in host_defs:
+            raise ValueError(
+                f"conflicting imported symbol '{gname}' rebound by local definition within host module"
+            )
+        if gname in host_existing_res.rebound_conflicts:
+            raise ValueError(
+                f"conflicting imported symbol '{gname}' rebound within host module"
+            )
+        gstmt = host_existing_res.stmts.get(gname)
+        req_stmt = symbol_to_stmt[gname]
+        if gstmt is not None and req_stmt != gstmt:
+            req_targets = _extract_unaliased_import_targets(req_stmt, gname)
+            host_targets = _extract_unaliased_import_targets(gstmt, gname)
+            if req_targets is None or host_targets is None:
+                raise ValueError(
+                    f"conflicting imported symbol '{gname}' across clone sources"
+                )
+
     for sname in set(symbol_to_stmt.keys()) & host_imported:
         cand_stmt = symbol_to_stmt.pop(sname)
         if cand_stmt not in existing_and_queued:
@@ -1173,6 +1263,51 @@ def _reconcile_symbol_imports_with_host(
                 missing.append(stmt)
 
 
+def _collect_user_authored_typing_symbols(
+    scopes: Sequence[Dict[str, Any]],
+    helper_tree: Optional[ast.AST],
+) -> Set[str]:
+    """Collects typing symbol names originating from user annotations or helper body code."""
+    authored: Set[str] = set()
+    for sc in scopes:
+        for param in sc.get("param_details", ()) or ():
+            if isinstance(param, dict):
+                p_type = param.get("type")
+                if isinstance(p_type, str) and p_type.strip():
+                    authored.update(_extract_required_typing_imports(p_type))
+        ret_type = sc.get("return_type")
+        if isinstance(ret_type, str) and ret_type.strip():
+            authored.update(_extract_required_typing_imports(ret_type))
+    if isinstance(helper_tree, ast.Module):
+        for stmt in helper_tree.body:
+            if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for body_stmt in stmt.body:
+                for node in ast.walk(body_stmt):
+                    if isinstance(node, ast.AnnAssign) and node.annotation is not None:
+                        _collect_typing_names_from_annotation(node.annotation, authored)
+                    elif is_type_alias_node(node):
+                        val = getattr(node, "value", None)
+                        if isinstance(val, ast.AST):
+                            _collect_typing_names_from_annotation(val, authored)
+                    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        if node.returns is not None:
+                            _collect_typing_names_from_annotation(node.returns, authored)
+                        nested_args = (
+                            list(getattr(node.args, "posonlyargs", ()))
+                            + list(node.args.args)
+                            + list(node.args.kwonlyargs)
+                            + ([node.args.vararg] if node.args.vararg else [])
+                            + ([node.args.kwarg] if node.args.kwarg else [])
+                        )
+                        for arg in nested_args:
+                            if arg.annotation is not None:
+                                _collect_typing_names_from_annotation(
+                                    arg.annotation, authored
+                                )
+    return authored
+
+
 def _collect_host_missing_imports(
     host_plan: _FilePatchPlan,
     helper_code: str,
@@ -1181,6 +1316,8 @@ def _collect_host_missing_imports(
     host_mod: Optional[str] = None,
     is_host_pkg: bool = False,
     enclosing_class_defs: Optional[AbstractSet[str]] = None,
+    enclosing_class_type_params: Optional[AbstractSet[str]] = None,
+    extra_scopes: Sequence[Dict[str, Any]] = (),
 ) -> List[str]:
     """Computes all required imports for a host plan receiving extracted helper_code.
 
@@ -1223,8 +1360,9 @@ def _collect_host_missing_imports(
         )
         source_info.append((s_res, s_res.wildcards, _extract_module_defined_names(src_text)))
 
-    class_defs_set: Set[str] = set(enclosing_class_defs or ())
-    non_typing_symbols: Set[str] = set(host_defs or ()) | class_defs_set
+    class_header_defs: Set[str] = set(enclosing_class_defs or ())
+    class_tp_defs: Set[str] = set(enclosing_class_type_params or ())
+    non_typing_symbols: Set[str] = set(host_defs or ()) | class_header_defs | class_tp_defs
     for name, stmt in local_import_stmts.items():
         if not _is_typing_module_import(stmt):
             non_typing_symbols.add(name)
@@ -1241,7 +1379,20 @@ def _collect_host_missing_imports(
             if not _is_typing_module_import(stmt):
                 non_typing_symbols.add(name)
 
+    helper_tree = safe_parse_ast(dedent_source_text(helper_code))
     needed_typing = _extract_required_typing_imports(helper_code)
+    user_authored_typing = _collect_user_authored_typing_symbols(
+        [scope, *extra_scopes], helper_tree
+    )
+    for sym in needed_typing:
+        if (
+            sym in non_typing_symbols
+            and sym in _SYNTHESIZED_TYPING_SYMBOLS
+            and sym not in user_authored_typing
+        ):
+            raise ValueError(
+                f"synthesized typing symbol '{sym}' collides with non-typing definition '{sym}'"
+            )
     missing_typing = [
         s
         for s in needed_typing
@@ -1250,17 +1401,18 @@ def _collect_host_missing_imports(
     if missing_typing:
         missing.append(f"from typing import {', '.join(sorted(missing_typing))}")
 
-    helper_tree = safe_parse_ast(dedent_source_text(helper_code))
     if helper_tree is None or not source_texts:
         return missing
 
     sym_visitor = _run_helper_symbol_visitor(helper_tree)
     if sym_visitor is None:
         free_names: Set[str] = set()
+        header_only_free_names: Set[str] = set()
         module_defined_in_helper: Set[str] = set()
         helper_local_imported_names: Set[str] = set()
     else:
         free_names = sym_visitor.free_names
+        header_only_free_names = sym_visitor.header_free_names - sym_visitor.body_free_names
         module_defined_in_helper = sym_visitor.module_defined_names
         helper_local_imported_names = sym_visitor.local_imported_names
     is_same_file_host = (
@@ -1276,10 +1428,11 @@ def _collect_host_missing_imports(
         source_bound_names.update(s_res.stmts.keys())
         source_bound_names.update(s_defs)
 
+    class_scoped_ignored = class_tp_defs | (class_header_defs & header_only_free_names)
     ignored_names = (
         (_BUILTIN_NAMES - source_bound_names)
         | (module_defined_in_helper - free_names)
-        | class_defs_set
+        | class_scoped_ignored
         | (set(needed_typing) - source_bound_names - non_typing_symbols)
     )
     symbol_to_stmt: Dict[str, str] = dict(local_import_stmts)

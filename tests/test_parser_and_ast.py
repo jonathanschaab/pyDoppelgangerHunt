@@ -1337,3 +1337,19 @@ def test_batch_83_comprehension_in_method_argument_annotation(tmp_path: Path) ->
     assert len(comp_units) == 2
     for comp in comp_units:
         assert comp.get("enclosing_class") == "Handler"
+
+
+def test_parser_call_sequence_accepts_tuples_and_preserves_add_kwargs() -> None:
+    """Verifies extract_call_sequence handles tuples and idiom canonicalizer preserves .add() kwargs."""
+    import ast  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.parser import (  # pylint: disable=import-outside-toplevel
+        _IdiomCanonicalizer,
+        extract_call_sequence,
+    )
+
+    tree = ast.parse("foo()\nbar()\n")
+    assert extract_call_sequence(tuple(tree.body)) == ["foo", "bar"]
+
+    kw_src = "q = set()\nfor x in xs:\n    q.add(x, prio=1)\n"
+    canon = _IdiomCanonicalizer().visit(ast.parse(kw_src))
+    assert any(isinstance(node, ast.For) for node in ast.walk(canon))

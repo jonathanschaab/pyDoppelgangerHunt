@@ -110,11 +110,16 @@ def _fallback_parse_gates_toml(text: str) -> Dict[str, Any]:
         if not line:
             continue
 
-        section_match = re.match(r"^\[([a-zA-Z0-9_\.]+)\]$", line)
-        if section_match:
-            current_section = section_match.group(1)
+        if line.startswith("["):
+            section_match = re.match(
+                r"^\[\s*([a-zA-Z0-9_\-]+(?:\s*\.\s*[a-zA-Z0-9_\-]+)*)\s*\]$", line
+            )
+            if not section_match:
+                raise ValueError(f"Malformed or unsupported TOML section header: {line!r}")
+            parts_sec = [p.strip() for p in section_match.group(1).split(".")]
+            current_section = ".".join(parts_sec)
             cursor = data
-            for part in current_section.split("."):
+            for part in parts_sec:
                 if part not in cursor:
                     cursor[part] = {}
                 cursor = cursor[part]
@@ -224,7 +229,10 @@ def run_gates(
         print(_red("No gates found in specification."), file=sys.stderr)
         return 1
 
-    sorted_gate_keys = sorted(gates_dict.keys(), key=lambda k: int(k) if k.isdigit() else k)
+    sorted_gate_keys = sorted(
+        gates_dict.keys(),
+        key=lambda k: (0, int(k)) if str(k).isdigit() else (1, str(k)),
+    )
 
     if list_only:
         print(_cyan("\nAvailable Quality Gates:"))
@@ -241,9 +249,10 @@ def run_gates(
             print(f"   Command: {cmd}\n")
         return 0
 
-    py_ver = sys.version_info[:2]
-    py_ver_str = f"{py_ver[0]}.{py_ver[1]}"
+    py_ver_full = tuple(sys.version_info[:3])
+    py_ver_str = f"{py_ver_full[0]}.{py_ver_full[1]}"
     python_exe = sys.executable
+    spec_cwd = str(spec_path.resolve().parent)
 
     print(_cyan("\n========================================================"))
     print(_cyan(" pyDoppelgangerHunt Quality Gates (gates.toml)"))
@@ -262,7 +271,7 @@ def run_gates(
         name = g.get("name", f"Gate {gate_num}")
         min_python = g.get("min_python")
 
-        if target_gate and target_gate not in (gate_num, gate_id):
+        if target_gate is not None and target_gate not in (gate_num, gate_id):
             continue
 
         total_selected += 1
@@ -274,7 +283,7 @@ def run_gates(
         # Check Python version constraint
         if min_python:
             req_ver = _parse_version(str(min_python))
-            if py_ver < req_ver:
+            if tuple(sys.version_info[: len(req_ver)]) < req_ver:
                 print(_yellow(f"[SKIPPED] Gate {gate_num}: {name} (Requires Python >={min_python}, current: {py_ver_str})\n"))
                 skipped_count += 1
                 continue
@@ -295,7 +304,7 @@ def run_gates(
             else:
                 exec_cmd = cmd
 
-            proc = subprocess.run(exec_cmd, shell=True, check=False)
+            proc = subprocess.run(exec_cmd, shell=True, check=False, cwd=spec_cwd)
             if proc.returncode != 0:
                 print(_red(f"\n[FAILED] Gate {gate_num}: {name}"))
                 print(_red(f"Command failed with exit code {proc.returncode}: {cmd}\n"))

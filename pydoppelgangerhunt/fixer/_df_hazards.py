@@ -9,7 +9,7 @@ from __future__ import annotations
 import ast
 import builtins
 import logging
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from pydoppelgangerhunt.config import (
     resolve_closure_strictness_mode,
@@ -39,19 +39,23 @@ from pydoppelgangerhunt.fixer._df_cache import (
     _store_lru_cache_entry,
     analysis_session,
 )
+from pydoppelgangerhunt.parser import iter_nested_scope_header_nodes
 from pydoppelgangerhunt.fixer._df_span_index import _resolve_unit_ast_end_col
 from pydoppelgangerhunt.fixer._df_closures import (
     _collect_pre_unit_closures,
     _extract_scope_escaping_bindings,
     _extract_scope_local_names,
     _extract_single_node_local_names,
+    _node_strictly_encloses_bounds,
 )
 from pydoppelgangerhunt.fixer._df_visitors import (
     _DownstreamReadVisitor,
     _StrictPostLineVisitor,
     _VisitorPassMode,
+    _extract_direct_or_builtin_callee_name,
     _extract_scope_stmts,
     _extract_unit_live_in_names,
+    _is_ast_node_within_unit_bounds,
 )
 from pydoppelgangerhunt.fixer.source import _find_innermost_enclosing_node
 
@@ -60,18 +64,90 @@ logger = logging.getLogger(__name__)
 _BUILTIN_NAMES: Set[str] = set(dir(builtins))
 
 
+def _unit_lies_in_callable_header_expr(
+    node: ast.AST,
+    u_start: int,
+    u_end: int,
+    u_start_col: Optional[int],
+    u_end_col: Optional[int],
+) -> bool:
+    """Returns True when unit lies on a decorator line before def or within a callable header expression."""
+    def_lineno = getattr(node, "lineno", None)
+    if isinstance(def_lineno, int) and u_end < def_lineno:
+        return True
+    return any(
+        _is_ast_node_within_unit_bounds(
+            hdr,
+            u_start,
+            u_end,
+            u_end_col=u_end_col,
+            u_start_col=u_start_col,
+        )
+        or _node_strictly_encloses_bounds(
+            hdr,
+            u_start,
+            u_end,
+            u_start_col=u_start_col,
+            u_end_col=u_end_col,
+        )
+        for hdr in iter_nested_scope_header_nodes(node)
+    )
+
+
 def _resolve_downstream_scope_node(
     source_text: str,
     unit: Dict[str, Any],
     tree: Optional[ast.AST],
 ) -> Optional[ast.AST]:
-    """Resolves the innermost enclosing function AST node or falls back to module scope."""
-    enc = _find_innermost_enclosing_node(
-        source_text, unit, (ast.FunctionDef, ast.AsyncFunctionDef), tree=tree
-    )
-    if enc is not None:
-        return enc[0]
-    return _parse_source_tree(source_text, tree=tree)
+    """Resolves the innermost enclosing function AST node whose body encloses unit, or falls back to module scope."""
+    parsed = _parse_source_tree(source_text, tree=tree)
+    if parsed is None:
+        return None
+    bounds = _get_valid_unit_bounds(unit)
+    if bounds is None:
+        enc = _find_innermost_enclosing_node(
+            source_text, unit, (ast.FunctionDef, ast.AsyncFunctionDef), tree=parsed
+        )
+        return enc[0] if enc is not None else parsed
+    u_start, u_end = bounds
+    u_start_col = _extract_unit_start_col(unit)
+    u_end_col = _extract_unit_end_col(unit)
+    best_node: Optional[ast.AST] = None
+    best_span: Optional[int] = None
+    for node in ast.walk(parsed):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        decs = getattr(node, "decorator_list", ())
+        n_start = min(
+            [getattr(node, "lineno", 0) or 0]
+            + [getattr(d, "lineno", 0) or 0 for d in decs if getattr(d, "lineno", None)]
+        )
+        n_end = getattr(node, "end_lineno", None) or getattr(node, "lineno", 0) or 0
+        if not (n_start <= u_start and u_end <= n_end):
+            continue
+        def_lineno = getattr(node, "lineno", n_start) or n_start
+        node_col = getattr(node, "col_offset", 0) or 0
+        if (
+            unit.get("kind")
+            not in ("function", "method", "async_function", "async_method", "closure")
+            and u_start in (n_start, def_lineno)
+            and u_end == n_end
+            and (
+                def_lineno < n_end
+                or u_start_col is None
+                or u_start_col <= node_col
+            )
+        ):
+            continue
+        if _unit_lies_in_callable_header_expr(
+            node, u_start, u_end, u_start_col, u_end_col
+        ):
+            continue
+        span = n_end - n_start
+        if best_span is None or span < best_span:
+            best_span = span
+            best_node = node
+    return best_node if best_node is not None else parsed
 
 
 def _find_enclosing_loops(
@@ -143,14 +219,43 @@ def _stmts_enclose_unit(stmts: Sequence[ast.stmt], u_start: int, u_end: int) -> 
     return s_start <= u_start and u_end <= s_end
 
 
-def _nodes_load_any_name(nodes: Iterable[ast.AST], names: Set[str]) -> bool:
-    """Checks whether any AST node in the sequence loads one of the given variable names."""
+def _nodes_load_any_name(
+    nodes: Iterable[ast.AST],
+    names: Set[str],
+    *,
+    is_module_scope: bool = False,
+    pre_unit_captured: AbstractSet[str] = frozenset(),
+) -> bool:
+    """Checks whether any AST node observes names via load, deletion, dynamic reflection, or pre-unit closure call."""
+    has_captured_output = bool(pre_unit_captured and not names.isdisjoint(pre_unit_captured))
+    dynamic_funcs = _DownstreamReadVisitor._DYNAMIC_READ_FUNCS  # pylint: disable=protected-access
     for node in nodes:
         for sub in ast.walk(node):
-            if (
-                isinstance(sub, ast.Name)
-                and isinstance(sub.ctx, ast.Load)
-                and sub.id in names
+            if isinstance(sub, ast.Name) and sub.id in names and isinstance(sub.ctx, (ast.Load, ast.Del)):
+                return True
+            if isinstance(sub, ast.ImportFrom) and any(
+                alias.name == "*" for alias in sub.names
+            ):
+                return True
+            if isinstance(sub, ast.Call):
+                if has_captured_output:
+                    return True
+                func_name = _extract_direct_or_builtin_callee_name(sub.func)
+                if func_name in dynamic_funcs and (
+                    func_name != "globals" or is_module_scope
+                ):
+                    return True
+            elif has_captured_output and isinstance(
+                sub,
+                (
+                    ast.Await,
+                    ast.With,
+                    ast.AsyncWith,
+                    ast.For,
+                    ast.AsyncFor,
+                    ast.Attribute,
+                    ast.Subscript,
+                ),
             ):
                 return True
     return False
@@ -172,7 +277,7 @@ def _get_scope_try_and_with_blocks(
     return _get_or_compute_scope_cached(_SessionBucket.TRY_WITH, scope_node, _compute)
 
 
-def _execute_read_pass(
+def _execute_read_pass_with_dynamic(
     scope_node: ast.AST,
     visitor_cls: type,
     u_start: int,
@@ -183,8 +288,8 @@ def _execute_read_pass(
     pass_mode: _VisitorPassMode,
     is_module: bool,
     u_start_col: Optional[int] = None,
-) -> Set[str]:
-    """Runs a downstream read visitor pass over a scope node and returns loaded names."""
+) -> Tuple[Set[str], bool]:
+    """Runs a downstream read visitor pass over a scope node and returns (loaded_names, has_dynamic_read)."""
     visitor = visitor_cls(
         u_start,
         u_end,
@@ -200,7 +305,34 @@ def _execute_read_pass(
     )
     for stmt in _extract_scope_stmts(scope_node):
         visitor.visit(stmt)
-    return set(visitor.loaded)
+    return set(visitor.loaded), bool(visitor.has_dynamic_read)
+
+
+def _execute_read_pass(
+    scope_node: ast.AST,
+    visitor_cls: type,
+    u_start: int,
+    u_end: int,
+    u_end_col: Optional[int],
+    candidates: Optional[Set[str]],
+    enclosing_loops: Sequence[Tuple[int, int]],
+    pass_mode: _VisitorPassMode,
+    is_module: bool,
+    u_start_col: Optional[int] = None,
+) -> Set[str]:
+    """Runs a downstream read visitor pass over a scope node and returns loaded names."""
+    return _execute_read_pass_with_dynamic(
+        scope_node,
+        visitor_cls,
+        u_start,
+        u_end,
+        u_end_col,
+        candidates,
+        enclosing_loops,
+        pass_mode,
+        is_module,
+        u_start_col=u_start_col,
+    )[0]
 
 
 def _scope_reads_outputs_after_line(
@@ -227,10 +359,18 @@ def _scope_reads_outputs_after_line(
     )
     if not output_set.isdisjoint(escaping_bindings):
         return True
+    pre_unit_captured = _collect_pre_unit_closures(
+        scope_node,
+        stmt_start,
+        candidates=output_set,
+        u_start_col=start_col,
+    )
+    if not output_set.isdisjoint(pre_unit_captured):
+        return True
     enclosing_loops = _find_enclosing_loops(scope_node, stmt_start, stmt_end)
     is_module = isinstance(scope_node, ast.Module)
 
-    after_reads = _execute_read_pass(
+    after_reads, after_has_dynamic = _execute_read_pass_with_dynamic(
         scope_node,
         _StrictPostLineVisitor,
         stmt_end,
@@ -241,7 +381,7 @@ def _scope_reads_outputs_after_line(
         _VisitorPassMode.AFTER_UNIT,
         is_module,
     )
-    if not output_set.isdisjoint(after_reads):
+    if after_has_dynamic or not output_set.isdisjoint(after_reads):
         return True
 
     if enclosing_loops:
@@ -327,6 +467,12 @@ def _enclosing_try_reads_outputs(
     and streams)."""
     if scope_node is None or not outputs:
         return False
+    is_module_scope = isinstance(scope_node, ast.Module)
+    pre_unit_captured = _collect_pre_unit_closures(
+        scope_node,
+        u_start,
+        candidates=outputs,
+    )
     try:
         for node in _get_scope_try_and_with_blocks(scope_node):
             if isinstance(node, (ast.With, ast.AsyncWith)):
@@ -358,10 +504,18 @@ def _enclosing_try_reads_outputs(
                 if not (in_body or in_orelse or in_handler):
                     continue
 
+                def _reads_any(target_nodes: Sequence[ast.AST]) -> bool:
+                    return _nodes_load_any_name(
+                        target_nodes,
+                        outputs,
+                        is_module_scope=is_module_scope,
+                        pre_unit_captured=pre_unit_captured,
+                    )
+
                 # In body, else, or except blocks, finally executes on abnormal exit (e.g. gen.close()).
                 # If finally reads needed outputs, reject to prevent silent data loss or
                 # UnboundLocalError.
-                if _nodes_load_any_name(finalbody_nodes, outputs):
+                if _reads_any(finalbody_nodes):
                     return True
 
                 all_try_stmts = (
@@ -398,7 +552,7 @@ def _enclosing_try_reads_outputs(
                         handler_nodes.extend(getattr(handler, "body", []))
                         if getattr(handler, "type", None):
                             handler_nodes.append(handler.type)
-                    if _nodes_load_any_name(handler_nodes, outputs):
+                    if _reads_any(handler_nodes):
                         return True
 
                     # If any reachable handler can fall through (e.g. swallows GeneratorExit or
@@ -639,6 +793,9 @@ def collect_downstream_read_names(
                 if candidates is not None:
                     loaded.update(candidates)
                 else:
+                    for name in _extract_scope_local_names(scope_node):
+                        if name not in _BUILTIN_NAMES and not name.startswith("__"):
+                            loaded.add(name)
                     for subnode in ast.walk(scope_node):
                         if isinstance(subnode, ast.Name) and isinstance(
                             subnode.ctx, (ast.Store, ast.Load)

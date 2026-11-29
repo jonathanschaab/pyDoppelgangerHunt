@@ -3899,3 +3899,56 @@ def test_cli_structured_stdout_isolation_medoid_and_numeric_validation(
     with pytest.raises(SystemExit) as exc_float:
         main([str(repo), "--config", str(bad_cfg)])
     assert exc_float.value.code == 2
+
+
+def test_toml_fallback_multiline_strings_unicode_escapes_and_cli_cluster_freq(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verifies fallback TOML triple-quoted parsing, strict unicode escapes, config cluster, and frequency bounds."""
+    import sys as _sys  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.cli import main as cli_main  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.config import (  # pylint: disable=import-outside-toplevel
+        _load_raw_toml_section,
+        _unescape_toml_basic_string,
+    )
+
+    assert _unescape_toml_basic_string(r"\u0x41") == r"\u0x41"
+    assert _unescape_toml_basic_string(r"\u+041") == r"\u+041"
+    assert _unescape_toml_basic_string(r"\uD800") == r"\uD800"
+    assert _unescape_toml_basic_string(r"\u0041") == "A"
+
+    monkeypatch.setitem(_sys.modules, "tomllib", None)
+    monkeypatch.setitem(_sys.modules, "tomli", None)
+    p1 = tmp_path / "ml_close.toml"
+    p1.write_text(
+        '[project]\nclassifiers = [\n    """\n    hello\n"""]\n\n[tool.pydoppelgangerhunt]\nthreshold = 0.75\n',
+        encoding="utf-8",
+    )
+    assert _load_raw_toml_section(p1, "pydoppelgangerhunt") == {"threshold": 0.75}
+
+    p2 = tmp_path / "triple_scalar.toml"
+    p2.write_text('[tool.pydoppelgangerhunt]\nclosure_strictness = """pedantic"""\n', encoding="utf-8")
+    assert _load_raw_toml_section(p2, "pydoppelgangerhunt") == {"closure_strictness": "pedantic"}
+
+    p3 = tmp_path / "triple_hash.toml"
+    p3.write_text(
+        '[project]\nclassifiers = ["""Uses "C#" """]\n\n[tool.pydoppelgangerhunt]\nthreshold = 0.75\n',
+        encoding="utf-8",
+    )
+    assert _load_raw_toml_section(p3, "pydoppelgangerhunt") == {"threshold": 0.75}
+
+    repo = tmp_path / "cluster_repo"
+    repo.mkdir()
+    dup_body = "def alpha(x):\n    a = x + 1\n    b = a * 2\n    c = b - 3\n    return c\n"
+    (repo / "a.py").write_text(dup_body, encoding="utf-8")
+    (repo / "b.py").write_text(dup_body.replace("alpha", "beta"), encoding="utf-8")
+    cfg_cluster = tmp_path / "cluster.toml"
+    cfg_cluster.write_text("[tool.pydoppelgangerhunt]\ncluster = true\nmin_lines = 4\nmin_tokens = 5\n", encoding="utf-8")
+    rc = cli_main([str(repo), "--config", str(cfg_cluster)])
+    assert rc == 1
+    assert "Clone Family" in capsys.readouterr().out
+
+    for bad_freq in ("nan", "inf", "-0.5", "1.5"):
+        with pytest.raises(SystemExit) as exc_freq:
+            cli_main([str(repo), "--max-index-frequency", bad_freq])
+        assert exc_freq.value.code == 2

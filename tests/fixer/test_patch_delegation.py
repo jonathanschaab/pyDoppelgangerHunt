@@ -3413,3 +3413,180 @@ def test_patch_delegation_module_cls_staticmethod_swapped_params_await_and_hoist
         cross_file_strategy="none",
     )
     assert patch_none == ""
+
+
+def test_subline_genexp_delegation_preserves_call_parens(tmp_path: Path) -> None:
+    """Sub-line generator expression delegation retains call parentheses instead of pasting tokens."""
+    src = (
+        "def total_a(items):\n"
+        "    return sum(x * 2 + 1 for x in items if x > 0)\n\n"
+        "def total_b(items):\n"
+        "    return sum(x * 2 + 1 for x in items if x > 0)\n"
+    )
+    f = tmp_path / "gen_call.py"
+    f.write_text(src, encoding="utf-8")
+    u1 = {"file": str(f), "name": "total_a:g", "kind": "comprehension", "start": 2, "end": 2, "start_col": 14, "end_col": 49}
+    u2 = {"file": str(f), "name": "total_b:g", "kind": "comprehension", "start": 5, "end": 5, "start_col": 14, "end_col": 49}
+    patch = generate_refactoring_patch([(1.0, u1, u2)], repo_root=str(tmp_path), replace_clones=True)
+    assert "+    return sum(_shared_total_a_total_b(items))" in patch
+    assert "sum_shared_" not in patch
+
+
+def test_receiver_ordering_and_permuted_expr_identity_preserved(tmp_path: Path) -> None:
+    """Custom receivers (me, this) and identity-mapped permuted expressions keep argument order intact."""
+    src_rec = (
+        "class A:\n"
+        "    def compute(me, this):\n"
+        "        return me.scale * this + 1\n\n"
+        "class B:\n"
+        "    def calculate(me, this):\n"
+        "        return me.scale * this + 1\n"
+    )
+    f_rec = tmp_path / "custom_rec.py"
+    f_rec.write_text(src_rec, encoding="utf-8")
+    patch_rec = generate_refactoring_patch(
+        [(
+            1.0,
+            {"file": str(f_rec), "name": "A.compute", "kind": "method", "start": 2, "end": 3},
+            {"file": str(f_rec), "name": "B.calculate", "kind": "method", "start": 6, "end": 7},
+        )],
+        repo_root=str(tmp_path),
+        replace_clones=True,
+    )
+    assert "+def _shared_compute_calculate(me: Any, this: Any) -> Any:" in patch_rec
+    assert "+        return _shared_compute_calculate(me, this)" in patch_rec
+
+    src_expr = (
+        "def m1(self, this):\n"
+        "    return (this - self) * (this + self) + this\n\n"
+        "def m2(this, self):\n"
+        "    return (this - self) * (this + self) + this\n"
+    )
+    f_expr = tmp_path / "perm_expr.py"
+    f_expr.write_text(src_expr, encoding="utf-8")
+    patch_expr = generate_refactoring_patch(
+        [(
+            1.0,
+            {"file": str(f_expr), "name": "m1:e", "kind": "complex_expr", "start": 2, "end": 2},
+            {"file": str(f_expr), "name": "m2:e", "kind": "complex_expr", "start": 5, "end": 5},
+        )],
+        repo_root=str(tmp_path),
+        replace_clones=True,
+    )
+    assert "+    return _shared_m1_m2(self, this)" in patch_expr
+    assert "_shared_m1_m2(this, self)" not in patch_expr
+
+
+def test_module_helpers_placed_independently_before_import_time_callers(tmp_path: Path) -> None:
+    """Independent per-helper placement keeps early helpers ahead of import-time callers."""
+    src = (
+        "def early1(x):\n"
+        "    y = x + 1\n"
+        "    return y * 2\n\n"
+        "def early2(x):\n"
+        "    y = x + 1\n"
+        "    return y * 2\n\n"
+        "BOOT = early1(5)\n\n"
+        "class LateType:\n"
+        "    pass\n\n"
+        "def late1(y: LateType):\n"
+        "    z = y\n"
+        "    return z\n\n"
+        "def late2(y: LateType):\n"
+        "    z = y\n"
+        "    return z\n"
+    )
+    f = tmp_path / "boot_order.py"
+    f.write_text(src, encoding="utf-8")
+    patch = generate_refactoring_patch(
+        [
+            (
+                1.0,
+                {"file": str(f), "name": "early1", "kind": "function", "start": 1, "end": 3},
+                {"file": str(f), "name": "early2", "kind": "function", "start": 5, "end": 7},
+            ),
+            (
+                1.0,
+                {"file": str(f), "name": "late1", "kind": "function", "start": 14, "end": 16},
+                {"file": str(f), "name": "late2", "kind": "function", "start": 18, "end": 20},
+            ),
+        ],
+        repo_root=str(tmp_path),
+        replace_clones=True,
+    )
+    early_pos = patch.find("+def _shared_early1_early2")
+    boot_pos = patch.find("BOOT = early1(5)")
+    late_class_pos = patch.find("class LateType:")
+    late_helper_pos = patch.find("+def _shared_late1_late2")
+    assert 0 <= early_pos < boot_pos < late_class_pos < late_helper_pos
+
+
+def test_async_gen_delegation_avoids_enclosing_item_and_preserves_crlf(tmp_path: Path) -> None:
+    """Async generator subroutine delegation avoids shadowing enclosing _item and preserves CRLF."""
+    src_async = (
+        "async def stream_a(xs):\n"
+        "    _item = 'sentinel'\n"
+        "    if xs:\n"
+        "        for v in xs:\n"
+        "            yield v * 2\n"
+        "    yield _item\n\n"
+        "async def stream_b(xs):\n"
+        "    _item = 'sentinel'\n"
+        "    if xs:\n"
+        "        for v in xs:\n"
+        "            yield v * 2\n"
+        "    yield _item\n"
+    )
+    f_a = tmp_path / "async_item.py"
+    f_a.write_text(src_async, encoding="utf-8")
+    patch_a = generate_refactoring_patch(
+        [(
+            1.0,
+            {"file": str(f_a), "name": "stream_a:if", "kind": "compound_block", "start": 3, "end": 5},
+            {"file": str(f_a), "name": "stream_b:if", "kind": "compound_block", "start": 10, "end": 12},
+        )],
+        repo_root=str(tmp_path),
+        replace_clones=True,
+    )
+    assert "+    async for _pdh_item in _shared_stream_a_stream_b(xs):" in patch_a
+    assert "+    async for _item in " not in patch_a
+
+    src_crlf = (
+        'def f1(x: str = """a")b:c"""):\r\n'
+        "    y = x.strip()\r\n"
+        "    return y\r\n\r\n"
+        'def f2(x: str = """a")b:c"""):\r\n'
+        "    y = x.strip()\r\n"
+        "    return y\r\n"
+    )
+    from pydoppelgangerhunt.fixer._patch_delegation import (  # pylint: disable=import-outside-toplevel
+        _build_unit_delegation_call,
+    )
+    from pydoppelgangerhunt.source_lines import (  # pylint: disable=import-outside-toplevel
+        split_source_lines,
+    )
+
+    delegated_crlf = _build_unit_delegation_call(
+        {"file": "crlf_mod.py", "name": "f1", "kind": "function", "start": 1, "end": 3},
+        src_crlf,
+        split_source_lines(src_crlf),
+        effective_binding="module",
+        helper_name="_shared_f1_f2",
+        inputs=["x"],
+        outputs=[],
+        scope={"inputs": ["x"], "has_return": True},
+    )
+    assert delegated_crlf == 'def f1(x: str = """a")b:c"""):\r\n    return _shared_f1_f2(x)\r\n'
+    assert "\n" not in delegated_crlf.replace("\r\n", "")
+
+    sub_crlf = _build_unit_delegation_call(
+        {"file": "crlf_mod.py", "name": "f1:body", "kind": "basic_block", "start": 2, "end": 3},
+        src_crlf,
+        split_source_lines(src_crlf),
+        effective_binding="module",
+        helper_name="_shared_f1_f2",
+        inputs=["x"],
+        outputs=["y"],
+        scope={"inputs": ["x"], "has_return": True},
+    )
+    assert sub_crlf == "    return _shared_f1_f2(x)\r\n"

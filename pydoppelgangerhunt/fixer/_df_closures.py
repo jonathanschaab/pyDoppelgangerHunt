@@ -23,6 +23,7 @@ from typing import (
 from pydoppelgangerhunt.fixer._df_cfg import (  # pylint: disable=unused-import,useless-import-alias
     _extract_compound_header_nodes,
     _extract_import_bound_names,
+    _extract_target_bound_names,
     _extract_type_alias_name,
     _extract_type_alias_or_pattern_name,
     _extract_type_param_names,
@@ -335,11 +336,7 @@ def _extract_single_node_local_names(
 
     if isinstance(scope_node, _COMPREHENSION_TYPES):
         for gen in scope_node.generators:
-            for t_node in ast.walk(gen.target):
-                if isinstance(t_node, ast.Name) and isinstance(
-                    t_node.ctx, ast.Store
-                ):
-                    names.add(t_node.id)
+            names.update(_extract_target_bound_names(gen.target))
         return names
 
     is_fn_like_scope = not isinstance(scope_node, (ast.ClassDef, ast.Module))
@@ -401,7 +398,7 @@ def _extract_single_node_local_names(
             if (
                 ignore_stdlib_builtin_imports
                 and getattr(curr, "level", 0) == 0
-                and curr.module in ("builtins", "__builtins__")
+                and curr.module == "builtins"
             ):
                 for alias in curr.names:
                     if alias.asname and alias.asname != alias.name:
@@ -779,7 +776,7 @@ def _node_has_star_import_uncached(root: ast.AST) -> bool:
         isinstance(node, ast.ImportFrom)
         and not (
             getattr(node, "level", 0) == 0
-            and node.module in ("builtins", "__builtins__")
+            and node.module == "builtins"
         )
         and any(alias.name == "*" for alias in node.names)
         for node in ast.walk(root)
@@ -1506,6 +1503,34 @@ def _extract_scope_nonlocals_and_outer_globals(
     return nonlocal_names, outer_globals
 
 
+def _extract_direct_scope_decls(
+    scope_node: ast.AST,
+    *,
+    is_global: bool = False,
+) -> Set[str]:
+    """Extracts variable names declared nonlocal (or global) directly in scope_node."""
+    names: Set[str] = set()
+    raw_body = getattr(scope_node, "body", None)
+    if not isinstance(raw_body, (list, tuple)):
+        return names
+    stack: List[ast.AST] = list(raw_body)
+    while stack:
+        curr = stack.pop()
+        if isinstance(curr, _INNER_SCOPE_TYPES):
+            continue
+        if isinstance(curr, (ast.Global, ast.Nonlocal)):
+            if is_global == isinstance(curr, ast.Global):
+                names.update(curr.names)
+            continue
+        stack.extend(ast.iter_child_nodes(curr))
+    return names
+
+
+def _extract_direct_scope_globals(scope_node: ast.AST) -> Set[str]:
+    """Extracts variable names declared global directly within scope_node's body."""
+    return _extract_direct_scope_decls(scope_node, is_global=True)
+
+
 def _extract_chain_nonlocals_and_outer_globals(
     enclosing_chain: Sequence[Tuple[int, int, ast.AST]],
     u_start: int,
@@ -1537,13 +1562,7 @@ def _extract_chain_nonlocals_and_outer_globals(
     ]
     if len(fn_scopes_in_chain) > 1:
         for idx_fn, outer_fn in enumerate(fn_scopes_in_chain[:-1]):
-            _, outer_og = _extract_scope_nonlocals_and_outer_globals(
-                outer_fn,
-                u_start,
-                u_end,
-                u_start_col=u_start_col,
-                u_end_col=u_end_col,
-            )
+            outer_og = _extract_direct_scope_globals(outer_fn)
             if outer_og:
                 inner_locals: Set[str] = set()
                 for inner_fn in fn_scopes_in_chain[idx_fn + 1 :]:

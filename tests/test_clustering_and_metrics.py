@@ -463,9 +463,24 @@ def test_parser_matcher_clustering_and_baseline_invariants(tmp_path: Path) -> No
     base_file = tmp_path / "base.json"
     u1 = {"file": "MyPkg/Foo.py", "name": "alpha", "tokens": ["A"] * 10}
     u2 = {"file": "MyPkg/Bar.py", "name": "beta", "tokens": ["A"] * 10}
-    record_baseline([(1.0, u1, u2)], str(base_file), target=tmp_path, threshold=0.9)  # type: ignore[arg-type]
+    record_baseline([(1.0, u1, u2)], str(base_file), target=tmp_path, threshold=0.9)
     loaded = load_baseline(str(base_file))
     u1_edited = {**u1, "tokens": ["A"] * 9 + ["B"]}
     rem, suppressed = filter_clones_by_baseline([(0.95, u1_edited, u2)], loaded, target=str(tmp_path))
     assert suppressed == 1
     assert rem == []
+
+
+def test_complete_linkage_does_not_merge_absent_edges_at_zero_floor() -> None:
+    """Verifies complete-linkage clustering rejects pairs without an observed similarity edge."""
+    from pydoppelgangerhunt.clustering import cluster_clone_families  # pylint: disable=import-outside-toplevel
+
+    u1 = {"file": "a.py", "start": 1, "end": 5, "name": "f1"}
+    u2 = {"file": "b.py", "start": 1, "end": 5, "name": "f2"}
+    u3 = {"file": "c.py", "start": 1, "end": 5, "name": "f3"}
+    families = cluster_clone_families(
+        [(0.9, u1, u2), (0.9, u2, u3)],
+        linkage="complete",
+        min_similarity_floor=0.0,
+    )
+    assert all(fam["member_count"] <= 2 for fam in families)

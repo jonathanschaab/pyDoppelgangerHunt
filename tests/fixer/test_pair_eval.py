@@ -185,3 +185,51 @@ def test_preview_and_patch_share_pair_scope_evaluation_parity(tmp_path: Path) ->
     )
     assert patch == ""
     assert "severed closure cell" in suggestion.lower()
+
+
+def test_notebook_anchor_cross_cell_globals_and_receiver_attr_normalization() -> None:
+    """Verifies distinct notebook cells report cross-file global access and receiver attrs normalize this./klass."""
+    from pydoppelgangerhunt.fixer._df_pairing import resolve_clone_pair_outputs
+    from pydoppelgangerhunt.fixer._scope_visitor import _normalize_receiver_attr_name
+
+    sc_glob: Dict[str, Any] = {
+        "is_control_flow_safe": True,
+        "control_flow_hazards": [],
+        "globals": ["G"],
+        "is_async": False,
+        "has_yield": False,
+    }
+    rej = classify_pair_rejection_reasons(
+        {"file": "nb.ipynb#cell_1", "start": 1, "end": 2},
+        {"file": "nb.ipynb#cell_2", "start": 1, "end": 2},
+        sc_glob,
+        sc_glob,
+        pair_skip_reason=None,
+        has_async_gen_hazard=False,
+    )
+    assert "cross-file global access" in rej.reasons
+    assert _normalize_receiver_attr_name("this.x", None) == "<rec>.x"
+    assert _normalize_receiver_attr_name("klass.y", None) == "<rec>.y"
+
+    # precomputed_outputs triggers strict output pairing in resolve_clone_pair_outputs
+    u1_pre = {
+        "file": "a.py",
+        "start": 1,
+        "end": 2,
+        "kind": "function",
+        "source_text": "def f1():\n    a = 1\n",
+        "precomputed_outputs": ["a"],
+    }
+    u2_pre = {
+        "file": "b.py",
+        "start": 1,
+        "end": 2,
+        "kind": "function",
+        "source_text": "def f2():\n    b = 1\n    c = 2\n",
+        "precomputed_outputs": ["b", "c"],
+    }
+    from pydoppelgangerhunt.fixer.scope import inspect_single_unit_scope
+
+    sc1_pre = inspect_single_unit_scope(u1_pre)
+    sc2_pre = inspect_single_unit_scope(u2_pre)
+    assert resolve_clone_pair_outputs(u1_pre, u2_pre, sc1_pre, sc2_pre) is None

@@ -5218,3 +5218,102 @@ def test_synthesis_preserves_output_return_after_nested_def_return() -> None:
     helper = synthesize_shared_helper_code(u1, u2)
     assert "return out, inner" in helper or "return inner, out" in helper
     assert_valid_python(helper)
+
+
+def test_whole_function_with_early_return_and_fallthrough_omits_trailing_return() -> None:
+    """Whole-function synthesis must not append a trailing return when falling off the end returns None."""
+    src = (
+        "def process_a(x):\n"
+        "    res = x + 1\n"
+        "    if res > 10:\n"
+        "        return res\n"
+        "    print('too small')\n\n"
+        "def process_b(x):\n"
+        "    res = x + 1\n"
+        "    if res > 10:\n"
+        "        return res\n"
+        "    print('too small')\n"
+    )
+    u1 = {"file": "m.py", "name": "process_a", "kind": "function", "start": 1, "end": 5, "source_text": src}
+    u2 = {"file": "m.py", "name": "process_b", "kind": "function", "start": 7, "end": 11, "source_text": src}
+    helper = synthesize_shared_helper_code(u1, u2)
+    assert "def _shared_process_a_process_b" in helper
+    assert helper.strip().endswith("print('too small')")
+    assert "res = None" not in helper
+    assert_valid_python(helper)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("tuple[()]", "tuple[()]"),
+        ("(int, str)", "(int, str)"),
+        ("(int,)", "(int,)"),
+        ("(int | str)", "Union[int, str]"),
+        ('"(int | None)"', '"Optional[int]"'),
+    ],
+)
+def test_normalize_pipe_unions_preserves_empty_and_tuple_parens(raw: str, expected: str) -> None:
+    """_normalize_pipe_unions keeps empty tuple parens and comma tuples intact while unwrapping grouping parens."""
+    from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=import-outside-toplevel
+        _normalize_pipe_unions,
+    )
+
+    assert _normalize_pipe_unions(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("annotation", "expected_symbols"),
+    [
+        ('def f(x: "Optional[int]") -> None: pass', ["Optional"]),
+        ('def f(x: List["Optional[int]"]) -> None: pass', ["List", "Optional"]),
+        ('def f(x: Literal["Optional"]) -> None: pass', ["Literal"]),
+        ('def f(x: Annotated["Optional[int]", "Union"]) -> None: pass', ["Annotated", "Optional"]),
+    ],
+)
+def test_extract_required_typing_imports_parses_forward_ref_strings_safely(
+    annotation: str, expected_symbols: List[str]
+) -> None:
+    """Stringified type annotations extract referenced typing symbols while ignoring Literal and Annotated metadata."""
+    from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=import-outside-toplevel
+        _extract_required_typing_imports,
+    )
+
+    assert _extract_required_typing_imports(annotation) == expected_symbols
+
+
+def test_resolve_pair_input_mapping_respects_nested_lambda_shadowing() -> None:
+    """Scope-aware canonicalization rejects swapped inputs when an inner lambda shadows an outer parameter."""
+    from pydoppelgangerhunt.fixer.synthesis import (  # pylint: disable=import-outside-toplevel
+        _resolve_pair_input_mapping,
+    )
+
+    src1 = "def f1(a, b):\n    fn = lambda a: b\n    return fn(a)\n"
+    src2 = "def f2(b, a):\n    fn = lambda a: a\n    return fn(b)\n"
+    u1 = {"file": "a.py", "name": "f1", "kind": "function", "start": 1, "end": 3, "source_text": src1}
+    u2 = {"file": "b.py", "name": "f2", "kind": "function", "start": 1, "end": 3, "source_text": src2}
+    assert _resolve_pair_input_mapping(u1, u2, ["a", "b"], ["b", "a"]) is None
+
+    src_equiv2 = "def f2(b, a):\n    fn = lambda x: a\n    return fn(b)\n"
+    u2_eq = {"file": "b.py", "name": "f2", "kind": "function", "start": 1, "end": 3, "source_text": src_equiv2}
+    assert _resolve_pair_input_mapping(u1, u2_eq, ["a", "b"], ["b", "a"]) is True
+
+
+def test_format_call_arguments_keeps_non_receiver_this_param_and_matches_primary_rank() -> None:
+    """Exact primary_receiver ranking prevents swapping custom receivers or dropping a parameter named this."""
+    args_same_cls = _format_call_arguments(
+        ["self", "this"],
+        [{"name": "self", "kind": "pos"}, {"name": "this", "kind": "pos"}],
+        receiver_to_omit="self",
+        target_inputs=["self", "this"],
+        primary_receiver="self",
+    )
+    assert args_same_cls == "this"
+
+    args_custom = _format_call_arguments(
+        ["me", "this"],
+        [{"name": "me", "kind": "pos"}, {"name": "this", "kind": "pos"}],
+        target_inputs=["me", "this"],
+        primary_receiver="me",
+    )
+    assert args_custom == "me, this"

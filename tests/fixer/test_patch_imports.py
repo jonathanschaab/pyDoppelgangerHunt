@@ -3184,3 +3184,97 @@ def test_patch_imports_local_shadow_aliased_conflict_submodules_and_non_typing_s
     canon_rel = _canonicalize_helper_relative_imports(indented_rel, [("pkg.mod", False)])
     assert '        msg = "café"; from pkg.sub import helper\n' in canon_rel
     assert_valid_python("class C:\n" + canon_rel)
+
+
+def test_patch_imports_guarded_host_additive_submod_multiline_rel_and_typing_collisions(
+    tmp_path: Path,
+) -> None:
+    """Verifies guarded host imports, cross-file guarded submodules, multiline relative prefix/suffix, and typing collisions."""
+    from pydoppelgangerhunt.fixer._patch_imports import (  # pylint: disable=import-outside-toplevel
+        _canonicalize_helper_relative_imports,
+        _collect_host_missing_imports,
+    )
+    from pydoppelgangerhunt.fixer._patch_delegation import (  # pylint: disable=import-outside-toplevel
+        _FilePatchPlan,
+    )
+
+    # 1. Host with only a runtime-guarded import still receives unconditional import
+    host_guarded = _FilePatchPlan(
+        tmp_path / "host.py",
+        "host.py",
+        'import os\nif os.name == "nt":\n    import json\n',
+    )
+    missing_g = _collect_host_missing_imports(
+        host_plan=host_guarded,
+        helper_code="def _shared(v):\n    return json.dumps(v)\n",
+        scope={"globals": [], "local_imports": []},
+        source_texts=[("import json\ndef a(v): return json.dumps(v)\n", "mod_a", False)],
+        host_mod="host",
+    )
+    assert "import json" in missing_g
+
+    # 2. Cross-file additive submodule guarded in source fails closed
+    src_submod = "import urllib.parse\nif USE_NET:\n    import urllib.request\n"
+    host_new = _FilePatchPlan(tmp_path / "_common.py", "_common.py", "", is_new_file=True)
+    with pytest.raises(ValueError, match="runtime-guarded import"):
+        _collect_host_missing_imports(
+            host_plan=host_new,
+            helper_code="def _shared(u):\n    return urllib.request.urlopen(urllib.parse.quote(u))\n",
+            scope={"globals": [], "local_imports": []},
+            source_texts=[(src_submod, "mod_a", False), (src_submod, "mod_b", False)],
+            host_mod="_common",
+        )
+
+    # 3. Multiline relative import preserves inline control-flow header and trailing sibling statement
+    ml_rel = "    def _shared():\n        if cond: from .utils import (\n            helper,\n        ); after()\n        return helper()\n"
+    canon_ml = _canonicalize_helper_relative_imports(ml_rel, [("pkg.mod", False)])
+    assert "        if cond: from pkg.utils import helper; after()\n" in canon_ml
+    assert_valid_python("class C:\n" + canon_ml)
+
+    # 4. Class method defined AFTER insert_line does not suppress required typing import
+    src_after = (
+        "class Matcher:\n"
+        "    def check_a(self, x):\n"
+        "        y = x + 1\n"
+        "        return y\n"
+        "    def check_b(self, x):\n"
+        "        y = x + 1\n"
+        "        return y\n"
+        "    def Any(self):\n"
+        "        return None\n"
+    )
+    f_after = tmp_path / "matcher.py"
+    f_after.write_text(src_after, encoding="utf-8")
+    patch_after = generate_refactoring_patch(
+        [(
+            1.0,
+            {"file": str(f_after), "name": "Matcher.check_a", "kind": "method", "start": 2, "end": 4},
+            {"file": str(f_after), "name": "Matcher.check_b", "kind": "method", "start": 5, "end": 7},
+        )],
+        repo_root=str(tmp_path),
+        replace_clones=True,
+    )
+    assert "+from typing import Any" in patch_after
+
+    # 5. Synthesizer-injected Tuple colliding with user class Tuple fails closed cleanly
+    plan_tuple = _FilePatchPlan(tmp_path / "tup.py", "tup.py", "class Tuple:\n    pass\n")
+    with pytest.raises(ValueError, match="collides with non-typing definition 'Tuple'"):
+        _collect_host_missing_imports(
+            host_plan=plan_tuple,
+            helper_code="def _shared(x: Any) -> Tuple[Any, Any]:\n    return x, x\n",
+            scope={"param_details": [{"name": "x", "type": None}], "return_type": None},
+            source_texts=[(plan_tuple.orig_text, "tup", False)],
+            host_mod="tup",
+        )
+
+    # 6. Class body attributes do not exempt method body free references (PEP 227)
+    plan_cls = _FilePatchPlan(tmp_path / "cls_mod.py", "cls_mod.py", "class Box:\n    X = 1\n")
+    with pytest.raises(ValueError, match="unresolved symbol 'X'"):
+        _collect_host_missing_imports(
+            host_plan=plan_cls,
+            helper_code="def _shared(self):\n    return X\n",
+            scope={},
+            source_texts=[(plan_cls.orig_text, "cls_mod", False)],
+            host_mod="cls_mod",
+            enclosing_class_defs={"X"},
+        )

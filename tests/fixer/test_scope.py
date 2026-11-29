@@ -2107,7 +2107,7 @@ def test_subroutine_local_import_skips_downstream_read_scan(
         "name": "compute_sub",
     }
     scope = _inspect_unit_scope(u, repo_root=str(tmp_path))
-    assert calls == []
+    assert calls == [{"math"}]
     assert "math" not in scope["outputs"]
     assert "res" in scope["outputs"]
 
@@ -2275,3 +2275,187 @@ def test_sync_lambda_and_sync_generator_effective_async_resolution() -> None:
     )
     assert sc_gen["is_async"] is False
     assert sc_gen["has_yield"] is True
+
+
+def test_shadowed_builtins_preserved_in_params_stores_outputs_and_closures() -> None:
+    """Verifies shadowed builtin names stay in params/inputs/outputs/closures while unshadowed builtins stay filtered."""
+    src_param = "def fetch_a(id: int):\n    return db.get(id) + len(db)\n"
+    sc_param = _inspect_unit_scope(
+        {"start": 1, "end": 2, "kind": "function", "source_text": src_param}
+    )
+    assert sc_param["inputs"] == ["id", "db"]
+    assert [p["name"] for p in sc_param["param_details"]] == ["id"]
+    assert "len" not in sc_param["inputs"]
+
+    src_clos = (
+        "def outer(record):\n"
+        "    id = 0\n"
+        "    def cb():\n"
+        "        return id\n"
+        "    id = record['id']\n"
+        "    res = cb()\n"
+        "    return res\n"
+    )
+    sc_clos = _inspect_unit_scope(
+        {
+            "start": 5,
+            "end": 6,
+            "kind": "basic_block",
+            "source_text": src_clos,
+            "closure_strictness": "pedantic",
+        }
+    )
+    assert sc_clos["outputs"] == ["id", "res"]
+    assert sc_clos["is_control_flow_safe"] is False
+    assert "severed_closure_cell" in sc_clos["control_flow_hazards"]
+
+
+def test_subroutine_single_function_def_not_unwrapped_for_closure_analysis() -> None:
+    """Verifies subroutine units containing a single nested def preserve FunctionDef in candidate_stmts."""
+    src = (
+        "def outer():\n"
+        "    x = 1\n"
+        "    def inner():\n"
+        "        return x\n"
+        "    x = 2\n"
+        "    return inner\n"
+    )
+    sc = _inspect_unit_scope(
+        {
+            "start": 3,
+            "end": 4,
+            "kind": "basic_block",
+            "is_subroutine": True,
+            "source_text": src,
+            "closure_strictness": "pedantic",
+        }
+    )
+    assert sc["is_control_flow_safe"] is False
+    assert "severed_closure_cell" in sc["control_flow_hazards"]
+
+
+def test_conditional_live_in_checks_read_before_write_and_nested_globals_and_outputs() -> None:
+    """Verifies conditional live-in hazard checks, unshadowed nested globals, reassigned except vars, and downstream imports."""
+    src_cond = (
+        "def outer(flag):\n"
+        "    if flag:\n"
+        "        x = 10\n"
+        "    if flag:\n"
+        "        y = x + 1\n"
+        "    return 0\n"
+    )
+    sc_cond = _inspect_unit_scope(
+        {"start": 4, "end": 5, "kind": "compound_block", "source_text": src_cond}
+    )
+    assert sc_cond["is_control_flow_safe"] is False
+    assert "conditional_live_in" in sc_cond["closure_hazard_reasons"]
+
+    src_ng = (
+        "COUNTER = 0\n"
+        "def f1(x):\n"
+        "    def bump():\n"
+        "        global COUNTER\n"
+        "        COUNTER += x\n"
+        "    bump()\n"
+        "    return COUNTER\n"
+    )
+    sc_ng = _inspect_unit_scope(
+        {"start": 2, "end": 7, "kind": "function", "source_text": src_ng}
+    )
+    assert sc_ng["inputs"] == ["x"]
+    assert sc_ng["free_vars"] == []
+
+    src_exc = (
+        "def f():\n"
+        "    try:\n"
+        "        res = risky()\n"
+        "    except ValueError as e:\n"
+        "        res = 0\n"
+        "    e = res + 1\n"
+        "    return res, e\n"
+    )
+    sc_exc = _inspect_unit_scope(
+        {"start": 2, "end": 6, "kind": "compound_block", "source_text": src_exc}
+    )
+    assert sc_exc["outputs"] == ["res", "e"]
+
+    src_imp = (
+        "def f(x):\n"
+        "    import math\n"
+        "    y = math.sqrt(x)\n"
+        "    return math.cos(y)\n"
+    )
+    sc_imp = _inspect_unit_scope(
+        {"start": 2, "end": 3, "kind": "basic_block", "source_text": src_imp}
+    )
+    assert sc_imp["outputs"] == ["math", "y"]
+
+
+def test_kwonly_receiver_order_explicit_col_freshness_and_mangled_checks() -> None:
+    """Verifies kwonly self ordering, explicit-column freshness rejection, and mangling checks on lambdas/class kwargs."""
+    src_kw = "def f1(a, *, self=None):\n    return a, self\n"
+    sc_kw = _inspect_unit_scope(
+        {"start": 1, "end": 2, "kind": "function", "source_text": src_kw}
+    )
+    assert sc_kw["inputs"] == ["a", "self"]
+
+    src_stale = "y = (a + b) + c\n"
+    sc_stale = _inspect_unit_scope(
+        {
+            "start": 1,
+            "end": 1,
+            "start_col": 4,
+            "end_col": 15,
+            "kind": "complex_expr",
+            "source_text": src_stale,
+            "source_code": "a + b",
+        }
+    )
+    assert sc_stale["is_control_flow_safe"] is False
+    assert "stale_source_code" in sc_stale["control_flow_hazards"]
+
+    sc_cls_kw = _inspect_unit_scope(
+        {"start": 1, "end": 2, "kind": "basic_block", "source_text": "class Sub(Base, __flag=True):\n    pass\n"}
+    )
+    assert sc_cls_kw["has_mangled_names"] is True
+
+    sc_lam = _inspect_unit_scope(
+        {"start": 1, "end": 1, "kind": "basic_block", "source_text": "f = lambda __k=1: 0\n"}
+    )
+    assert sc_lam["has_mangled_names"] is True
+
+
+def test_async_genexp_implicit_classmethods_and_inline_suite_body_slicing() -> None:
+    """Verifies deferred async GeneratorExp, implicit classmethods, and multiline header/docstring inline body slicing."""
+    from pydoppelgangerhunt.fixer.binding import (
+        _unit_ast_has_async_or_yield,
+        find_enclosing_function,
+    )
+    from pydoppelgangerhunt.fixer.source import _extract_unit_body_lines
+
+    src_ag = "def make_a(aiter):\n    g = (x + 1 async for x in aiter)\n    return g\n"
+    assert _unit_ast_has_async_or_yield(ast.parse(src_ag), 2, 3, is_subroutine=True) == (
+        False,
+        False,
+    )
+
+    for m_name in ("__init_subclass__", "__class_getitem__", "__new__"):
+        src_cls = f"class Base:\n    def {m_name}(cls, *args):\n        v = cls.__name__\n        return v\n"
+        meta = find_enclosing_function(src_cls, {"start": 3, "end": 4, "is_subroutine": True})
+        assert meta is not None and meta["is_class_method"] is True
+        assert meta["receiver_param"] == "cls"
+
+    src_ml = "def f(\n    x: int,\n) -> int: return x + 1\n"
+    assert _extract_unit_body_lines(
+        {"kind": "function", "start": 1, "end": 3}, src_ml.splitlines(keepends=True)
+    ) == ["return x + 1"]
+
+    src_doc = 'def f(x):\n    """doc\n    end"""; return x + 1\n'
+    assert _extract_unit_body_lines(
+        {"kind": "function", "start": 1, "end": 3}, src_doc.splitlines(keepends=True)
+    ) == ["return x + 1"]
+
+    src_colon = "def inner():\n    return 1\n"
+    assert _extract_unit_body_lines(
+        {"name": "outer:inner", "start": 1, "end": 2}, src_colon.splitlines(keepends=True)
+    ) == ["def inner():\n", "    return 1\n"]

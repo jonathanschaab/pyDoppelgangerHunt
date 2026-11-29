@@ -695,6 +695,11 @@ class _SuppressProvenance:
                     non_suppressor_instances=(
                         updated.non_suppressor_instances - invalidated
                     ),
+                    wildcard_aliases=frozenset(
+                        pair
+                        for pair in updated.wildcard_aliases
+                        if pair[0] not in invalidated
+                    ),
                 )
             for name in sorted(patched_names):
                 if name not in updated.suppressors:
@@ -704,6 +709,7 @@ class _SuppressProvenance:
             self,
             non_suppressors=frozenset(),
             non_suppressor_instances=frozenset(),
+            wildcard_aliases=frozenset(),
             exit_patch_targets=merged_patched,
             has_exit_patch=True,
             rebound_factory_targets=merged_rebound,
@@ -890,6 +896,15 @@ class _SuppressProvenance:
             ),
             suspicious_aliases=(
                 self.suspicious_aliases | frozenset(new_suspicious) | star_demoted
+            ),
+            wildcard_aliases=(
+                frozenset()
+                if has_star
+                else frozenset(
+                    pair
+                    for pair in self.wildcard_aliases
+                    if pair[0] not in cleared_pos
+                )
             ),
         )
 

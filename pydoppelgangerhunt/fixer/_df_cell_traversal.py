@@ -35,11 +35,12 @@ from pydoppelgangerhunt.fixer._df_cell_carriers import (
     _extract_carrier_value_closure_and_load_info,
     _extract_fn_outer_carrier_info,
     _extract_fn_returned_closure_refs,
-    _extract_store_names_in_node,
     _is_closure_factory_scope,
     _iter_carrier_target_entries,
     _iter_class_body_methods,
+    _iter_class_body_nested_classes,
     _iter_class_body_non_method_stmts,
+    _iter_fn_param_defaults,
     _propagate_sibling_closures,
 )
 from pydoppelgangerhunt.fixer._df_scope_ctx import (
@@ -55,7 +56,6 @@ from pydoppelgangerhunt.fixer._df_scope_ctx import (
     _extract_expr_scope_free_reads,
     _get_fn_scope_context,
     _is_node_inside_span,
-    _is_pos_before_span,
     _iter_comprehension_body_exprs_and_targets,
     _node_contains_or_encloses_span,
     _strictly_encloses_span,
@@ -97,7 +97,10 @@ from pydoppelgangerhunt.fixer._df_visitors import (
     _extract_nested_scope_free_reads,
     _record_import_names,
 )
-from pydoppelgangerhunt.fixer._df_cfg import _extract_type_alias_or_pattern_name
+from pydoppelgangerhunt.fixer._df_cfg import (
+    _extract_target_bound_names,
+    _extract_type_alias_or_pattern_name,
+)
 from pydoppelgangerhunt.fixer._df_module_seed import _seed_scope_suppress_aliases
 from pydoppelgangerhunt.fixer._df_suppress_prov import (
     _SuppressProvenance,
@@ -197,7 +200,10 @@ def _record_enclosing_class_closures(
     has_cls_closures = _record_class_expr_closures(
         cls_node.name, cls_hdr_exprs, bufs, is_enclosing_cls=True
     )
-    for stmt in _iter_class_body_methods(cls_node):
+    for stmt in (
+        *_iter_class_body_methods(cls_node),
+        *_iter_class_body_nested_classes(cls_node),
+    ):
         if _is_node_inside_span(stmt, span) or _strictly_encloses_span(stmt, span):
             continue
         s_reads = _extract_cached_scope_free_reads(stmt)
@@ -307,8 +313,10 @@ def _record_non_enclosing_def_or_class_closures(
     }
     bufs.sibling_closures.append((sib_name, free_r, nl_mut))
     _record_carrier_target_closures(carrier_targets, free_r, nl_mut, bufs)
-    if span_in_hdr or _is_frame_after_span(estart, ecol, span, frame):
+    if span_in_hdr or frame.in_loop or _is_frame_after_span(estart, ecol, span, frame):
         state.post_reads.update(free_r)
+    else:
+        state.pre_reads.update(free_r)
 
 
 def _handle_def_or_class_scope_node(
@@ -342,7 +350,8 @@ def _handle_def_or_class_scope_node(
                 isinstance(s, ast.Pass)
                 or (
                     isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))
-                    and not s.decorator_list
+                    and not list(iter_nested_scope_header_nodes(s))
+                    and not getattr(s, "type_params", ())
                 )
                 or (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))
             )
@@ -409,9 +418,62 @@ def _collect_comprehension_carrier_edges(
     frame: _StackFrame,
     bufs: _CellTraversalBuffers,
 ) -> None:
-    """Extracts NamedExpr and Call carrier closure edges nested inside comprehension bodies."""
-    init_exprs, init_targets = _iter_comprehension_body_exprs_and_targets(curr)
-    base_targets = frozenset(init_targets)
+    """Extracts comprehension target/iter, NamedExpr, and Call carrier closure edges."""
+    comp_target_closures: Dict[str, Tuple[Set[str], Set[str]]] = {}
+    comp_target_loads: Dict[str, Set[str]] = {}
+    comp_target_calls: Dict[str, Set[str]] = {}
+
+    def _register_comp_generators(
+        comp_node: Union[ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp],
+        outer_excluded: frozenset[str],
+    ) -> frozenset[str]:
+        active_excl = set(outer_excluded)
+        for gen in comp_node.generators:
+            g_ctx = (
+                bufs.scope_ctx.with_extra_shadowed(frozenset(active_excl))
+                if bufs.scope_ctx is not None and active_excl
+                else bufs.scope_ctx
+            )
+            # Record mutated comprehension targets (e.g. [box[0] for box[0] in [cb]])
+            _record_carrier_closures_and_aliases(
+                gen,
+                frame,
+                bufs.sibling_closures,
+                bufs.alias_edges,
+                g_ctx,
+                bufs.call_edges,
+                excluded_names=frozenset(active_excl),
+                fn_globals=bufs.state.fn_globals,
+            )
+            g_calls: Set[str] = set()
+            g_reads, g_muts, g_loads = _extract_carrier_value_closure_and_load_info(
+                (gen.iter,), g_ctx, called_names_out=g_calls
+            )
+            eff_reads = set(g_reads)
+            eff_muts = set(g_muts)
+            eff_loads = set(g_loads) - active_excl
+            eff_calls = set(g_calls) - active_excl
+            for ref in (g_loads | g_calls) & active_excl:
+                if ref in comp_target_closures:
+                    eff_reads.update(comp_target_closures[ref][0])
+                    eff_muts.update(comp_target_closures[ref][1])
+                eff_loads.update(comp_target_loads.get(ref, ()))
+                eff_calls.update(comp_target_calls.get(ref, ()))
+            gen_bound = _extract_target_bound_names(gen.target)
+            for t_name in gen_bound:
+                if eff_reads or eff_muts:
+                    r_set, m_set = comp_target_closures.setdefault(t_name, (set(), set()))
+                    r_set.update(eff_reads)
+                    m_set.update(eff_muts)
+                if eff_loads:
+                    comp_target_loads.setdefault(t_name, set()).update(eff_loads)
+                if eff_calls:
+                    comp_target_calls.setdefault(t_name, set()).update(eff_calls)
+            active_excl.update(gen_bound)
+        return frozenset(active_excl)
+
+    init_exprs, _ = _iter_comprehension_body_exprs_and_targets(curr)
+    base_targets = _register_comp_generators(curr, frozenset())
     comp_sub_stack: List[Tuple[ast.AST, frozenset[str]]] = [
         (expr, base_targets) for expr in init_exprs
     ]
@@ -421,10 +483,10 @@ def _collect_comprehension_carrier_edges(
         if isinstance(sub, (ast.NamedExpr, ast.Call)):
             comp_carriers.append((sub, active_targets))
         if isinstance(sub, _COMPREHENSION_TYPES):
-            sub_exprs, sub_targets = _iter_comprehension_body_exprs_and_targets(sub)
+            sub_exprs, _ = _iter_comprehension_body_exprs_and_targets(sub)
             if sub.generators:
                 comp_sub_stack.append((sub.generators[0].iter, active_targets))
-            next_targets = active_targets | frozenset(sub_targets)
+            next_targets = _register_comp_generators(sub, active_targets)
             comp_sub_stack.extend((expr, next_targets) for expr in sub_exprs)
             continue
         comp_sub_stack.extend(
@@ -459,6 +521,49 @@ def _collect_comprehension_carrier_edges(
             excluded_names=c_excluded,
             fn_globals=bufs.state.fn_globals,
         )
+        if not c_excluded:
+            continue
+        for is_reb, c_targets, c_values in _iter_carrier_target_entries(
+            c_node, scope_ctx=c_ctx
+        ):
+            eff_targets = {
+                t
+                for t in c_targets
+                if t not in c_excluded and t not in bufs.state.fn_globals
+            }
+            if not eff_targets:
+                continue
+            c_calls: Set[str] = set()
+            _, _, c_loads = _extract_carrier_value_closure_and_load_info(
+                c_values, c_ctx, called_names_out=c_calls
+            )
+            matched_comp_refs = (c_loads | c_calls) & c_excluded
+            if not matched_comp_refs:
+                continue
+            resolved_reads: Set[str] = set()
+            resolved_muts: Set[str] = set()
+            resolved_loads: Set[str] = set()
+            resolved_calls: Set[str] = set()
+            for ref in matched_comp_refs:
+                if ref in comp_target_closures:
+                    resolved_reads.update(comp_target_closures[ref][0])
+                    resolved_muts.update(comp_target_closures[ref][1])
+                resolved_loads.update(comp_target_loads.get(ref, ()))
+                resolved_calls.update(comp_target_calls.get(ref, ()))
+            is_mut = not is_reb
+            for t_name in eff_targets:
+                if resolved_reads or resolved_muts:
+                    bufs.sibling_closures.append(
+                        (t_name, set(resolved_reads), set(resolved_muts))
+                    )
+                if resolved_loads:
+                    bufs.alias_edges.append(
+                        _CarrierEdge(t_name, frozenset(resolved_loads), is_mutation=is_mut)
+                    )
+                if resolved_calls:
+                    bufs.call_edges.append(
+                        _CarrierEdge(t_name, frozenset(resolved_calls), is_mutation=is_mut)
+                    )
 
 
 def _handle_nested_scope_node(
@@ -482,8 +587,10 @@ def _handle_nested_scope_node(
     if isinstance(curr, ast.Lambda):
         free_r = _extract_expr_scope_free_reads(curr, include_header=False)
         bufs.sibling_closures.append((None, free_r, set()))
-        if _is_frame_after_span(c_line, c_col, span, frame):
+        if frame.in_loop or _is_frame_after_span(c_line, c_col, span, frame):
             bufs.state.post_reads.update(free_r)
+        else:
+            bufs.state.pre_reads.update(free_r)
         _push_seq(
             stack,
             list(iter_nested_scope_header_nodes(curr)),
@@ -512,10 +619,11 @@ def _handle_nested_scope_node(
             bufs.sibling_closures.append((None, c_reads, c_muts))
         if bufs.alias_edges is not None:
             _collect_comprehension_carrier_edges(curr, frame, bufs)
-        if _is_frame_after_span(c_line, c_col, span, frame):
-            bufs.state.post_reads.update(
-                _extract_expr_scope_free_reads(curr, include_header=False)
-            )
+        comp_free_r = _extract_expr_scope_free_reads(curr, include_header=False)
+        if frame.in_loop or _is_frame_after_span(c_line, c_col, span, frame):
+            bufs.state.post_reads.update(comp_free_r)
+        else:
+            bufs.state.pre_reads.update(comp_free_r)
         _push_seq(
             stack,
             [curr.generators[0].iter] if curr.generators else (),
@@ -593,10 +701,17 @@ def _record_simple_node_bindings_and_reads(
 ) -> None:
     """Records bindings, deletions, and post-span reads for leaf/simple AST nodes."""
     if isinstance(curr, ast.AugAssign) and isinstance(curr.target, ast.Name):
-        if _is_frame_after_span(c_line, c_col, span, frame) or (
-            curr.value is not None and _node_contains_or_encloses_span(curr.value, span)
+        if (
+            frame.in_loop
+            or _is_frame_after_span(c_line, c_col, span, frame)
+            or (
+                curr.value is not None
+                and _node_contains_or_encloses_span(curr.value, span)
+            )
         ):
             state.post_reads.add(curr.target.id)
+        else:
+            state.pre_reads.add(curr.target.id)
 
     if isinstance(curr, ast.Name):
         if isinstance(curr.ctx, ast.Store):
@@ -611,8 +726,11 @@ def _record_simple_node_bindings_and_reads(
                 state,
                 unconditional_post_del=unconditional_post_del,
             )
-        elif isinstance(curr.ctx, ast.Load) and _is_frame_after_span(c_line, c_col, span, frame):
-            state.post_reads.add(curr.id)
+        elif isinstance(curr.ctx, ast.Load):
+            if frame.in_loop or _is_frame_after_span(c_line, c_col, span, frame):
+                state.post_reads.add(curr.id)
+            else:
+                state.pre_reads.add(curr.id)
     elif isinstance(curr, (ast.Import, ast.ImportFrom)):
         imp_names: Set[str] = set()
         _record_import_names(curr, imp_names)
@@ -640,6 +758,7 @@ class _StmtCellDelta(NamedTuple):
     sibling_nl_deletions: frozenset[str]
     heuristic_ctx_managers: Tuple[str, ...] = ()
     wildcard_ctx_managers: Tuple[Tuple[str, str], ...] = ()
+    pre_reads: frozenset[str] = frozenset()
 
 
 class _CellTraversalBuffers(NamedTuple):
@@ -717,6 +836,9 @@ def _apply_stmt_cell_delta(
     if in_loop:
         bufs.state.loop_mutated.update(delta.pre_mutated)
         bufs.state.loop_mutated.update(delta.post_mutated)
+        bufs.state.post_reads.update(delta.pre_reads)
+    else:
+        bufs.state.pre_reads.update(delta.pre_reads)
     base_sib_len = len(bufs.sibling_closures)
     for name, reads, muts in delta.sibling_closures:
         bufs.sibling_closures.append((name, set(reads), set(muts)))
@@ -828,7 +950,7 @@ def _try_apply_cached_stmt_delta(
             extra_non_suppressing_ctx_managers=extra_non_sup,
             seed_pre_mutated=False,
         )
-        with collect_heuristic_ctx_managers(isolate=is_branched) as stmt_heuristics, collect_wildcard_ctx_managers(isolate=is_branched) as stmt_wildcards:
+        with collect_heuristic_ctx_managers(isolate=is_branched) as stmt_heuristics, collect_wildcard_ctx_managers(isolate=not is_before) as stmt_wildcards:
             _traverse_fn_cell_frames(
                 [_StackFrame(stmt, False, False, None)],
                 dummy_span,
@@ -863,6 +985,7 @@ def _try_apply_cached_stmt_delta(
             sibling_nl_deletions=frozenset(sub_bufs.sibling_nl_deletions),
             heuristic_ctx_managers=tuple(sorted(stmt_heuristics)),
             wildcard_ctx_managers=tuple(sorted(stmt_wildcards)),
+            pre_reads=frozenset(sub_bufs.state.pre_reads),
         )
 
     delta, was_hit = _get_or_compute_scope_cached_with_hit(
@@ -872,11 +995,11 @@ def _try_apply_cached_stmt_delta(
     )
     if delta is None:
         return False
-    if was_hit and not is_branched:
-        if not strict_w and delta.heuristic_ctx_managers:
+    if was_hit:
+        if not is_branched and not strict_w and delta.heuristic_ctx_managers:
             for mgr_name in delta.heuristic_ctx_managers:
                 record_heuristic_non_suppressing_ctx_manager(mgr_name)
-        if delta.wildcard_ctx_managers:
+        if is_before and delta.wildcard_ctx_managers:
             for wc_pat, mgr_name in delta.wildcard_ctx_managers:
                 record_wildcard_ctx_manager_match(wc_pat, mgr_name)
     if is_before and bufs.state.suppress_aliases is not None:
@@ -1021,27 +1144,40 @@ def _push_assign_or_child_frames(
                 frame.active_nonlocals,
                 force_after_span=frame.force_after_span or target_after,
             )
-            rhs_seq: Sequence[ast.AST] = (
-                (curr.annotation, rhs_val)
-                if isinstance(curr, ast.AnnAssign)
-                else (rhs_val,)
-            )
+            if isinstance(curr, ast.AnnAssign):
+                _push_seq(
+                    stack,
+                    (curr.annotation,),
+                    True,
+                    frame.in_loop,
+                    frame.active_nonlocals,
+                    force_after_span=frame.force_after_span,
+                )
             _push_seq(
                 stack,
-                rhs_seq,
+                (rhs_val,),
                 frame.is_branched,
                 frame.in_loop,
                 frame.active_nonlocals,
                 force_after_span=frame.force_after_span,
             )
             return
-    child_nodes: Sequence[ast.AST] = (
-        (curr.annotation,)
-        if isinstance(curr, ast.AnnAssign)
-        and curr.value is None
-        and isinstance(curr.target, ast.Name)
-        else tuple(ast.iter_child_nodes(curr))
-    )
+    if isinstance(curr, ast.AnnAssign) and curr.value is None:
+        ann_children: Sequence[ast.AST] = (
+            (curr.annotation,)
+            if isinstance(curr.target, ast.Name)
+            else (curr.target, curr.annotation)
+        )
+        _push_seq(
+            stack,
+            ann_children,
+            True,
+            frame.in_loop,
+            frame.active_nonlocals,
+            force_after_span=frame.force_after_span,
+        )
+        return
+    child_nodes: Sequence[ast.AST] = tuple(ast.iter_child_nodes(curr))
     _push_seq(
         stack,
         child_nodes,
@@ -1284,14 +1420,20 @@ def _analyze_enclosing_fn_cells_uncached(
     comp_targets: Set[str] = set()
     comp_walrus: Set[str] = set()
     if isinstance(fn_node, _COMPREHENSION_TYPES):
+        span_in_gen_clause = False
         for gen in fn_node.generators:
-            t_names = _extract_store_names_in_node(gen.target) - fn_globals
+            t_names = set(_extract_target_bound_names(gen.target)) - fn_globals
             comp_targets.update(t_names)
-            t_line, t_col = _node_earliest_start_pos(gen.target)
-            if _is_pos_before_span(t_line, t_col, span) or _node_contains_or_encloses_span(
+            if span_in_gen_clause:
+                continue
+            if _node_contains_or_encloses_span(gen.iter, span) or _node_contains_or_encloses_span(
                 gen.target, span
             ):
-                pre_bound.update(t_names)
+                span_in_gen_clause = True
+                continue
+            pre_bound.update(t_names)
+            if any(_node_contains_or_encloses_span(if_e, span) for if_e in gen.ifs):
+                span_in_gen_clause = True
         comp_walrus = _extract_comprehension_body_walrus_names(fn_node) - fn_globals
         fn_locals |= comp_targets
 
@@ -1466,12 +1608,63 @@ def _collect_receiver_carrier_names(
     return targets
 
 
+def _index_sibling_closures_by_name(
+    closures: Sequence[Tuple[Optional[str], AbstractSet[str], AbstractSet[str]]],
+) -> Dict[str, Tuple[Set[str], Set[str]]]:
+    """Indexes named sibling closures into {name: (reads, muts)}."""
+    sib_map: Dict[str, Tuple[Set[str], Set[str]]] = {}
+    for c_name, c_reads, c_muts in closures:
+        if c_name is not None:
+            r_set, m_set = sib_map.setdefault(c_name, (set(), set()))
+            r_set.update(c_reads)
+            m_set.update(c_muts)
+    return sib_map
+
+
+def _collect_direct_ctor_arg_closures(
+    fn_node: ast.AST,
+    cls_node: ast.ClassDef,
+    targets: AbstractSet[str],
+    propagated_sibs: Sequence[Tuple[Optional[str], AbstractSet[str], AbstractSet[str]]],
+    scope_ctx: Optional[_FnScopeContext] = None,
+) -> Tuple[Set[str], Set[str]]:
+    """Extracts reads and nonlocal mutations from closures passed as constructor arguments to cls_node."""
+    sib_map = _index_sibling_closures_by_name(propagated_sibs)
+    reads: Set[str] = set()
+    muts: Set[str] = set()
+    stack: List[ast.AST] = [fn_node]
+    while stack:
+        curr = stack.pop()
+        if curr is cls_node:
+            continue
+        if isinstance(curr, ast.Call):
+            callee_name = curr.func.id if isinstance(curr.func, ast.Name) else None
+            if callee_name is not None and callee_name in targets:
+                arg_exprs: List[ast.AST] = [
+                    *curr.args,
+                    *(kw.value for kw in curr.keywords if kw.value is not None),
+                ]
+                if arg_exprs:
+                    c_calls: Set[str] = set()
+                    c_reads, c_muts, c_loads = _extract_carrier_value_closure_and_load_info(
+                        arg_exprs, scope_ctx, called_names_out=c_calls
+                    )
+                    reads.update(c_reads)
+                    muts.update(c_muts)
+                    for ref in c_loads | c_calls:
+                        if ref in sib_map:
+                            reads.update(sib_map[ref][0])
+                            muts.update(sib_map[ref][1])
+        stack.extend(ast.iter_child_nodes(curr))
+    return reads, muts
+
+
 def _collect_enclosing_cls_external_closures(
     fn_node: ast.AST,
     enclosed_fn: ast.AST,
     bufs: _CellTraversalBuffers,
 ) -> Tuple[frozenset[str], frozenset[str]]:
-    """Collects reads and nonlocal mutations from external closures attached to enclosed_fn's class or instances."""
+    """Collects reads and nonlocal mutations from external closures attached to or injected into enclosed_fn's class or instances."""
     cls_node = _find_enclosing_method_class_node(fn_node, enclosed_fn)
     if cls_node is None:
         return (frozenset(), frozenset())
@@ -1480,8 +1673,6 @@ def _collect_enclosing_cls_external_closures(
         for idx, (s_name, s_reads, s_muts) in enumerate(bufs.sibling_closures)
         if idx not in bufs.class_body_sib_indices
     ]
-    if not ext_sibs:
-        return (frozenset(), frozenset())
     targets = _collect_receiver_carrier_names(cls_node.name, bufs)
     ext_rebound_edges: List[Tuple[str, Set[str]]] = []
     ext_mut_edges: List[Tuple[str, Set[str]]] = []
@@ -1492,20 +1683,26 @@ def _collect_enclosing_cls_external_closures(
             ext_mut_edges.append((edge.target, set(edge.sources)))
         else:
             ext_rebound_edges.append((edge.target, set(edge.sources)))
-    mutated_targets = {t_name for t_name, _ in ext_mut_edges}
-    if mutated_targets.isdisjoint(targets):
-        return (frozenset(), frozenset())
-    propagated_ext = _propagate_sibling_closures(
-        ext_sibs,
-        alias_edges=ext_rebound_edges,
-        mutation_edges=ext_mut_edges,
+    propagated_ext = (
+        _propagate_sibling_closures(
+            ext_sibs,
+            alias_edges=ext_rebound_edges,
+            mutation_edges=ext_mut_edges,
+        )
+        if ext_sibs
+        else []
     )
     ext_reads: Set[str] = set()
     ext_muts: Set[str] = set()
     for p_name, p_reads, p_muts in propagated_ext:
-        if p_name is not None and p_name in targets and p_name in mutated_targets:
+        if p_name is not None and p_name in targets:
             ext_reads.update(p_reads)
             ext_muts.update(p_muts)
+    ctor_reads, ctor_muts = _collect_direct_ctor_arg_closures(
+        fn_node, cls_node, targets, propagated_ext, scope_ctx=bufs.scope_ctx
+    )
+    ext_reads.update(ctor_reads)
+    ext_muts.update(ctor_muts)
     if not ext_reads and not ext_muts:
         return (frozenset(), frozenset())
     return (frozenset(ext_reads), frozenset(ext_muts))
@@ -1644,6 +1841,128 @@ def _analyze_enclosing_fn_cells(
     return info
 
 
+def _collect_enclosed_fn_call_arg_closures(
+    fn_node: ast.AST,
+    enc_child: ast.AST,
+    sibling_closures: Sequence[Tuple[Optional[str], AbstractSet[str], AbstractSet[str]]],
+    alias_edges: Sequence[Tuple[str, AbstractSet[str]]],
+    *,
+    is_bound_method: bool = False,
+) -> Tuple[Tuple[str, frozenset[str], frozenset[str]], ...]:
+    """Propagates closure/carrier arguments passed to enc_child calls or defaults onto enc_child's parameters."""
+    if not isinstance(enc_child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return ()
+    fn_args = enc_child.args
+    pos_params = [a.arg for a in list(getattr(fn_args, "posonlyargs", ())) + list(fn_args.args)]
+    kwonly_params = {a.arg for a in fn_args.kwonlyargs}
+    vararg_name = fn_args.vararg.arg if fn_args.vararg is not None else None
+    kwarg_name = fn_args.kwarg.arg if fn_args.kwarg is not None else None
+    all_params: Set[str] = set(pos_params) | kwonly_params
+    if vararg_name is not None:
+        all_params.add(vararg_name)
+    if kwarg_name is not None:
+        all_params.add(kwarg_name)
+    if not all_params:
+        return ()
+
+    sib_map = _index_sibling_closures_by_name(sibling_closures)
+
+    callee_names: Set[str] = {enc_child.name}
+    changed = True
+    while changed:
+        changed = False
+        for t_name, srcs in alias_edges:
+            if t_name and t_name not in callee_names and bool(srcs & callee_names):
+                callee_names.add(t_name)
+                changed = True
+
+    param_closures: Dict[str, Tuple[Set[str], Set[str]]] = {}
+
+    def _record_exprs_for_params(target_params: Iterable[str], exprs: Sequence[ast.AST]) -> None:
+        if not exprs:
+            return
+        c_calls: Set[str] = set()
+        c_reads, c_muts, c_loads = _extract_carrier_value_closure_and_load_info(
+            exprs, called_names_out=c_calls
+        )
+        eff_r = set(c_reads)
+        eff_m = set(c_muts)
+        for ref in c_loads | c_calls:
+            if ref in sib_map:
+                eff_r.update(sib_map[ref][0])
+                eff_m.update(sib_map[ref][1])
+        if not eff_r and not eff_m:
+            return
+        for p_name in target_params:
+            if p_name in all_params:
+                pr, pm = param_closures.setdefault(p_name, (set(), set()))
+                pr.update(eff_r)
+                pm.update(eff_m)
+
+    for p_name, default_expr in _iter_fn_param_defaults(enc_child):
+        _record_exprs_for_params((p_name,), (default_expr,))
+
+    stack: List[ast.AST] = [fn_node]
+    while stack:
+        curr = stack.pop()
+        if curr is enc_child:
+            continue
+        if isinstance(curr, ast.Call):
+            eff_pos: Optional[List[str]] = None
+            if isinstance(curr.func, ast.Name) and curr.func.id in callee_names:
+                eff_pos = pos_params
+            elif (
+                is_bound_method
+                and isinstance(curr.func, ast.Attribute)
+                and curr.func.attr == enc_child.name
+            ):
+                eff_pos = pos_params[1:]
+            if eff_pos is not None:
+                has_star = any(isinstance(a, ast.Starred) for a in curr.args) or any(
+                    kw.arg is None for kw in curr.keywords
+                )
+                if has_star:
+                    all_exprs: List[ast.AST] = [
+                        *curr.args,
+                        *(kw.value for kw in curr.keywords if kw.value is not None),
+                    ]
+                    _record_exprs_for_params(all_params, all_exprs)
+                else:
+                    for a_idx, arg_expr in enumerate(curr.args):
+                        tgt_p = eff_pos[a_idx] if a_idx < len(eff_pos) else vararg_name
+                        if tgt_p is not None:
+                            _record_exprs_for_params((tgt_p,), (arg_expr,))
+                    for kw in curr.keywords:
+                        if kw.value is None:
+                            continue
+                        tgt_p = kw.arg if (kw.arg in all_params) else kwarg_name
+                        if tgt_p is not None:
+                            _record_exprs_for_params((tgt_p,), (kw.value,))
+        stack.extend(ast.iter_child_nodes(curr))
+
+    return tuple(
+        (p_name, frozenset(pr), frozenset(pm))
+        for p_name, (pr, pm) in sorted(param_closures.items())
+        if pr or pm
+    )
+
+
+def _attach_extra_closures_to_info(
+    child_info: _EnclosingFnCellInfo,
+    extra_sibs: Sequence[Tuple[str, frozenset[str], frozenset[str]]],
+) -> _EnclosingFnCellInfo:
+    """Attaches parameter or receiver sibling closures onto child_info."""
+    if not extra_sibs:
+        return child_info
+    return child_info._replace(
+        sibling_closures=(*child_info.sibling_closures, *extra_sibs),
+        all_sibling_nonlocal_mutations=frozenset(
+            set(child_info.all_sibling_nonlocal_mutations)
+            | set().union(*(m for _, _, m in extra_sibs))
+        ),
+    )
+
+
 def _build_enclosing_chain_cell_infos(
     enclosing_chain: Sequence[Tuple[int, int, ast.AST]],
     u_start: int,
@@ -1660,6 +1979,7 @@ def _build_enclosing_chain_cell_infos(
     rev_infos: List[_EnclosingFnCellInfo] = []
     escaping_muts: Set[str] = set(unit_mutations)
     cross_level_receivers: List[Tuple[int, ast.AST, ast.AST, str]] = []
+    cross_level_calls: List[Tuple[int, ast.AST, ast.AST, bool]] = []
     for idx in range(len(enclosing_chain) - 1, -1, -1):
         _estart, _nend, fn_node = enclosing_chain[idx]
         if idx == len(enclosing_chain) - 1:
@@ -1692,9 +2012,13 @@ def _build_enclosing_chain_cell_infos(
             extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
         )
         is_static_enc = _has_staticmethod_decorator(enc_child)
+        is_bound_method = False
         if enc_child is not None and not is_static_enc and rev_infos:
             rec_param, _ = _extract_method_receiver_param(enc_child)
             if rec_param is not None:
+                is_bound_method = (
+                    _find_enclosing_method_class_node(fn_node, enc_child) is not None
+                )
                 enc_shadowed = _resolve_enclosing_receiver_shadowed_builtins(
                     fn_node,
                     mod_tree,
@@ -1712,12 +2036,26 @@ def _build_enclosing_chain_cell_infos(
                     rev_infos[-1] = _attach_receiver_closures_to_info(
                         rev_infos[-1], rec_param, extra_sibs
                     )
-                if idx > 0:
-                    cls_node = _find_enclosing_method_class_node(fn_node, enc_child)
-                    if cls_node is not None:
-                        cross_level_receivers.append(
-                            (idx, fn_node, enc_child, rec_param)
-                        )
+                if idx > 0 and is_bound_method:
+                    cross_level_receivers.append(
+                        (idx, fn_node, enc_child, rec_param)
+                    )
+        if (
+            enc_child is not None
+            and isinstance(enc_child, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and rev_infos
+        ):
+            arg_sibs = _collect_enclosed_fn_call_arg_closures(
+                fn_node,
+                enc_child,
+                info.sibling_closures,
+                info.alias_edges,
+                is_bound_method=is_bound_method,
+            )
+            if arg_sibs:
+                rev_infos[-1] = _attach_extra_closures_to_info(rev_infos[-1], arg_sibs)
+            if idx > 0:
+                cross_level_calls.append((idx, fn_node, enc_child, is_bound_method))
         rev_infos.append(info)
         own_bound_locals = (
             _extract_single_node_local_names(fn_node)
@@ -1733,17 +2071,51 @@ def _build_enclosing_chain_cell_infos(
             mod_tree,
             tuple(n for _, _, n in enclosing_chain[:idx]),
         )
+        cls_node = _find_enclosing_method_class_node(fn_node, enc_child)
+        ext_r = set(rev_infos[idx].receiver_external_closures[0])
+        ext_m = set(rev_infos[idx].receiver_external_closures[1])
+        if cls_node is not None:
+            cls_targets: Set[str] = {cls_node.name}
+            changed_t = True
+            while changed_t:
+                changed_t = False
+                for t_name, srcs in rev_infos[idx].alias_edges:
+                    if t_name and t_name not in cls_targets and bool(srcs & cls_targets):
+                        cls_targets.add(t_name)
+                        changed_t = True
+            for p_name, p_reads, p_muts in chain_sibs:
+                if p_name is not None and p_name in cls_targets and p_name != cls_node.name:
+                    ext_r.update(p_reads)
+                    ext_m.update(p_muts)
+            ctor_r, ctor_m = _collect_direct_ctor_arg_closures(
+                fn_node, cls_node, cls_targets, chain_sibs
+            )
+            ext_r.update(ctor_r)
+            ext_m.update(ctor_m)
         extra_sibs = _collect_method_receiver_sibling_closures(
             fn_node,
             enc_child,
             rec_param,
             chain_sibs,
-            rev_infos[idx].receiver_external_closures,
+            (frozenset(ext_r), frozenset(ext_m)),
             shadowed_builtins=enc_shadowed,
         )
         if extra_sibs:
             rev_infos[idx + 1] = _attach_receiver_closures_to_info(
                 rev_infos[idx + 1], rec_param, extra_sibs
+            )
+    for idx, fn_node, enc_child, is_bound_method in cross_level_calls:
+        chain_sibs = _collect_propagated_prefix_closures(rev_infos, idx)
+        arg_sibs = _collect_enclosed_fn_call_arg_closures(
+            fn_node,
+            enc_child,
+            chain_sibs,
+            rev_infos[idx].alias_edges,
+            is_bound_method=is_bound_method,
+        )
+        if arg_sibs:
+            rev_infos[idx + 1] = _attach_extra_closures_to_info(
+                rev_infos[idx + 1], arg_sibs
             )
     return rev_infos
 

@@ -5154,3 +5154,95 @@ def test_scope_cache_exception_does_not_store_partial_session_entry() -> None:
         )
         assert committed == frozenset({"x"})
         assert cache_key in sess.get_bucket(_SessionBucket.CELL_INFO)
+
+
+def test_class_scope_visitor_preserves_deletions_and_isolates_assert_and_annassign() -> None:
+    """Verifies _ClassScopeVisitor does not resurrect deleted class attributes across compound statements."""
+    from pydoppelgangerhunt.fixer._df_visitors import (  # pylint: disable=import-outside-toplevel,protected-access
+        _extract_nested_scope_free_reads,
+    )
+
+    cls_try = ast.parse(
+        "class C:\n"
+        "    x = 2\n"
+        "    try:\n"
+        "        pass\n"
+        "    finally:\n"
+        "        del x\n"
+        "    y = x\n"
+    ).body[0]
+    assert isinstance(cls_try, ast.ClassDef)
+    assert "x" in _extract_nested_scope_free_reads(cls_try)
+
+    cls_assert = ast.parse(
+        "class C:\n"
+        "    assert True, (x := 1)\n"
+        "    y = x\n"
+    ).body[0]
+    assert isinstance(cls_assert, ast.ClassDef)
+    assert "x" in _extract_nested_scope_free_reads(cls_assert)
+
+
+def test_outer_expr_visitor_preserves_deferred_closure_and_genexp_walrus_reads() -> None:
+    """Verifies _OuterExprVisitor does not subtract outer walrus stores from deferred lambdas or generator expressions."""
+    from pydoppelgangerhunt.fixer._df_visitors import (  # pylint: disable=import-outside-toplevel,protected-access
+        _OuterExprVisitor,
+    )
+
+    v_lam = _OuterExprVisitor()
+    v_lam.visit(ast.parse("def f(a=(x := 1), b=(lambda: x)): return b()").body[0])
+    assert "x" in v_lam.names
+
+    v_gen = _OuterExprVisitor()
+    v_gen.visit(ast.parse("((x := 1), (x for _ in range(2)))").body[0])
+    assert "x" in v_gen.names
+
+
+def test_downstream_reads_header_lambda_except_and_dynamic_local_bindings() -> None:
+    """Verifies downstream read resolution across decorator headers, lambdas, inline excepts, and dynamic locals()."""
+    from pydoppelgangerhunt.fixer._df_hazards import (  # pylint: disable=import-outside-toplevel,protected-access
+        _enclosing_try_reads_outputs,
+    )
+    from pydoppelgangerhunt.fixer._df_scope_ctx import (  # pylint: disable=import-outside-toplevel,protected-access
+        _extract_receiver_root_names,
+    )
+
+    dec_src = "def outer():\n    @dec(x := 1)\n    def inner():\n        return 0\n    return x\n"
+    assert collect_downstream_read_names(
+        dec_src, {"start": 2, "end": 2, "start_col": 9, "end_col": 17}, candidates={"x"}
+    ) == {"x"}
+
+    lam_src = "f = lambda a: ((x := a + 1), x * 2)\n"
+    assert collect_downstream_read_names(
+        lam_src, {"start": 1, "end": 1, "start_col": 15, "end_col": 27}, candidates={"x"}
+    ) == {"x"}
+
+    exc_src = "def f():\n    try:\n        pass\n    except ValueError as e: e = 1; use(e)\n"
+    assert collect_downstream_read_names(
+        exc_src, {"start": 4, "end": 4}, candidates={"e"}
+    ) == {"e"}
+
+    dyn_src = "def f(a):\n    def inner():\n        return 1\n    return locals()\n"
+    dyn_reads = collect_downstream_read_names(
+        dyn_src, {"start": 2, "end": 3}, candidates=None
+    )
+    assert dyn_reads is not None
+    assert {"a", "inner"} <= dyn_reads
+
+    try_fn = ast.parse(
+        "def f():\n"
+        "    x = 0\n"
+        "    def reader():\n"
+        "        return x\n"
+        "    try:\n"
+        "        x = 1\n"
+        "        risky()\n"
+        "    finally:\n"
+        "        reader()\n"
+    ).body[0]
+    assert _enclosing_try_reads_outputs(try_fn, 6, 7, {"x"}) is True
+
+    call_recv = ast.parse("d.setdefault('cbs', []).append(cb)").body[0]
+    assert isinstance(call_recv, ast.Expr) and isinstance(call_recv.value, ast.Call)
+    assert isinstance(call_recv.value.func, ast.Attribute)
+    assert "d" in _extract_receiver_root_names(call_recv.value.func.value)

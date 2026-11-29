@@ -36,7 +36,6 @@ from pydoppelgangerhunt.fixer._df_scope_ctx import _can_bind_in_fn_scope
 from pydoppelgangerhunt.fixer._df_cfg import (
     _CompoundClause,
     _apply_with_exit_invalidation,
-    _extract_store_names_in_node,
     _extract_type_alias_name,
     _iter_target_leaves,
     _lower_compound_clauses,
@@ -501,13 +500,13 @@ def _analyze_with_stmt_assignment(
         apply_expr_effects(item.context_expr, is_cond=step.after_prior_sup)
         if item.optional_vars is not None:
             if step.opt_vars_conditional:
-                bind_def_cond((), _extract_store_names_in_node(item.optional_vars))
+                bind_def_cond((), _extract_definite_target_names(item.optional_vars))
             else:
                 bind_def_cond(_extract_definite_target_names(item.optional_vars))
             apply_expr_effects(item.optional_vars, is_cond=step.opt_vars_conditional)
         local_prov = step.post_item_prov
     w_mid_base = header_prov.merge_branch_conservative(local_prov)
-    cur_safe = definite | set(ctx.known_safe_names)
+    cur_safe = (set(ctx.known_safe_names) - may_del) | definite
     safe_prefix, risky_suffix = _split_with_body_by_mode(
         stmt,
         header_prov,
@@ -562,7 +561,7 @@ def _analyze_with_stmt_assignment(
             suppress_aliases=pre_prov,
             ctx=ctx,
             ever_bound=w_ever,
-            known_safe_names=d_pre | set(ctx.known_safe_names),
+            known_safe_names=(set(ctx.known_safe_names) - may_pre) | d_pre,
         )
         if ctx.ever_bound is not None:
             ctx.ever_bound.update(w_ever)
@@ -710,7 +709,7 @@ def _analyze_try_except_handlers(
             ctx=ctx,
             loop_jumps=inner_jumps,
             ever_bound=h_ever,
-            known_safe_names=(cur_safe - raw_try_del) | h_bound,
+            known_safe_names=(cur_safe - raw_try_del - base_h.may_del) | base_h.definite | h_bound,
         )
         hd_out = h_res.definite
         hc_out = h_res.conditional
@@ -1028,7 +1027,9 @@ def _analyze_try_finally_clause(
 ) -> _StmtFlowResult:
     """Analyzes a try-statement finally block and propagates loop jump effects."""
     entry_def = set(definite)
-    post_known_safe = definite | set(ctx.known_safe_names)
+    base_known_safe = set(ctx.known_safe_names)
+    post_known_safe = (base_known_safe - may_del) | definite
+    abrupt_known_safe = (base_known_safe - abrupt_entry.may_del) | abrupt_entry.definite
     has_ret, has_brk, has_cont = _scan_stmts_shallow_exits(f_body)
     has_unescaped_jump = has_brk or has_cont
     may_suppress_exc = has_ret or has_unescaped_jump
@@ -1043,6 +1044,7 @@ def _analyze_try_finally_clause(
         jumps: Optional[_LoopJumpSummary] = None,
         ever: Optional[Set[str]] = None,
         isolate_telemetry: bool = False,
+        safe_names: Optional[AbstractSet[str]] = None,
     ) -> _BlockAssignmentResult:
         with contextlib.ExitStack() as telemetry_stack:
             if isolate_telemetry:
@@ -1063,7 +1065,9 @@ def _analyze_try_finally_clause(
                 ctx=ctx,
                 loop_jumps=jumps,
                 ever_bound=ever,
-                known_safe_names=post_known_safe,
+                known_safe_names=(
+                    post_known_safe if safe_names is None else safe_names
+                ),
             )
 
     f_ever: Set[str] = set()
@@ -1074,6 +1078,7 @@ def _analyze_try_finally_clause(
         must_del,
         live_del=live_in_del,
         ever=f_ever,
+        safe_names=post_known_safe,
     )
     f_term = f_res.terminated
     f_out_prov = f_res.prov
@@ -1093,6 +1098,7 @@ def _analyze_try_finally_clause(
                 set(abrupt_entry.may_del),
                 live_del=abrupt_live,
                 isolate_telemetry=True,
+                safe_names=abrupt_known_safe,
             )
             live_in_del.update(abrupt_live - abrupt_entry.pre_try_def)
         else:
@@ -1109,6 +1115,7 @@ def _analyze_try_finally_clause(
                     set(abrupt_entry.may_del),
                     jumps=f_jumps,
                     isolate_telemetry=True,
+                    safe_names=base_known_safe - abrupt_entry.may_del,
                 )
                 if f_jumps.has_jump:
                     ctx.loop_jumps.has_jump = True
@@ -1139,6 +1146,7 @@ def _analyze_try_finally_clause(
                     f_standalone_may,
                     f_standalone_must,
                     isolate_telemetry=True,
+                    safe_names=frozenset(),
                 )
                 ctx.loop_jumps.may_bound.update(
                     (inner_jumps.may_bound - f_standalone_must)
@@ -1243,7 +1251,7 @@ def _analyze_try_stmt_assignment(
             ctx=ctx,
             loop_jumps=inner_jumps,
             ever_bound=o_ever,
-            known_safe_names=cur_safe | body_flow.definite,
+            known_safe_names=(cur_safe - body_flow.may_del) | body_flow.definite,
         )
         try_body_prov = o_res.prov
         o_mid_prov = o_res.mid_prov
@@ -1399,13 +1407,11 @@ def _analyze_match_stmt_assignment(
         case_init_def = pattern_stores | d_g
         if ctx.ever_bound is not None:
             ctx.ever_bound.update(case_init_def | c_g)
-        case_prov = scan_prov
-        for p_s in raw_pattern_stores:
-            case_prov = case_prov.clear_name(p_s)
         case_prov = _advance_clause_entry_prov(
-            case_prov,
+            scan_prov,
             guard,
-            (),
+            raw_pattern_stores,
+            bind_before_header=True,
             extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
         )
         c_def_in = d_in | case_init_def
@@ -1543,9 +1549,14 @@ def _analyze_loop_stmt_assignment(
         ctx.ever_bound.update(target_filt)
 
     body_jumps = _LoopJumpSummary()
-    b_def_in = d_in | target_filt
-    b_cond_in = c_in - b_def_in
-    b_may = may_in - target_filt
+    body_dels = _filter_scope_names(
+        _extract_block_combined_deletions(body_stmts),
+        ctx.active_nonlocals,
+        ctx.fn_globals,
+    )
+    b_def_in = (d_in - body_dels) | target_filt
+    b_cond_in = (c_in | (d_in & body_dels)) - b_def_in
+    b_may = (may_in | body_dels) - target_filt
     b_must = must_in - target_filt
     b_live: Set[str] = set()
     eff_body_prov = body_prov if body_prov is not None else local_prov
@@ -1568,7 +1579,7 @@ def _analyze_loop_stmt_assignment(
         ctx=ctx,
         loop_control_terminates=True,
         loop_jumps=body_jumps,
-        known_safe_names=d_in | set(ctx.known_safe_names) | target_raw_names,
+        known_safe_names=((d_in | set(ctx.known_safe_names)) - body_dels) | target_raw_names,
     )
     live_in_del.update((b_live - target_raw_names) - d_in)
     merged_prov = local_prov.merge_branch_conservative(
@@ -1605,7 +1616,7 @@ def _analyze_loop_stmt_assignment(
         live_in_deleted=o_live,
         suppress_aliases=merged_prov,
         ctx=ctx,
-        known_safe_names=exh_state.definite | set(ctx.known_safe_names),
+        known_safe_names=(set(ctx.known_safe_names) - exh_state.may_del) | exh_state.definite,
     )
     live_in_del.update(o_live - exh_state.definite)
     merged_prov = merged_prov.merge_branch_conservative(o_res.prov)
@@ -1659,7 +1670,7 @@ def _analyze_simple_non_terminating_stmt(
             apply_expr_effects(stmt.target)
             apply_expr_effects(stmt.value)
         elif not isinstance(stmt.target, ast.Name):
-            apply_expr_effects(stmt.target)
+            apply_expr_effects(stmt.target, is_cond=True)
     elif isinstance(stmt, ast.AugAssign):
         bind_def_cond(_extract_definite_target_names(stmt.target), ())
         apply_expr_effects(stmt.target)
@@ -1693,7 +1704,7 @@ def _analyze_simple_non_terminating_stmt(
         _record_import_names(stmt, imp_names)
         bind_def_cond(imp_names, ())
     elif isinstance(stmt, ast.Assert):
-        apply_expr_effects(stmt.test)
+        apply_expr_effects(stmt.test, is_cond=True)
         if stmt.msg is not None:
             apply_expr_effects(stmt.msg, is_cond=True)
     else:
@@ -1883,18 +1894,20 @@ def _analyze_block_assignment_impl(
         d_expr, c_expr = _walrus_assignment_in_expr(expr_node, is_conditional=is_cond)
         _bind_def_cond(d_expr, c_expr)
 
+    cur_known_safe: Set[str] = (set(known_safe_names) - may_del) | set(definite)
     ctx = _TryFlowContext(
         active_nonlocals=active_nonlocals,
         fn_globals=fn_globals,
         loop_control_terminates=loop_control_terminates,
         loop_jumps=loop_jumps,
         ever_bound=ever_bound,
-        known_safe_names=known_safe_names,
+        known_safe_names=cur_known_safe,
         strict_names=strict_names,
         extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
         strict_with_suppression=strict_with_suppression,
         depth=_depth,
     )
+    has_prior_loop_jump = False
 
     for stmt in statements:
         before_def = set(definite)
@@ -1910,10 +1923,10 @@ def _analyze_block_assignment_impl(
             if isinstance(stmt, ast.Raise):
                 _apply_expr_effects(stmt.exc)
                 _apply_expr_effects(stmt.cause)
-                term_flag = True
+                term_flag = not has_prior_loop_jump
             elif isinstance(stmt, ast.Return):
                 _apply_expr_effects(stmt.value)
-                term_flag = True
+                term_flag = not has_prior_loop_jump
             else:
                 if loop_jumps is not None:
                     loop_jumps.has_jump = True
@@ -1947,8 +1960,16 @@ def _analyze_block_assignment_impl(
             if comp_res.terminated:
                 may_del.difference_update(definite - before_def)
                 return _BlockAssignmentResult(
-                    definite, conditional - definite, True, local_prov, mid_prov
+                    definite,
+                    conditional - definite,
+                    not has_prior_loop_jump,
+                    local_prov,
+                    mid_prov,
                 )
+            if not loop_control_terminates and not has_prior_loop_jump:
+                s_exits = _scan_stmts_shallow_exits((stmt,))
+                if s_exits.has_break or s_exits.has_continue:
+                    has_prior_loop_jump = True
         else:
             local_prov = _analyze_simple_non_terminating_stmt(
                 stmt,
@@ -1965,6 +1986,8 @@ def _analyze_block_assignment_impl(
             mid_prov = mid_prov.merge_branch_conservative(local_prov)
 
         may_del.difference_update(definite - before_def)
+        cur_known_safe.difference_update(may_del)
+        cur_known_safe.update(definite)
 
     return _BlockAssignmentResult(
         definite, conditional - definite, False, local_prov, mid_prov

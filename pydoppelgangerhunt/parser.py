@@ -164,6 +164,7 @@ class _IdiomCanonicalizer(ast.NodeTransformer):
             if (
                 isinstance(call.func, ast.Attribute)
                 and len(call.args) == 1
+                and not call.keywords
                 and call.func.attr in ("append", "add")
             ):
                 target_expr: Optional[ast.expr] = None
@@ -327,7 +328,7 @@ def _walk_ast_nodes(
             if (
                 abstract_expressions
                 and name == "guard"
-                and type(node).__name__ == "match_case"  # pragma: no cover (py310+)
+                and isinstance(node, AST_MATCH_CASE_TYPES)  # pragma: no cover (py310+)
             ):
                 if isinstance(value, (ast.Compare, ast.BoolOp, ast.UnaryOp)):
                     nodes.append(ast.Name(id="__ABSTRACT_COND__", ctx=ast.Load()))
@@ -564,7 +565,7 @@ class _CallSequenceExtractor(ast.NodeVisitor):
 def extract_call_sequence(node_or_nodes: Any) -> List[str]:
     """Extracts ordered list of function and method calls from AST node(s)."""
     extractor = _CallSequenceExtractor()
-    targets = node_or_nodes if isinstance(node_or_nodes, list) else [node_or_nodes]
+    targets = node_or_nodes if isinstance(node_or_nodes, (list, tuple)) else [node_or_nodes]
     for item in targets:
         if isinstance(item, ast.AST):
             extractor.visit(item)

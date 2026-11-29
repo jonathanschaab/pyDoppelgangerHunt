@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
     AbstractSet,
@@ -29,7 +29,6 @@ from pydoppelgangerhunt.fixer._df_scope_ctx import (
     _SpanBounds,
     _block_contains_span,
     _can_bind_in_fn_scope,
-    _is_node_inside_span,
     _is_pos_after_span,
     _is_pos_before_span,
     _node_contains_or_encloses_span,
@@ -68,6 +67,7 @@ class _CellBindingState:
     post_reads: Set[str]
     loop_mutated: Set[str]
     pre_unbound: Set[str]
+    pre_reads: Set[str] = field(default_factory=set)
     fn_globals: AbstractSet[str] = frozenset()
     suppress_aliases: Optional[_SuppressProvenance] = None
     strict_with_suppression: bool = False
@@ -835,39 +835,43 @@ def _push_loop_compound_children(
         body_span = encloses and _block_contains_span(curr.body, span)
         else_span = encloses and _block_contains_span(curr.orelse, span)
         iter_span = _node_contains_or_encloses_span(curr.iter, span)
-        if body_span:
+        target_span = _node_contains_or_encloses_span(curr.target, span)
+        if body_span or target_span:
             state.loop_mutated.update(unit_mutations)
             t_stores = [
                 n
                 for n in _extract_target_bound_names(curr.target)
                 if _can_bind_in_fn_scope(n, act_nl, state.fn_globals)
             ]
-            state.pre_mutated.update(t_stores)
-            if not is_br:
-                state.pre_bound.update(t_stores)
-                state.pre_unbound.difference_update(t_stores)
+            if body_span:
+                state.pre_mutated.update(t_stores)
+                if not is_br:
+                    state.pre_bound.update(t_stores)
+                    state.pre_unbound.difference_update(t_stores)
             state.loop_mutated.update(t_stores)
         after_iter = f_after or iter_span
+        after_target = after_iter or target_span
         _push_seq(
             stack,
             curr.orelse,
             is_br if else_span else True,
             in_lp,
             act_nl,
-            force_after_span=after_iter,
+            force_after_span=after_target,
         )
         _push_seq(
             stack,
             curr.body,
             is_br if body_span else True,
-            True if (body_span or iter_span) else in_lp,
+            True if (body_span or iter_span or target_span) else in_lp,
             act_nl,
-            force_after_span=after_iter,
+            force_after_span=after_target,
         )
         if (
             state.suppress_aliases is not None
             and (body_span or else_span or not encloses)
             and not iter_span
+            and not target_span
         ):
             post_for_iter, post_for_tgt = _advance_prov_through_for_header(
                 curr,
@@ -905,8 +909,8 @@ def _push_loop_compound_children(
         stack.append(
             _StackFrame(
                 curr.target,
-                is_br if body_span else True,
-                True if (body_span or iter_span) else in_lp,
+                is_br if (body_span or target_span) else True,
+                True if (body_span or iter_span or target_span) else in_lp,
                 act_nl,
                 force_after_span=after_iter,
             )
@@ -915,7 +919,8 @@ def _push_loop_compound_children(
         return
 
     body_span = encloses and (
-        _block_contains_span(curr.body, span) or _is_node_inside_span(curr.test, span)
+        _block_contains_span(curr.body, span)
+        or _node_contains_or_encloses_span(curr.test, span)
     )
     else_span = encloses and _block_contains_span(curr.orelse, span)
     if body_span:

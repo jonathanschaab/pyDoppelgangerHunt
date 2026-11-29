@@ -252,13 +252,6 @@ def resolve_unit_source_buffer(
             unit_dict,
             repo_root=repo_root,
         )
-        if (
-            origin is SourceLinesOrigin.DISK
-            and norm_base.endswith(".ipynb")
-            and notebook_anchor is None
-        ):
-            lines = []
-            origin = SourceLinesOrigin.PLACEHOLDER
     return NormalizedSourceBuffer(
         lines=lines,
         origin=origin,

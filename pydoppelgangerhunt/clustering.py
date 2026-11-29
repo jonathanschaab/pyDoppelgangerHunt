@@ -228,7 +228,10 @@ def cluster_clone_families(
             total_cross_sim = 0.0
             for u in c1:
                 for v in c2:
-                    edge_sim = sim_matrix.get((u, v), 0.0)
+                    if (u, v) not in sim_matrix:
+                        can_merge = False
+                        break
+                    edge_sim = sim_matrix[(u, v)]
                     if edge_sim < min_allowed_edge:
                         can_merge = False
                         break

@@ -356,3 +356,33 @@ def test_cfg_visitors_and_block_flow_soundness_invariants() -> None:
             )
             or set()
         )
+
+
+def test_block_unconditionally_terminates_rejects_conditional_loop_jump_before_raise() -> None:
+    """Verifies a conditional break or continue before raise/return does not claim unconditional termination."""
+    from pydoppelgangerhunt.fixer._df_cfg import (  # pylint: disable=import-outside-toplevel,protected-access
+        _block_unconditionally_terminates,
+    )
+
+    assert (
+        _block_unconditionally_terminates(
+            ast.parse("if flag:\n    break\nraise ValueError()").body,
+            include_try=True,
+        )
+        is False
+    )
+    assert (
+        _block_unconditionally_terminates(
+            ast.parse("if flag:\n    continue\nreturn 1").body,
+            include_try=True,
+        )
+        is False
+    )
+    # Control: loop-internal break does not escape to the outer block
+    assert (
+        _block_unconditionally_terminates(
+            ast.parse("for _ in items:\n    break\nraise ValueError()").body,
+            include_try=True,
+        )
+        is True
+    )

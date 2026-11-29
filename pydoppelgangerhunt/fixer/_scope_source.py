@@ -1530,7 +1530,15 @@ def _validate_unit_source_code_freshness(
         "complex_expr",
         "closure",
     )
-    allow_subwindow = (
+    explicit_s_col = _extract_slice_col_offset(unit, _START_COL_KEYS, default=None)
+    explicit_e_col = _extract_slice_col_offset(unit, _END_COL_KEYS, default=None)
+    has_both_explicit_cols = (
+        explicit_s_col is not None
+        and explicit_s_col >= 0
+        and explicit_e_col is not None
+        and explicit_e_col >= 0
+    )
+    allow_subwindow = not has_both_explicit_cols and (
         inferred_s_col is not None
         or inferred_e_col is not None
         or has_boundary_semicolon
@@ -1543,7 +1551,7 @@ def _validate_unit_source_code_freshness(
         and inferred_e_col is None
         else None
     )
-    candidate_line_windows: List[Sequence[str]] = [raw_lines]
+    col_sliced_win: Optional[List[str]] = None
     if (
         not raw_lines_col_sliced
         and (inferred_s_col is not None or inferred_e_col is not None)
@@ -1569,7 +1577,12 @@ def _validate_unit_source_code_freshness(
                 col_sliced[0] = _slice_utf8_line(col_sliced[0], inferred_s_col, None)
             if inferred_e_col is not None and 0 < inferred_e_col <= last_b_len:
                 col_sliced[-1] = _slice_utf8_line(col_sliced[-1], 0, inferred_e_col)
-        candidate_line_windows.append(col_sliced)
+        col_sliced_win = col_sliced
+    candidate_line_windows: List[Sequence[str]] = (
+        [col_sliced_win]
+        if (has_both_explicit_cols and col_sliced_win is not None)
+        else ([raw_lines, col_sliced_win] if col_sliced_win is not None else [raw_lines])
+    )
     matches_backing_source = any(
         dedent_source_text("".join(win)).strip()
         == dedent_source_text(str(unit["source_code"])).strip()
@@ -1597,7 +1610,9 @@ def _validate_unit_source_code_freshness(
         and not matches_backing_source
     ):
         stale_source_code_mismatch = True
-    elif not raw_lines or allow_subwindow:
+    elif has_both_explicit_cols and col_sliced_win is not None:
+        raw_lines = col_sliced_win
+    elif not raw_lines or (allow_subwindow and not has_both_explicit_cols):
         raw_lines = split_source_lines(str(unit["source_code"]))
     return raw_lines, col_bounds_invalid, stale_source_code_mismatch
 
@@ -1763,16 +1778,23 @@ def _prepare_unit_scope_source(
     )
 
 
-def _parse_unit_scope_ast(dedented: str) -> _ParsedUnitScopeAst:
+def _parse_unit_scope_ast(
+    dedented: str,
+    *,
+    unwrap_single_func: bool = True,
+    allow_paren_expr: bool = False,
+) -> _ParsedUnitScopeAst:
     """Parses dedented unit text through direct, clause-normalized, function, and loop wrappers."""
     tree: Optional[ast.AST] = None
     loop_offset = 0
     candidate_stmts: List[ast.stmt] = []
     clause_dedented = _normalize_clause_header_snippet(dedented)
     has_clause_alt = clause_dedented != dedented
+    paren_dedented: Optional[str] = f"({dedented})" if allow_paren_expr else None
 
     parse_candidates: List[Tuple[str, int]] = [
         (dedented, 0),
+        *([(paren_dedented, 0)] if paren_dedented is not None else []),
         *([(clause_dedented, 0)] if has_clause_alt else []),
         (f"if 1:\n{dedented}", 0),
         (f"def {_SYNTHETIC_WRAPPER_NAME}():\n{textwrap.indent(dedented, '    ')}", 0),
@@ -1819,16 +1841,23 @@ def _parse_unit_scope_ast(dedented: str) -> _ParsedUnitScopeAst:
         ),
     ]
 
+    direct_candidates = {dedented, clause_dedented}
+    if paren_dedented is not None:
+        direct_candidates.add(paren_dedented)
     had_resource_error = False
     cand_text = dedented
     for cand_text, offset in parse_candidates:
         try:
             tree = ast.parse(cand_text)
             loop_offset = offset
-            if cand_text in (dedented, clause_dedented):
+            if cand_text in direct_candidates:
                 if isinstance(tree, ast.Module):
-                    if len(tree.body) == 1 and isinstance(
-                        tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)
+                    if (
+                        unwrap_single_func
+                        and len(tree.body) == 1
+                        and isinstance(
+                            tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)
+                        )
                     ):
                         candidate_stmts = tree.body[0].body
                     else:
@@ -1841,8 +1870,12 @@ def _parse_unit_scope_ast(dedented: str) -> _ParsedUnitScopeAst:
                 ):
                     inner_body = tree.body[0].body
                     tree = ast.Module(body=inner_body, type_ignores=[])
-                    if len(inner_body) == 1 and isinstance(
-                        inner_body[0], (ast.FunctionDef, ast.AsyncFunctionDef)
+                    if (
+                        unwrap_single_func
+                        and len(inner_body) == 1
+                        and isinstance(
+                            inner_body[0], (ast.FunctionDef, ast.AsyncFunctionDef)
+                        )
                     ):
                         candidate_stmts = inner_body[0].body
                     else:

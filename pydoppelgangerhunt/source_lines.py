@@ -388,6 +388,14 @@ def parse_unit_coord(
                 break
     if val is None:
         return default
+    if isinstance(val, bool):
+        if strict:
+            raise ValueError(
+                f"Invalid coordinate {val!r}: boolean coordinate not allowed in strict mode"
+            )
+        raise ValueError(
+            f"Invalid coordinate {val!r}: boolean coordinate not allowed"
+        )
     if strict:
         if isinstance(val, str):
             if ":" in val:
@@ -409,10 +417,6 @@ def parse_unit_coord(
                 raise ValueError(
                     f"Invalid coordinate {val!r}: cannot convert to integer"
                 ) from exc
-        if isinstance(val, bool):
-            raise ValueError(
-                f"Invalid coordinate {val!r}: boolean coordinate not allowed in strict mode"
-            )
         if isinstance(val, float):
             raise ValueError(
                 f"Invalid coordinate {val!r}: float coordinate not allowed in strict mode"
@@ -423,12 +427,9 @@ def parse_unit_coord(
                     f"Invalid coordinate {val!r}: negative integer not allowed in strict mode"
                 )
             return val
-        res = _coerce_int_coord(val)
-        if res < 0:
-            raise ValueError(
-                f"Invalid coordinate {val!r}: negative integer not allowed in strict mode"
-            )
-        return res
+        raise ValueError(
+            f"Invalid coordinate {val!r}: expected int or str in strict mode"
+        )
 
     if isinstance(val, str):
         val = val.split(":", 1)[0].strip()
@@ -508,21 +509,34 @@ def resolve_unit_line_bounds(
             raise ValueError("Invalid unit: expected dictionary")
         return 1, 1
     if strict:
-        has_start = any(unit.get(k) is not None for k in ("start", "lineno"))
-        if not has_start:
-            raise ValueError("Missing unit start coordinate")
-        has_end = any(unit.get(k) is not None for k in ("end", "end_lineno"))
-        if not has_end:
-            raise ValueError("Missing unit end coordinate")
-        raw_s = parse_unit_coord(unit, "start", default=None, strict=True)
-        if raw_s is None or raw_s < 1:
+        def _parse_strict_line_group(
+            keys: Tuple[str, ...], label: str
+        ) -> int:
+            resolved: Optional[int] = None
+            raw_seen: Any = None
+            for k in keys:
+                raw_k = unit.get(k)
+                if raw_k is None:
+                    continue
+                val_k = parse_unit_coord(unit, k, default=None, strict=True)
+                if val_k is None or val_k < 1:
+                    raise ValueError(f"Invalid unit {label} coordinate: {raw_k!r}")
+                if resolved is None:
+                    resolved = val_k
+                    raw_seen = raw_k
+                elif val_k != resolved:
+                    raise ValueError(
+                        f"Conflicting unit {label} coordinates: {raw_seen!r} vs {raw_k!r}"
+                    )
+            if resolved is None:
+                raise ValueError(f"Missing unit {label} coordinate")
+            return resolved
+
+        raw_s = _parse_strict_line_group(("start", "lineno"), "start")
+        raw_e = _parse_strict_line_group(("end", "end_lineno"), "end")
+        if raw_e < raw_s:
             raise ValueError(
-                f"Invalid unit start coordinate: {unit.get('start', unit.get('lineno'))!r}"
-            )
-        raw_e = parse_unit_coord(unit, "end", default=None, strict=True)
-        if raw_e is None or raw_e < raw_s:
-            raise ValueError(
-                f"Invalid unit line bounds: start={raw_s!r}, end={unit.get('end', unit.get('end_lineno'))!r}"
+                f"Invalid unit line bounds: start={raw_s!r}, end={raw_e!r}"
             )
         return raw_s, raw_e
     try:
@@ -675,6 +689,8 @@ def resolve_safe_unit_file_path(
         return None
 
     file_path = Path(f_raw)
+    if file_path.drive and not file_path.is_absolute():
+        return None
     norm_suffixes = tuple(s.lower() for s in allowed_suffixes)
     if file_path.suffix.lower() not in norm_suffixes:
         return None
@@ -845,12 +861,19 @@ def _has_malformed_notebook_anchor(unit_file: str) -> bool:
         return False
     cleaned = raw.replace("\x00", "").replace("\\", "/")
     cleaned_lower = cleaned.lower()
-    if cleaned_lower.endswith(".ipynb"):
+    basename = cleaned_lower.rsplit("/", 1)[-1]
+    if basename.endswith(".ipynb") and ".ipynb#" not in basename:
         return False
-    if cleaned_lower.endswith((".py", ".pyi", ".pyw")):
-        basename = cleaned_lower.rsplit("/", 1)[-1]
+    if basename.endswith((".py", ".pyi", ".pyw")):
         return ".ipynb#" in basename and parse_notebook_cell_anchor(raw) is None
-    return ".ipynb#" in cleaned_lower and parse_notebook_cell_anchor(raw) is None
+    if ".ipynb#" in basename:
+        return parse_notebook_cell_anchor(raw) is None
+    nb_idx = cleaned_lower.rfind(".ipynb#")
+    if nb_idx != -1:
+        after_nb = cleaned_lower[nb_idx + len(".ipynb#") :]
+        if "/" in after_nb and "." not in basename:
+            return parse_notebook_cell_anchor(raw) is None
+    return False
 
 
 # INVARIANT (EXPLICIT BUFFER FORMAT — NO STRING/AST SNIFFING):
@@ -950,10 +973,22 @@ def resolve_in_memory_notebook_unit(
             is_invalid=False, cell_lines=None, source_key=None
         )
     if parsed_nb is None:
-        return _InMemoryNotebookResolution(
-            is_invalid=norm_fmt == "nbformat", cell_lines=None, source_key=None
+        if norm_fmt == "nbformat":
+            return _InMemoryNotebookResolution(
+                is_invalid=True, cell_lines=None, source_key=None
+            )
+        norm_base = (
+            normalize_path_string(u_file, strip_anchor=False).rsplit("/", 1)[-1].lower()
+            if u_file
+            else ""
         )
-    cell_idx = parsed_nb[1]
+        if not norm_base.endswith(".ipynb"):
+            return _InMemoryNotebookResolution(
+                is_invalid=False, cell_lines=None, source_key=None
+            )
+        cell_idx = -1
+    else:
+        cell_idx = parsed_nb[1]
     force_nb = norm_fmt == "nbformat"
 
     raw_src_lines = unit.get("source_lines")
@@ -1181,18 +1216,13 @@ def extract_unit_source_lines_with_state(
 
     try:
         is_cell_anchor = False
-        cell_idx = -1
         u_file = unit_file_str(unit)
-        if resolved_file.suffix.lower() == ".ipynb" and "#" in u_file:
-            parsed_nb = parse_notebook_cell_anchor(u_file)
-            if parsed_nb is not None:
-                cell_idx = parsed_nb[1]
-                is_cell_anchor = True
-            elif _has_malformed_notebook_anchor(u_file):
+        if resolved_file.suffix.lower() == ".ipynb":
+            parsed_nb = parse_notebook_cell_anchor(u_file) if "#" in u_file else None
+            if parsed_nb is None:
                 return [], SourceLinesOrigin.PLACEHOLDER
-
-        if resolved_file.suffix.lower() == ".ipynb" and is_cell_anchor:
-            cell_lines = read_notebook_cell_lines_cached(resolved_file, cell_idx)
+            is_cell_anchor = True
+            cell_lines = read_notebook_cell_lines_cached(resolved_file, parsed_nb[1])
             if cell_lines is None:
                 return [], SourceLinesOrigin.PLACEHOLDER
             all_lines = cell_lines

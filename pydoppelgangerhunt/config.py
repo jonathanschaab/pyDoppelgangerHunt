@@ -1126,50 +1126,86 @@ def find_python_files(
 # keys, ``[tool.<section>]`` headers, basic/literal strings, booleans, numbers,
 # and single/multiline arrays); per TOML 1.0, backslashes escape only inside
 # double-quoted basic strings, never inside single-quoted literal strings.
-def _strip_toml_inline_comment(line: str) -> str:
-    """Strips trailing TOML comments starting with # outside quotes."""
-    in_quote: Optional[str] = None
-    escaped = False
-    for idx, ch in enumerate(line):
-        if escaped:
-            escaped = False
+def _scan_toml_line(
+    line: str,
+    active_delim: Optional[str] = None,
+    initial_depth: int = 0,
+) -> Tuple[Optional[str], str, int]:
+    """Scans one TOML line tracking multiline/single-line quotes, inline comments, and bracket depth.
+
+    Returns ``(next_active_delim, stripped_code_outside_prior_ml, bracket_depth)``.
+    """
+    idx = 0
+    length = len(line)
+    in_quote: Optional[str] = active_delim
+    entering_from_ml = active_delim is not None
+    out_chars: List[str] = []
+    depth = initial_depth
+    while idx < length:
+        if in_quote in ('"""', "'''"):
+            if in_quote == '"""' and line[idx] == "\\":
+                if not entering_from_ml:
+                    out_chars.append(line[idx : idx + 2])
+                idx += 2
+                continue
+            if line.startswith(in_quote, idx):
+                q_char = in_quote[0]
+                while idx + 3 < length and line[idx + 3] == q_char:
+                    if not entering_from_ml:
+                        out_chars.append(q_char)
+                    idx += 1
+                if not entering_from_ml:
+                    out_chars.append(in_quote)
+                in_quote = None
+                entering_from_ml = False
+                idx += 3
+                continue
+            if not entering_from_ml:
+                out_chars.append(line[idx])
+            idx += 1
             continue
-        if ch == "\\" and in_quote == '"':
-            escaped = True
+        ch = line[idx]
+        if in_quote is not None:
+            if in_quote == '"' and ch == "\\":
+                out_chars.append(line[idx : idx + 2])
+                idx += 2
+                continue
+            out_chars.append(ch)
+            if ch == in_quote:
+                in_quote = None
+            idx += 1
+            continue
+        if ch == "#":
+            break
+        if line.startswith('"""', idx) or line.startswith("'''", idx):
+            delim = line[idx : idx + 3]
+            in_quote = delim
+            out_chars.append(delim)
+            idx += 3
             continue
         if ch in ('"', "'"):
-            if in_quote is None:
-                in_quote = ch
-            elif in_quote == ch:
-                in_quote = None
-        elif ch == "#" and in_quote is None:
-            return line[:idx].strip()
-    return line.strip()
+            in_quote = ch
+            out_chars.append(ch)
+            idx += 1
+            continue
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth = max(0, depth - 1)
+        out_chars.append(ch)
+        idx += 1
+    next_delim = in_quote if in_quote in ('"""', "'''") else None
+    return next_delim, "".join(out_chars).strip(), depth
+
+
+def _strip_toml_inline_comment(line: str) -> str:
+    """Strips trailing TOML comments starting with # outside quotes (including triple-quoted strings)."""
+    return _scan_toml_line(line, None, 0)[1]
 
 
 def _count_bracket_depth(text: str, initial_depth: int = 0) -> int:
-    """Computes net bracket nesting depth for [ and ] ignoring brackets inside quotes."""
-    depth = initial_depth
-    in_quote: Optional[str] = None
-    escaped = False
-    for ch in text:
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\" and in_quote == '"':
-            escaped = True
-            continue
-        if ch in ('"', "'"):
-            if in_quote is None:
-                in_quote = ch
-            elif in_quote == ch:
-                in_quote = None
-        elif in_quote is None:
-            if ch == "[":
-                depth += 1
-            elif ch == "]":
-                depth = max(0, depth - 1)
-    return depth
+    """Computes net bracket nesting depth for [ and ] ignoring brackets inside single or triple quotes."""
+    return _scan_toml_line(text, None, initial_depth)[2]
 
 
 _TOML_BASIC_ESCAPES: Mapping[str, str] = {
@@ -1203,12 +1239,13 @@ def _unescape_toml_basic_string(raw: str) -> str:
         elif nxt in ("u", "U"):
             width = 4 if nxt == "u" else 8
             if idx + 2 + width <= length:
-                try:
-                    out.append(chr(int(raw[idx + 2 : idx + 2 + width], 16)))
-                    idx += 2 + width
-                    continue
-                except ValueError:
-                    pass
+                hex_part = raw[idx + 2 : idx + 2 + width]
+                if all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                    cp = int(hex_part, 16)
+                    if 0 <= cp <= 0x10FFFF and not 0xD800 <= cp <= 0xDFFF:
+                        out.append(chr(cp))
+                        idx += 2 + width
+                        continue
             out.append(ch)
             idx += 1
         else:
@@ -1219,43 +1256,15 @@ def _unescape_toml_basic_string(raw: str) -> str:
 
 def _advance_toml_multiline_str(line: str, active_delim: Optional[str]) -> Optional[str]:
     """Tracks opening/closing triple-quoted TOML multiline string delimiters across lines."""
-    idx = 0
-    length = len(line)
-    in_single_line: Optional[str] = None
-    while idx < length:
-        if active_delim is not None:
-            if active_delim == '"""' and line[idx] == "\\":
-                idx += 2
-                continue
-            if line.startswith(active_delim, idx):
-                active_delim = None
-                idx += 3
-                continue
-            idx += 1
-            continue
-        ch = line[idx]
-        if in_single_line is not None:
-            if in_single_line == '"' and ch == "\\":
-                idx += 2
-                continue
-            if ch == in_single_line:
-                in_single_line = None
-            idx += 1
-            continue
-        if ch == "#":
-            break
-        if line.startswith('"""', idx) or line.startswith("'''", idx):
-            active_delim = line[idx : idx + 3]
-            idx += 3
-            continue
-        if ch in ('"', "'"):
-            in_single_line = ch
-        idx += 1
-    return active_delim
+    return _scan_toml_line(line, active_delim, 0)[0]
 
 
 def _parse_toml_scalar_value(v_str: str) -> Tuple[bool, Any]:
     """Parses a TOML scalar literal, returning (parsed_ok, value)."""
+    if v_str.startswith('"""') and v_str.endswith('"""') and len(v_str) >= 6:
+        return True, _unescape_toml_basic_string(v_str[3:-3])
+    if v_str.startswith("'''") and v_str.endswith("'''") and len(v_str) >= 6:
+        return True, v_str[3:-3]
     if v_str.startswith('"') and v_str.endswith('"') and len(v_str) >= 2:
         return True, _unescape_toml_basic_string(v_str[1:-1])
     if v_str.startswith("'") and v_str.endswith("'") and len(v_str) >= 2:
@@ -1390,49 +1399,58 @@ def _load_raw_toml_section(target_path: Path, section_name: str) -> Dict[str, An
         multiline_tokens: List[str] = []
         multiline_depth = 0
         target_section = f"[tool.{section_name}]"
-        with open(target_path, "r", encoding="utf-8", errors="replace") as fh:
-            lines = fh.readlines()
+        with open(target_path, "r", encoding="utf-8", errors="replace") as text_fh:
+            lines = text_fh.readlines()
 
         is_headerless = True
         hdr_depth = 0
         hdr_ml_str: Optional[str] = None
         for line in lines:
             if hdr_ml_str is not None:
-                hdr_ml_str = _advance_toml_multiline_str(line, hdr_ml_str)
+                hdr_ml_str, _rem, hdr_depth = _scan_toml_line(line, hdr_ml_str, hdr_depth)
                 continue
-            s_ln = _strip_toml_inline_comment(line)
-            if hdr_depth == 0 and s_ln.startswith("[") and s_ln.endswith("]"):
+            next_hdr_ml, s_ln, next_hdr_depth = _scan_toml_line(line, None, hdr_depth)
+            if hdr_depth == 0 and next_hdr_ml is None and s_ln.startswith("[") and s_ln.endswith("]"):
                 is_headerless = False
                 break
-            hdr_ml_str = _advance_toml_multiline_str(line, None)
-            if hdr_ml_str is None:
-                hdr_depth = _count_bracket_depth(s_ln, hdr_depth)
+            hdr_ml_str = next_hdr_ml
+            hdr_depth = next_hdr_depth
         in_section = is_headerless
         in_ml_str: Optional[str] = None
 
+        def _flush_multiline_array() -> None:
+            nonlocal in_multiline_key, multiline_tokens
+            if in_multiline_key is not None and multiline_depth == 0:
+                config[in_multiline_key] = _parse_toml_array_value(
+                    " ".join(multiline_tokens)
+                )
+                in_multiline_key = None
+                multiline_tokens = []
+
         for line in lines:
             if in_ml_str is not None:
-                in_ml_str = _advance_toml_multiline_str(line, in_ml_str)
+                in_ml_str, ml_rem, multiline_depth = _scan_toml_line(
+                    line, in_ml_str, multiline_depth
+                )
+                if in_ml_str is None and in_multiline_key is not None:
+                    if ml_rem:
+                        multiline_tokens.append(ml_rem)
+                    _flush_multiline_array()
                 continue
-            stripped = _strip_toml_inline_comment(line)
-            if not stripped:
+            next_ml_str, stripped, next_depth = _scan_toml_line(line, None, multiline_depth)
+            if not stripped and next_ml_str is None:
                 continue
-            next_ml_str = _advance_toml_multiline_str(line, None)
             if next_ml_str is not None:
                 in_ml_str = next_ml_str
+                multiline_depth = next_depth
                 continue
             if in_multiline_key is not None:
                 multiline_tokens.append(stripped)
-                multiline_depth = _count_bracket_depth(stripped, multiline_depth)
-                if multiline_depth == 0:
-                    config[in_multiline_key] = _parse_toml_array_value(
-                        " ".join(multiline_tokens)
-                    )
-                    in_multiline_key = None
-                    multiline_tokens = []
+                multiline_depth = next_depth
+                _flush_multiline_array()
                 continue
             if multiline_depth > 0:
-                multiline_depth = _count_bracket_depth(stripped, multiline_depth)
+                multiline_depth = next_depth
                 continue
             if stripped == target_section:
                 in_section = True

@@ -133,7 +133,12 @@ def build_arg_parser() -> argparse.ArgumentParser:  # pydoppelgangerhunt: ignore
 
     parser.add_argument("--suggest", action="store_true", help="Synthesize refactoring recommendations and helper function signatures")
     parser.add_argument("--diff", action="store_true", help="Display unified diff between cloned code blocks")
-    parser.add_argument("--cluster", action="store_true", help="Group pairwise clones into connected component Clone Families using Union-Find")
+    parser.add_argument(
+        "--cluster",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Group pairwise clones into connected component Clone Families using Union-Find",
+    )
     parser.add_argument(
         "--linkage",
         type=str,
@@ -769,6 +774,19 @@ def _apply_baseline_and_diff_filters(
             and modified_ranges.target_ranges
             and modified_ranges.repo_ranges
         ):
+            is_win = os.name == "nt"
+            target_keys = (
+                {k.lower() for k in modified_ranges.target_ranges}
+                if is_win
+                else modified_ranges.target_ranges
+            )
+            repo_keys = (
+                {k.lower() for k in modified_ranges.repo_ranges}
+                if is_win
+                else modified_ranges.repo_ranges
+            )
+            target_only_hits = 0
+            repo_only_hits = 0
             for item in clones:
                 if isinstance(item, (tuple, list)) and len(item) >= 3:
                     u1, u2 = item[1], item[2]
@@ -785,17 +803,20 @@ def _apply_baseline_and_diff_filters(
                             u.get("file") or u.get("file_a") or u.get("file_b")
                         )
                         f_norm = normalize_path_string(f_raw, strip_anchor=True)
-                        if f_norm in modified_ranges.target_ranges:
+                        f_cmp = f_norm.lower() if is_win else f_norm
+                        if f_cmp in target_keys:
                             t_hit = True
-                        if f_norm in modified_ranges.repo_ranges:
+                        if f_cmp in repo_keys:
                             r_hit = True
-                if t_hit or r_hit:
-                    if t_hit and not r_hit:
-                        logger.debug(
-                            "Detected target-relative clone endpoints at filter callsite; using unit_basis='target'",
-                        )
-                        chosen_basis = "target"
-                    break
+                if t_hit and not r_hit:
+                    target_only_hits += 1
+                elif r_hit and not t_hit:
+                    repo_only_hits += 1
+            if target_only_hits > repo_only_hits:
+                logger.debug(
+                    "Detected target-relative clone endpoints at filter callsite; using unit_basis='target'",
+                )
+                chosen_basis = "target"
 
         clones = filter_clones_by_git_diff(
             clones,
@@ -1017,7 +1038,7 @@ def _resolve_frequency_option(
 ) -> Optional[float]:
     """Resolves index frequency with precedence: CLI -> explicit config -> calibration -> implicit config -> default (0.25)."""
     if cli_arg is not None:
-        return cli_arg
+        return None if cli_arg == 0.0 else cli_arg
     if has_explicit_cfg and "max_index_frequency" in tool_cfg:
         cfg_val = tool_cfg["max_index_frequency"]
         return _safe_index_frequency(cfg_val) if cfg_val is not None else None
@@ -1588,6 +1609,17 @@ def _validate_cli_numeric_args(
         val = getattr(args, attr_name, None)
         if val is not None and (isinstance(val, bool) or val < min_bound):
             parser.error(f"{flag_name} must be an integer >= {min_bound}")
+    freq_val = getattr(args, "max_index_frequency", None)
+    if freq_val is not None and (
+        isinstance(freq_val, bool)
+        or not isinstance(freq_val, (int, float))
+        or not math.isfinite(freq_val)
+        or freq_val < 0.0
+        or freq_val > 1.0
+    ):
+        parser.error(
+            f"--max-index-frequency must be a finite float in [0.0, 1.0], got {freq_val!r}"
+        )
 
 
 def _parse_float_option(
@@ -1662,6 +1694,23 @@ def _resolve_cli_run_options(
         "linkage_tolerance",
         0.0,
     )
+    if (
+        args.max_index_frequency is None
+        and "max_index_frequency" in tool_cfg
+        and tool_cfg["max_index_frequency"] is not None
+    ):
+        cfg_freq = _parse_float_option(
+            parser,
+            "max_index_frequency",
+            None,
+            tool_cfg,
+            "max_index_frequency",
+            0.25,
+        )
+        if cfg_freq < 0.0 or cfg_freq > 1.0:
+            parser.error(
+                f"max_index_frequency must be in [0.0, 1.0], got {cfg_freq!r}"
+            )
     cfg_exemptions = (
         [tuple(p) for p in tool_cfg["exemptions"]] if "exemptions" in tool_cfg else None
     )
@@ -1892,8 +1941,14 @@ def _main_impl(argv: Optional[Sequence[str]] = None) -> int:
     if args.top is not None and 0 < args.top < len(clones):
         clones = clones[: args.top]
 
+    cluster_enabled = (
+        bool(args.cluster)
+        if args.cluster is not None
+        else bool(tool_cfg.get("cluster", False))
+    )
+    args.cluster = cluster_enabled
     families: Optional[List[Dict[str, Any]]] = None
-    if args.cluster:
+    if cluster_enabled:
         families = cluster_clone_families(
             clones,
             linkage=args.linkage or str(tool_cfg.get("linkage", "single")),

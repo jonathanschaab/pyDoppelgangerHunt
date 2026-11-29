@@ -90,6 +90,7 @@ from pydoppelgangerhunt.fixer._df_suppress_prov import (
 from pydoppelgangerhunt.fixer._df_with_rules import (
     _conservatively_update_prov_at_depth_limit,
     _scope_has_direct_star_import,
+    _stmts_have_shallow_star_import,
 )
 
 
@@ -137,6 +138,8 @@ class _ModuleStmtDelta(NamedTuple):
     fwd_rem_mods: frozenset[Tuple[str, str]]
     fwd_add_imps: frozenset[Tuple[str, str]]
     fwd_rem_imps: frozenset[Tuple[str, str]]
+    fwd_add_wc: frozenset[Tuple[str, str]]
+    fwd_rem_wc: frozenset[Tuple[str, str]]
     fwd_add_shad_b: frozenset[str]
     fwd_rem_shad_b: frozenset[str]
     fwd_add_shad_n: frozenset[str]
@@ -207,6 +210,7 @@ def _apply_forward_delta_to_sets(
     p_nonsup_inst: Set[str],
     p_mods: Set[Tuple[str, str]],
     p_imps: Set[Tuple[str, str]],
+    p_wc: Set[Tuple[str, str]],
     p_shad_b: Set[str],
     p_shad_n: Set[str],
     p_cs_mut: Set[str],
@@ -233,6 +237,7 @@ def _apply_forward_delta_to_sets(
         (
             (p_mods, d.fwd_rem_mods, d.fwd_add_mods),
             (p_imps, d.fwd_rem_imps, d.fwd_add_imps),
+            (p_wc, d.fwd_rem_wc, d.fwd_add_wc),
         )
     )
     return p_star or d.fwd_star
@@ -322,6 +327,7 @@ class _LazyModuleStmtSeedMap(Mapping[int, _SuppressProvenance]):
         p_cs_mut: AbstractSet[str],
         p_cs_sup: AbstractSet[str],
         p_cs_susp: AbstractSet[str],
+        p_wc: AbstractSet[Tuple[str, str]],
     ) -> _SuppressProvenance:
         return _SuppressProvenance(
             frozenset(p_sup),
@@ -339,6 +345,7 @@ class _LazyModuleStmtSeedMap(Mapping[int, _SuppressProvenance]):
             self._patch_scan.patched_names,
             self._patch_scan.has_patch,
             self._patch_scan.rebound_attrs,
+            frozenset(p_wc),
         )
 
     def _ensure_checkpoints(self) -> None:
@@ -354,6 +361,7 @@ class _LazyModuleStmtSeedMap(Mapping[int, _SuppressProvenance]):
                 p_nonsup_inst: Set[str] = set()
                 p_mods: Set[Tuple[str, str]] = set()
                 p_imps: Set[Tuple[str, str]] = set()
+                p_wc: Set[Tuple[str, str]] = set()
                 p_shad_b: Set[str] = set()
                 p_shad_n: Set[str] = set()
                 p_cs_mut: Set[str] = set()
@@ -377,6 +385,7 @@ class _LazyModuleStmtSeedMap(Mapping[int, _SuppressProvenance]):
                                 p_cs_mut,
                                 p_cs_sup,
                                 p_cs_susp,
+                                p_wc,
                             )
                         )
                     p_star = _apply_forward_delta_to_sets(
@@ -387,6 +396,7 @@ class _LazyModuleStmtSeedMap(Mapping[int, _SuppressProvenance]):
                         p_nonsup_inst,
                         p_mods,
                         p_imps,
+                        p_wc,
                         p_shad_b,
                         p_shad_n,
                         p_cs_mut,
@@ -438,6 +448,7 @@ class _LazyModuleStmtSeedMap(Mapping[int, _SuppressProvenance]):
         p_nonsup_inst = set(cp.non_suppressor_instances)
         p_mods = set(cp.stdlib_modules)
         p_imps = set(cp.imported_symbols)
+        p_wc = set(cp.wildcard_aliases)
         p_shad_b = set(cp.shadowed_builtins)
         p_shad_n = set(cp.shadowed_names)
         p_cs_mut = set(cp.cross_scope_mutated)
@@ -453,6 +464,7 @@ class _LazyModuleStmtSeedMap(Mapping[int, _SuppressProvenance]):
                 p_nonsup_inst,
                 p_mods,
                 p_imps,
+                p_wc,
                 p_shad_b,
                 p_shad_n,
                 p_cs_mut,
@@ -473,6 +485,7 @@ class _LazyModuleStmtSeedMap(Mapping[int, _SuppressProvenance]):
             p_cs_mut,
             p_cs_sup,
             p_cs_susp,
+            p_wc,
         )
 
     def _materialize_suffix(self, target_idx: int) -> _SuffixCheckpoint:
@@ -640,6 +653,7 @@ class _ModuleSeedAccumulator:
     cur_nonsup_inst: Set[str] = field(default_factory=set)
     cur_mods: dict[str, str] = field(default_factory=dict)
     cur_imps: dict[str, str] = field(default_factory=dict)
+    cur_wc: Set[Tuple[str, str]] = field(default_factory=set)
     cur_shad_b: Set[str] = field(default_factory=set)
     cur_shad_n: Set[str] = field(default_factory=set)
     cur_cs_mut: Set[str] = field(default_factory=set)
@@ -655,8 +669,9 @@ class _ModuleSeedAccumulator:
         self,
         m_stmt: ast.stmt,
         stmt_names: AbstractSet[str],
-    ) -> Tuple[_SuppressProvenance, frozenset[str], frozenset[str]]:
-        """Computes branch-mode provenance delta and newly introduced suppressor/suspicious sets."""
+    ) -> Tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str], bool]:
+        """Computes branch-mode new suppressor/suspicious/shadowed/star deltas strictly for m_stmt."""
+        stmt_star = _stmts_have_shallow_star_import((m_stmt,))
         local_all_sup = frozenset(n for n in stmt_names if n in self.cur_all_sup)
         local_all_susp = frozenset(n for n in stmt_names if n in self.cur_all_susp)
         local_all_imps = frozenset(
@@ -741,7 +756,9 @@ class _ModuleSeedAccumulator:
             self.all_cs_mut.update(b_delta.cross_scope_mutated)
             self.all_cs_sup.update(b_delta.cross_scope_suppressors)
             self.all_cs_susp.update(b_delta.cross_scope_suspicious)
-        return b_delta, new_sup, new_susp
+        branch_shad_b = b_delta.shadowed_builtins - local_shad_b
+        branch_shad_n = b_delta.shadowed_names - local_shad_n
+        return new_sup, new_susp, branch_shad_b, branch_shad_n, stmt_star
 
     def step_stmt(
         self,
@@ -749,9 +766,11 @@ class _ModuleSeedAccumulator:
         stmt_names: AbstractSet[str],
     ) -> _ModuleStmtDelta:
         """Advances forward and branch provenance state across one top-level module statement."""
-        b_delta, new_sup, new_susp = self._compute_branch_delta(m_stmt, stmt_names)
+        new_sup, new_susp, branch_shad_b, branch_shad_n, stmt_star = (
+            self._compute_branch_delta(m_stmt, stmt_names)
+        )
         eff_names: AbstractSet[str]
-        if b_delta.has_star_import:
+        if stmt_star:
             eff_names = (
                 stmt_names
                 | self.cur_cs_mut
@@ -759,6 +778,7 @@ class _ModuleSeedAccumulator:
                 | self.cur_nonsup_inst
                 | self.cur_mods.keys()
                 | self.cur_imps.keys()
+                | {alias for alias, _ in self.cur_wc}
                 | self.cur_sup
             )
         else:
@@ -770,6 +790,7 @@ class _ModuleSeedAccumulator:
         local_nonsup_inst = frozenset(n for n in eff_names if n in self.cur_nonsup_inst)
         local_mods = frozenset((n, self.cur_mods[n]) for n in eff_names if n in self.cur_mods)
         local_imps = frozenset((n, self.cur_imps[n]) for n in eff_names if n in self.cur_imps)
+        local_wc = frozenset(pair for pair in self.cur_wc if pair[0] in eff_names)
         local_shad_b = frozenset(self.cur_shad_b)
         local_shad_n = frozenset(
             n for n in (eff_names | _TRACKED_SHADOW_NAMES) if n in self.cur_shad_n
@@ -790,6 +811,7 @@ class _ModuleSeedAccumulator:
             exit_patch_targets=self.patch_scan.patched_names,
             has_exit_patch=self.patch_scan.has_patch,
             rebound_factory_targets=self.patch_scan.rebound_attrs,
+            wildcard_aliases=local_wc,
         )
         out_cur = _update_suppress_provenance_from_stmt(
             m_stmt,
@@ -815,6 +837,12 @@ class _ModuleSeedAccumulator:
         fwd_add_imps, fwd_rem_imps = _apply_map_delta(
             self.cur_imps, local_imps, out_cur.imported_symbols, mirror_all=self.cur_all_imps
         )
+        fwd_add_wc = out_cur.wildcard_aliases - local_wc
+        fwd_rem_wc = local_wc - out_cur.wildcard_aliases
+        if fwd_rem_wc:
+            self.cur_wc.difference_update(fwd_rem_wc)
+        if fwd_add_wc:
+            self.cur_wc.update(fwd_add_wc)
         fwd_add_shad_b, fwd_rem_shad_b = _apply_set_delta(
             self.cur_shad_b, local_shad_b, out_cur.shadowed_builtins
         )
@@ -843,6 +871,7 @@ class _ModuleSeedAccumulator:
             or self.cur_nonsup_inst
             or self.cur_mods
             or self.cur_imps
+            or self.cur_wc
             or self.cur_all_sup
             or self.cur_all_susp
             or self.cur_cs_mut
@@ -864,6 +893,8 @@ class _ModuleSeedAccumulator:
             fwd_rem_mods=fwd_rem_mods,
             fwd_add_imps=fwd_add_imps,
             fwd_rem_imps=fwd_rem_imps,
+            fwd_add_wc=fwd_add_wc,
+            fwd_rem_wc=fwd_rem_wc,
             fwd_add_shad_b=fwd_add_shad_b,
             fwd_rem_shad_b=fwd_rem_shad_b,
             fwd_add_shad_n=fwd_add_shad_n,
@@ -874,9 +905,9 @@ class _ModuleSeedAccumulator:
             fwd_cs_susp=fwd_cs_susp,
             branch_new_sup=new_sup,
             branch_new_susp=new_susp,
-            branch_shad_b=b_delta.shadowed_builtins,
-            branch_shad_n=b_delta.shadowed_names,
-            branch_star=b_delta.has_star_import,
+            branch_shad_b=branch_shad_b,
+            branch_shad_n=branch_shad_n,
+            branch_star=stmt_star,
         )
 
     def build_full_forward_prov(self) -> _SuppressProvenance:
@@ -895,6 +926,7 @@ class _ModuleSeedAccumulator:
                 cross_scope_mutated=frozenset(self.all_cs_mut),
                 cross_scope_suppressors=frozenset(self.all_cs_sup),
                 cross_scope_suspicious=frozenset(self.all_cs_susp),
+                wildcard_aliases=frozenset(self.cur_wc),
             ),
             self.patch_scan,
         )
@@ -1216,9 +1248,10 @@ def _advance_enclosing_compound_stmt_seed(
         prov,
         target_clause.guard_or_header,
         target_clause.bound_names,
+        bind_before_header=is_match_node(stmt),
         extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
     )
-    if is_loop and enclosing_clause_idx == 0:
+    if is_loop and enclosing_clause_idx in (0, 1):
         loop_ctx = _ProvenanceWalkContext(
             in_branch=True,
             strict_with_suppression=strict_with_suppression,
@@ -1226,7 +1259,7 @@ def _advance_enclosing_compound_stmt_seed(
             depth=_depth + 1,
         )
         prov, _ = _run_loop_body_prov_fixpoint(
-            target_clause.body,
+            clauses[0].body,
             prov,
             loop_ctx,
             recheck_test=stmt.test if isinstance(stmt, ast.While) else None,

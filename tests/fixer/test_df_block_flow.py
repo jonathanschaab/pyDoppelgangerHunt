@@ -2293,3 +2293,68 @@ def test_nested_try_block_assignment_single_pass_no_duplicate_walks_or_wildcards
     assert with_step_calls == 40
     assert {"f_0", "v_0"} <= deep_res.definite
     assert "e_0" in deep_res.conditional
+
+
+def test_block_assignment_prunes_known_safe_names_across_deletions_and_loops() -> None:
+    """Verifies known_safe_names are pruned on deletions and loop-body deletions before suppress blocks."""
+    from pydoppelgangerhunt.fixer._df_block_flow import (  # pylint: disable=import-outside-toplevel,protected-access
+        _analyze_block_assignment,
+    )
+
+    del_then_sup = ast.parse(
+        "from contextlib import suppress\n"
+        "x = 1\n"
+        "if flag:\n"
+        "    del x\n"
+        "    with suppress(UnboundLocalError):\n"
+        "        y = x\n"
+        "        res = 1\n"
+        "else:\n"
+        "    res = 2\n"
+    ).body
+    d_def, d_cond = _analyze_block_assignment(del_then_sup)
+    assert "res" not in d_def
+    assert "res" in d_cond
+
+    loop_del_sup = ast.parse(
+        "from contextlib import suppress\n"
+        "x = 1\n"
+        "if flag:\n"
+        "    for _ in items:\n"
+        "        with suppress(UnboundLocalError):\n"
+        "            y = x\n"
+        "            return 1\n"
+        "        del x\n"
+        "        break\n"
+        "else:\n"
+        "    res = 42\n"
+    ).body
+    l_def, l_cond = _analyze_block_assignment(loop_del_sup)
+    assert "res" not in l_def
+    assert "res" in l_cond
+
+
+def test_block_assignment_bare_annassign_assert_and_conditional_with_target() -> None:
+    """Verifies bare AnnAssign targets, Assert tests, and conditional with-targets avoid false definite or comp-var leaks."""
+    from pydoppelgangerhunt.fixer._df_block_flow import (  # pylint: disable=import-outside-toplevel,protected-access
+        _analyze_block_assignment,
+    )
+
+    ann_stmts = ast.parse("if cond:\n    d[(x := 1)]: int\nelse:\n    x = 2\n").body
+    a_def, a_cond = _analyze_block_assignment(ann_stmts)
+    assert "x" not in a_def
+    assert "x" in a_cond
+
+    assert_stmts = ast.parse("assert (x := 1)\n").body
+    as_def, as_cond = _analyze_block_assignment(assert_stmts)
+    assert "x" not in as_def
+    assert "x" in as_cond
+
+    with_stmts = ast.parse(
+        "from contextlib import suppress\n"
+        "with suppress(Exception), ctx() as d[[x for x in items]]:\n"
+        "    pass\n"
+    ).body
+    w_def, w_cond = _analyze_block_assignment(with_stmts)
+    assert "x" not in w_def
+    assert "x" not in w_cond

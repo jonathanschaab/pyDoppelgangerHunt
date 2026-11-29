@@ -30,7 +30,6 @@ from pydoppelgangerhunt.fixer._df_suppress_prov import (
     _ident_has_suspicious_suppress_token,
 )
 from pydoppelgangerhunt.fixer._df_with_rules import (
-    _exprs_may_invoke_cross_scope_mutator,
     _extract_definite_target_names,
     _find_ctx_manager_wildcard_match,
     _format_ctx_manager_display_name,
@@ -39,13 +38,16 @@ from pydoppelgangerhunt.fixer._df_with_rules import (
     _is_pathlib_path_expr,
     _is_proven_non_suppressing_call,
     _is_proven_non_suppressing_target_expr,
+    _is_pure_non_mutating_ctx_call,
     _is_suppress_alias_target_expr,
+    _iter_comp_target_eval_exprs,
     _looks_like_suppressing_ctx_manager,
     _match_sequence_unpack_pairs,
     _resolve_tracked_factory_qualname,
     _unpack_fallback_rhs_is_suspicious,
 )
 from pydoppelgangerhunt.parser import iter_nested_scope_header_nodes
+
 
 def _update_suppress_provenance_from_expr_walrus(
     expr_roots: Iterable[ast.AST],
@@ -54,8 +56,13 @@ def _update_suppress_provenance_from_expr_walrus(
     allow_positive: bool = True,
     extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
 ) -> _SuppressProvenance:
-    """Updates provenance from NamedExpr (walrus) bindings inside expression trees in left-to-right order."""
-    # Phase codes: 0 = visit node, 1 = bind NamedExpr target, 2 = snapshot Call callee provenance.
+    """Updates provenance from walrus bindings and cross-scope calls/suspensions in evaluation order."""
+    # Phase codes:
+    # 0 = visit node
+    # 1 = bind NamedExpr target
+    # 2 = snapshot Call callee provenance
+    # 3 = post-Call cross-scope invalidation (using pre-arg callee provenance)
+    # 4 = post-Await/Yield/YieldFrom cross-scope invalidation
     w_stack: List[Tuple[ast.AST, bool, int]] = [
         (root, allow_positive, 0) for root in reversed(tuple(expr_roots))
     ]
@@ -64,6 +71,17 @@ def _update_suppress_provenance_from_expr_walrus(
         w_curr, cur_allow_pos, phase = w_stack.pop()
         if phase == 2:
             call_func_provs[id(w_curr)] = prov
+            continue
+        if phase == 3:
+            callee_prov = call_func_provs.get(id(w_curr), prov)
+            if prov.cross_scope_mutated and not _is_pure_non_mutating_ctx_call(
+                w_curr, callee_prov
+            ):
+                prov = prov.apply_cross_scope_invalidation()
+            continue
+        if phase == 4:
+            if prov.cross_scope_mutated:
+                prov = prov.apply_cross_scope_invalidation()
             continue
         if phase == 1:
             if isinstance(w_curr, ast.NamedExpr) and isinstance(
@@ -98,11 +116,20 @@ def _update_suppress_provenance_from_expr_walrus(
                     gen = w_curr.generators[idx]
                     for if_e in reversed(gen.ifs):
                         w_stack.append((if_e, False, 0))
+                    for tgt_sub in reversed(
+                        tuple(_iter_comp_target_eval_exprs(gen.target))
+                    ):
+                        w_stack.append((tgt_sub, False, 0))
                     w_stack.append((gen.iter, cur_allow_pos and idx == 0, 0))
             continue
         if isinstance(w_curr, _INNER_SCOPE_TYPES):
             for hdr in reversed(tuple(iter_nested_scope_header_nodes(w_curr))):
                 w_stack.append((hdr, cur_allow_pos, 0))
+            continue
+        if isinstance(w_curr, (ast.Await, ast.Yield, ast.YieldFrom)):
+            w_stack.append((w_curr, cur_allow_pos, 4))
+            if w_curr.value is not None:
+                w_stack.append((w_curr.value, cur_allow_pos, 0))
             continue
         if isinstance(w_curr, ast.NamedExpr):
             if isinstance(w_curr.target, ast.Name):
@@ -110,6 +137,7 @@ def _update_suppress_provenance_from_expr_walrus(
             w_stack.append((w_curr.value, cur_allow_pos, 0))
             continue
         if isinstance(w_curr, ast.Call):
+            w_stack.append((w_curr, cur_allow_pos, 3))
             for kw in reversed(w_curr.keywords):
                 if kw.value is not None:
                     w_stack.append((kw.value, cur_allow_pos, 0))
@@ -297,8 +325,8 @@ def _snapshot_rhs_expr_provs(
             allow_positive=allow_positive,
             extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
         )
-        if _exprs_may_invoke_cross_scope_mutator(
-            (value_expr,), func_prov, extra_non_suppressing_ctx_managers
+        if post.cross_scope_mutated and not _is_pure_non_mutating_ctx_call(
+            value_expr, func_prov
         ):
             post = post.apply_cross_scope_invalidation()
         return post, snapshots
@@ -336,11 +364,11 @@ def _bind_assign_target_provenance(
     target_prov: _SuppressProvenance,
     expr_prov_snapshots: Optional[Mapping[int, _SuppressProvenance]] = None,
 ) -> _SuppressProvenance:
-    """Binds assignment target provenance against value_expr, supporting nested and starred unpacking."""
+    """Binds assignment target provenance left-to-right, advancing non-Name target expressions in order."""
     prov = target_prov
-    stack: List[Tuple[ast.AST, Optional[ast.AST]]] = [(target, value_expr)]
+    stack: List[Tuple[ast.AST, Optional[ast.AST], bool]] = [(target, value_expr, False)]
     while stack:
-        curr_target, curr_value = stack.pop()
+        curr_target, curr_value, fallback_susp = stack.pop()
         while isinstance(curr_value, ast.NamedExpr):
             curr_value = curr_value.value
         val_prov = (
@@ -348,29 +376,51 @@ def _bind_assign_target_provenance(
             if (expr_prov_snapshots is not None and curr_value is not None)
             else rhs_prov
         )
+        if isinstance(curr_target, ast.Starred):
+            elt_susp = fallback_susp or _unpack_fallback_rhs_is_suspicious(
+                curr_value, val_prov
+            )
+            stack.append((curr_target.value, None, elt_susp))
+            continue
         if isinstance(curr_target, ast.Name):
-            prov = _bind_expr_target_provenance(
-                val_prov,
-                curr_target.id,
-                curr_value,
-                allow_positive=allow_positive,
-                extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
-                target_prov=prov,
-            )
+            if curr_value is not None:
+                prov = _bind_expr_target_provenance(
+                    val_prov,
+                    curr_target.id,
+                    curr_value,
+                    allow_positive=allow_positive,
+                    extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+                    target_prov=prov,
+                )
+            elif fallback_susp:
+                prov = prov.with_suspicious_alias(curr_target.id)
+            else:
+                prov = prov.clear_name(curr_target.id)
             continue
-        matched_pairs = _match_sequence_unpack_pairs(
-            curr_target, curr_value, allow_starred_target=True
+        if isinstance(curr_target, (ast.Tuple, ast.List)):
+            matched_pairs = (
+                _match_sequence_unpack_pairs(
+                    curr_target, curr_value, allow_starred_target=True
+                )
+                if curr_value is not None
+                else None
+            )
+            if matched_pairs is not None:
+                stack.extend(
+                    (t_elt, v_elt, False) for t_elt, v_elt in reversed(matched_pairs)
+                )
+            else:
+                elt_susp = fallback_susp or _unpack_fallback_rhs_is_suspicious(
+                    curr_value, val_prov
+                )
+                stack.extend((elt, None, elt_susp) for elt in reversed(curr_target.elts))
+            continue
+        prov = _advance_prov_through_exprs(
+            (curr_target,),
+            prov,
+            allow_positive=allow_positive,
+            extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
         )
-        if matched_pairs is not None:
-            stack.extend(reversed(matched_pairs))
-            continue
-        is_susp_rhs = _unpack_fallback_rhs_is_suspicious(curr_value, val_prov)
-        for t_name in sorted(_extract_definite_target_names(curr_target)):
-            prov = (
-                prov.with_suspicious_alias(t_name)
-                if is_susp_rhs
-                else prov.clear_name(t_name)
-            )
     return prov
 
 
@@ -379,17 +429,22 @@ def _advance_clause_entry_prov(
     header_expr: Any,
     bound_names: Iterable[str],
     *,
+    bind_before_header: bool = False,
     extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
 ) -> _SuppressProvenance:
     """Advances provenance through a clause header expression and clears clause-bound names."""
+    if bind_before_header:
+        for b_name in bound_names:
+            prov = prov.clear_name(b_name)
     prov = _advance_prov_through_opt_expr(
         header_expr,
         prov,
         allow_positive=False,
         extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
     )
-    for b_name in bound_names:
-        prov = prov.clear_name(b_name)
+    if not bind_before_header:
+        for b_name in bound_names:
+            prov = prov.clear_name(b_name)
     return prov
 
 
@@ -435,20 +490,15 @@ def _advance_prov_through_exprs(
     allow_positive: bool,
     extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
 ) -> _SuppressProvenance:
-    """Updates provenance across shallow expression roots (walrus + cross-scope call check)."""
+    """Updates provenance across shallow expression roots in evaluation order."""
     if not exprs:
         return prov
-    updated = _update_suppress_provenance_from_expr_walrus(
+    return _update_suppress_provenance_from_expr_walrus(
         exprs,
         prov,
         allow_positive=allow_positive,
         extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
     )
-    if _exprs_may_invoke_cross_scope_mutator(
-        exprs, updated, extra_non_suppressing_ctx_managers
-    ):
-        return updated.apply_cross_scope_invalidation()
-    return updated
 
 
 def _advance_prov_through_opt_expr(
@@ -469,6 +519,17 @@ def _advance_prov_through_opt_expr(
     )
 
 
+def _is_literal_non_mutating_iter(expr: ast.AST) -> bool:
+    """Returns True when iterating expr cannot invoke user __iter__/__next__ callbacks."""
+    if isinstance(expr, ast.Constant):
+        return isinstance(expr.value, (str, bytes))
+    if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+        return not any(isinstance(elt, ast.Starred) for elt in expr.elts)
+    if isinstance(expr, ast.Dict):
+        return all(k is not None for k in expr.keys)
+    return False
+
+
 def _advance_prov_through_for_header(
     stmt: Union[ast.For, ast.AsyncFor],
     prov: _SuppressProvenance,
@@ -483,6 +544,10 @@ def _advance_prov_through_for_header(
         allow_positive=allow_positive,
         extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
     )
+    if post_iter.cross_scope_mutated and (
+        isinstance(stmt, ast.AsyncFor) or not _is_literal_non_mutating_iter(stmt.iter)
+    ):
+        post_iter = post_iter.apply_cross_scope_invalidation()
     post_target = _advance_prov_through_exprs(
         (stmt.target,),
         post_iter,

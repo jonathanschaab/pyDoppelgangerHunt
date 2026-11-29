@@ -157,13 +157,16 @@ class _FnScopeContext:
         """Returns the read-only AST child-to-parent mapping, resolving oversized scopes lazily."""
         if self._stored_parent_map is not None:
             return self._stored_parent_map
-        target = (
-            self.scope_owner
-            if isinstance(self.scope_owner, ast.AST)
-            else self.mod_tree
-        )
-        if isinstance(target, ast.AST):
-            return MappingProxyType(_get_scope_parent_map(target, use_cache=True))
+        if isinstance(self.mod_tree, ast.AST):
+            mod_pmap = _get_scope_parent_map(self.mod_tree, use_cache=True)
+            if (
+                self.scope_owner is None
+                or self.scope_owner is self.mod_tree
+                or self.scope_owner in mod_pmap
+            ):
+                return MappingProxyType(mod_pmap)
+        if isinstance(self.scope_owner, ast.AST):
+            return MappingProxyType(_get_scope_parent_map(self.scope_owner, use_cache=True))
         return MappingProxyType({})
 
     def cache_fingerprint(self) -> Tuple[Any, ...]:
@@ -269,18 +272,26 @@ def _get_fn_scope_context_uncached(
         )
         has_nonempty_pmap = bool(eff_parent_map)
     else:
+        raw_parent_map: Optional[Mapping[ast.AST, ast.AST]] = None
         if (
             cache_parent_map
             and isinstance(mod_tree, ast.AST)
             and not _is_ephemeral_unit_ast(mod_tree)
             and scope_node is not mod_tree
         ):
-            _get_scope_parent_map(mod_tree, use_cache=True)
-        raw_parent_map = _get_scope_parent_map(
-            scope_node, use_cache=cache_parent_map
-        )
+            mod_pmap = _get_scope_parent_map(mod_tree, use_cache=True)
+            if scope_node in mod_pmap:
+                raw_parent_map = mod_pmap
+        if raw_parent_map is None:
+            raw_parent_map = _get_scope_parent_map(
+                scope_node, use_cache=cache_parent_map
+            )
         has_nonempty_pmap = bool(raw_parent_map)
-        eff_parent_map = MappingProxyType(raw_parent_map)
+        eff_parent_map = (
+            raw_parent_map
+            if isinstance(raw_parent_map, MappingProxyType)
+            else MappingProxyType(raw_parent_map)
+        )
     if scope_owner is None and (
         cache_parent_map or not isinstance(scope_node, ast.Module)
     ):
@@ -861,6 +872,21 @@ def _collect_target_names(target: ast.AST, *, mode: str) -> Set[str]:
             stack.append((curr.value, in_receiver))
         elif isinstance(curr, (ast.Attribute, ast.Subscript)) and mode != "rebound":
             stack.append((curr.value, True))
+        elif in_receiver:
+            if isinstance(curr, ast.NamedExpr):
+                stack.append((curr.target, True))
+                stack.append((curr.value, True))
+            elif isinstance(curr, ast.IfExp):
+                stack.append((curr.body, True))
+                stack.append((curr.orelse, True))
+            elif isinstance(curr, ast.BoolOp):
+                stack.extend((v, True) for v in curr.values)
+            elif isinstance(curr, ast.Await):
+                stack.append((curr.value, True))
+            elif isinstance(curr, ast.Call):
+                stack.append((curr.func, True))
+                stack.extend((arg, True) for arg in curr.args)
+                stack.extend((kw.value, True) for kw in curr.keywords)
     return names
 
 
