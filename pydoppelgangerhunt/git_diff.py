@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import bisect
+import json
 import logging
 import os
 import subprocess
@@ -13,7 +15,12 @@ from pydoppelgangerhunt.config import (
     find_matching_path_value,
     normalize_path_string,
 )
-from pydoppelgangerhunt.source_lines import resolve_unit_line_bounds, unit_file_str
+from pydoppelgangerhunt.source_lines import (
+    coerce_unit_file_str,
+    parse_notebook_cell_anchor,
+    resolve_unit_line_bounds,
+    unit_file_str,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -176,12 +183,212 @@ def _decode_git_cstyle_path(raw_path: str) -> str:
     return trimmed
 
 
+def _split_git_lines(text: str) -> List[str]:
+    """Splits git output strictly on LF/CRLF without breaking on Unicode line separators."""
+    if not text:
+        return []
+    lines = text.replace("\r\n", "\n").split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def _skip_json_ws(text: str, pos: int) -> int:
+    """Advances pos past RFC 8259 JSON whitespace characters."""
+    length = len(text)
+    while pos < length and text[pos] in " \t\r\n":
+        pos += 1
+    return pos
+
+
+def _extract_notebook_cell_source_chunks(
+    nb_text: str, cell_idx: int
+) -> Optional[List[Tuple[str, int, int]]]:
+    """Extracts (chunk_text, start_offset, end_offset) spans for code cell cell_idx's JSON 'source'."""
+    if cell_idx < 0 or not nb_text:
+        return None
+    decoder = json.JSONDecoder()
+    length = len(nb_text)
+    pos = _skip_json_ws(nb_text, 0)
+    if pos >= length or nb_text[pos] != "{":
+        return None
+    pos += 1
+    try:
+        while pos < length:
+            pos = _skip_json_ws(nb_text, pos)
+            if pos >= length or nb_text[pos] == "}":
+                return None
+            key, pos = decoder.raw_decode(nb_text, pos)
+            if not isinstance(key, str):
+                return None
+            pos = _skip_json_ws(nb_text, pos)
+            if pos >= length or nb_text[pos] != ":":
+                return None
+            pos = _skip_json_ws(nb_text, pos + 1)
+            if key == "cells":
+                if pos >= length or nb_text[pos] != "[":
+                    return None
+                pos += 1
+                cur_idx = 0
+                while pos < length:
+                    pos = _skip_json_ws(nb_text, pos)
+                    if pos >= length or nb_text[pos] == "]":
+                        return None
+                    if cur_idx < cell_idx:
+                        _, pos = decoder.raw_decode(nb_text, pos)
+                        pos = _skip_json_ws(nb_text, pos)
+                        if pos < length and nb_text[pos] == ",":
+                            pos += 1
+                            cur_idx += 1
+                            continue
+                        return None
+                    # Target cell object
+                    if nb_text[pos] != "{":
+                        return None
+                    pos += 1
+                    cell_type: Optional[str] = None
+                    chunks: Optional[List[Tuple[str, int, int]]] = None
+                    while pos < length:
+                        pos = _skip_json_ws(nb_text, pos)
+                        if pos >= length or nb_text[pos] == "}":
+                            break
+                        c_key, pos = decoder.raw_decode(nb_text, pos)
+                        if not isinstance(c_key, str):
+                            return None
+                        pos = _skip_json_ws(nb_text, pos)
+                        if pos >= length or nb_text[pos] != ":":
+                            return None
+                        pos = _skip_json_ws(nb_text, pos + 1)
+                        if c_key == "cell_type":
+                            val, pos = decoder.raw_decode(nb_text, pos)
+                            if isinstance(val, str):
+                                cell_type = val
+                        elif c_key == "source":
+                            if pos < length and nb_text[pos] == "[":
+                                pos += 1
+                                arr_chunks: List[Tuple[str, int, int]] = []
+                                while pos < length:
+                                    pos = _skip_json_ws(nb_text, pos)
+                                    if pos >= length or nb_text[pos] == "]":
+                                        pos += 1
+                                        break
+                                    elem_start = pos
+                                    elem_val, pos = decoder.raw_decode(nb_text, pos)
+                                    if not isinstance(elem_val, str):
+                                        return None
+                                    arr_chunks.append((elem_val, elem_start, max(elem_start, pos - 1)))
+                                    pos = _skip_json_ws(nb_text, pos)
+                                    if pos < length and nb_text[pos] == ",":
+                                        pos += 1
+                                chunks = arr_chunks
+                            elif pos < length and nb_text[pos] == '"':
+                                str_start = pos
+                                str_val, pos = decoder.raw_decode(nb_text, pos)
+                                if not isinstance(str_val, str):
+                                    return None
+                                chunks = [(str_val, str_start, max(str_start, pos - 1))]
+                            else:
+                                return None
+                        else:
+                            _, pos = decoder.raw_decode(nb_text, pos)
+                        pos = _skip_json_ws(nb_text, pos)
+                        if pos < length and nb_text[pos] == ",":
+                            pos += 1
+                    if cell_type != "code" or chunks is None:
+                        return None
+                    return chunks
+                return None
+            _, pos = decoder.raw_decode(nb_text, pos)
+            pos = _skip_json_ws(nb_text, pos)
+            if pos < length and nb_text[pos] == ",":
+                pos += 1
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        return None
+    return None
+
+
+def _map_notebook_cell_lines_to_json_spans(
+    nb_text: str, cell_idx: int
+) -> Optional[Dict[int, Tuple[int, int]]]:
+    """Maps 1-based cell-local line numbers to 1-based raw .ipynb JSON line spans (start, end)."""
+    chunks = _extract_notebook_cell_source_chunks(nb_text, cell_idx)
+    if chunks is None:
+        return None
+    line_starts = [0]
+    for idx, ch in enumerate(nb_text):
+        if ch == "\n":
+            line_starts.append(idx + 1)
+
+    line_map: Dict[int, Tuple[int, int]] = {}
+    cur_line = 1
+    for chunk_str, c_start, c_end in chunks:
+        if not chunk_str:
+            continue
+        j_start = bisect.bisect_right(line_starts, c_start)
+        j_end = bisect.bisect_right(line_starts, c_end)
+        normalized = chunk_str.replace("\r\n", "\n").replace("\r", "\n")
+        parts = normalized.split("\n")
+        for seg_idx, seg in enumerate(parts):
+            is_last = seg_idx == len(parts) - 1
+            if is_last and seg == "":
+                continue
+            prev = line_map.get(cur_line)
+            if prev is None:
+                line_map[cur_line] = (j_start, j_end)
+            else:
+                line_map[cur_line] = (min(prev[0], j_start), max(prev[1], j_end))
+            if not is_last:
+                cur_line += 1
+    return line_map
+
+
+def _load_notebook_raw_text_for_mapping(
+    base_nb_path: str,
+    *,
+    unit: Optional[Dict[str, Any]] = None,
+    repo_root: Optional[Union[str, os.PathLike[str]]] = None,
+) -> Optional[str]:
+    """Loads raw .ipynb JSON text from inline nbformat buffers or disk for cell-line mapping."""
+    if isinstance(unit, dict):
+        buf_fmt = unit.get("buffer_format")
+        if buf_fmt != "python":
+            for key in ("file_source", "source_text"):
+                val = unit.get(key)
+                if isinstance(val, str) and val.lstrip().startswith("{"):
+                    return val
+    candidates: List[Path] = []
+    if base_nb_path:
+        raw_p = Path(base_nb_path)
+        if repo_root is not None and not raw_p.is_absolute():
+            candidates.append(Path(coerce_unit_file_str(repo_root)) / raw_p)
+        candidates.append(raw_p)
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand.read_text(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def _extract_diff_header_path(line_header: str) -> Optional[str]:
     """Extracts decoded file path from a unified diff --- or +++ header line."""
     rest = line_header.rstrip("\r\n")
     if rest.startswith('"'):
-        closing_idx = rest.rfind('"')
-        if 0 < closing_idx < len(rest) - 1:
+        idx = 1
+        escaped = False
+        closing_idx = -1
+        while idx < len(rest):
+            ch = rest[idx]
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                closing_idx = idx
+                break
+            idx += 1
+        if closing_idx > 0:
             rest = rest[: closing_idx + 1]
     elif "\t" in rest:
         rest = rest.split("\t", 1)[0]
@@ -212,7 +419,7 @@ def parse_git_diff_hunks(
     old_rem = 0
     new_rem = 0
     seen_diff_git = False
-    lines = diff_text.splitlines()
+    lines = _split_git_lines(diff_text)
     num_lines = len(lines)
 
     for idx, line in enumerate(lines):
@@ -247,7 +454,7 @@ def parse_git_diff_hunks(
                 if line.startswith("+") and new_rem > 0:
                     new_rem -= 1
                     continue
-                if line.startswith(" ") and old_rem > 0 and new_rem > 0:
+                if (line.startswith(" ") or line == "") and old_rem > 0 and new_rem > 0:
                     old_rem -= 1
                     new_rem -= 1
                     continue
@@ -268,18 +475,12 @@ def parse_git_diff_hunks(
                 elif strip_prefix is False:
                     should_strip = False
                 else:
-                    # Auto-detect: if source and destination paths match identically,
-                    # the diff was produced without prefixes (--no-prefix); preserve b/worker.py.
+                    # Auto-detect: preserve --no-prefix paths when source/dest match identically
+                    # or share the same leading 2-char directory prefix (e.g. b/old.py -> b/new.py).
                     if last_source_file is not None:
                         src_str = str(last_source_file)
-                        if src_str == dst:
+                        if src_str == dst or (has_dest_prefix and src_str[:2] == dst[:2]):
                             should_strip = False
-                        elif (
-                            has_dest_prefix
-                            and src_str.startswith(("a/", "i/", "w/", "c/"))
-                            and src_str[2:] == dst[2:]
-                        ):
-                            should_strip = True
                         elif has_dest_prefix:
                             should_strip = True
                         else:
@@ -378,7 +579,7 @@ def get_git_modified_files(
     if not diff_output:
         return []
     modified_files: List[str] = []
-    for line in diff_output.splitlines():
+    for line in _split_git_lines(diff_output):
         trimmed = _decode_git_cstyle_path(line)
         if trimmed:
             norm = normalize_path_string(trimmed, strip_anchor=False)
@@ -431,6 +632,8 @@ def compute_unit_diff_overlap(
     unit: Dict[str, Any],
     modified_ranges: Dict[str, List[Tuple[int, int]]],
     unit_basis: str = "repo",
+    *,
+    repo_root: Optional[Union[str, os.PathLike[str]]] = None,
 ) -> Tuple[int, float]:
     """Computes the number of modified lines and the fractional overlap ratio for an AST unit.
 
@@ -455,34 +658,63 @@ def compute_unit_diff_overlap(
         >>> overlap_ratio
         0.625
     """
+    raw_f = unit_file_str(unit)
+    f_with_anchor = normalize_path_string(raw_f, strip_anchor=False)
+    matched_cell_local = False
     target_ranges: Optional[List[Tuple[int, int]]] = None
     if isinstance(modified_ranges, DiffRangeMap) or hasattr(modified_ranges, "get_ranges_for_unit"):
         target_ranges = modified_ranges.get_ranges_for_unit(unit, unit_basis=unit_basis)
     elif hasattr(modified_ranges, "repo_ranges") and unit_basis == "repo":
         repo_map = getattr(modified_ranges, "repo_ranges")
         if isinstance(repo_map, dict):
-            raw_f = unit_file_str(unit)
             f_norm = normalize_path_string(raw_f, strip_anchor=True)
             target_ranges = repo_map.get(f_norm)
     elif hasattr(modified_ranges, "target_ranges") and unit_basis == "target":
         target_map = getattr(modified_ranges, "target_ranges")
         if isinstance(target_map, dict):
-            raw_f = unit_file_str(unit)
             f_norm = normalize_path_string(raw_f, strip_anchor=True)
             target_ranges = target_map.get(f_norm)
     else:
-        raw_f = unit_file_str(unit)
-        f_norm = normalize_path_string(raw_f, strip_anchor=True)
-        if f_norm in modified_ranges:
-            target_ranges = modified_ranges[f_norm]
+        if f_with_anchor in modified_ranges and parse_notebook_cell_anchor(f_with_anchor) is not None:
+            target_ranges = modified_ranges[f_with_anchor]
+            matched_cell_local = True
         else:
-            target_ranges = find_matching_path_value(raw_f, modified_ranges)
+            f_norm = normalize_path_string(raw_f, strip_anchor=True)
+            if f_norm in modified_ranges:
+                target_ranges = modified_ranges[f_norm]
+            else:
+                target_ranges = find_matching_path_value(raw_f, modified_ranges)
 
     if not target_ranges:
         return 0, 0.0
 
     u_start, u_end = resolve_unit_line_bounds(unit)
     total_unit_lines = max(1, u_end - u_start + 1)
+
+    parsed_nb = None if matched_cell_local else parse_notebook_cell_anchor(raw_f)
+    if parsed_nb is not None:
+        nb_base, cell_idx = parsed_nb
+        nb_text = _load_notebook_raw_text_for_mapping(
+            nb_base, unit=unit, repo_root=repo_root
+        )
+        cell_map = (
+            _map_notebook_cell_lines_to_json_spans(nb_text, cell_idx)
+            if nb_text is not None
+            else None
+        )
+        if cell_map is None:
+            # Cell-local coordinates cannot be mapped to raw .ipynb JSON lines; treat
+            # any modification to the enclosing notebook file conservatively.
+            return total_unit_lines, 1.0
+        modified_cell_lines = 0
+        for ln in range(u_start, u_end + 1):
+            j_span = cell_map.get(ln)
+            if j_span is None:
+                continue
+            j_start, j_end = j_span
+            if any(max(j_start, m_s) <= min(j_end, m_e) for m_s, m_e in target_ranges):
+                modified_cell_lines += 1
+        return modified_cell_lines, round(modified_cell_lines / total_unit_lines, 4)
 
     overlapping_lines: Set[int] = set()
     for m_start, m_end in target_ranges:
@@ -602,16 +834,40 @@ def get_git_blame_info(
     repo_root: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Extracts git commit and author metadata for a line range using git blame --porcelain."""
+    unknown_blame: Dict[str, Any] = {
+        "author": "Unknown",
+        "commit": "unknown",
+        "timestamp": 0,
+        "summary": "",
+    }
     norm_file = normalize_path_string(file_path, strip_anchor=True)
     if not norm_file:
-        return {"author": "Unknown", "commit": "unknown", "timestamp": 0, "summary": ""}
+        return unknown_blame
     start_l = max(1, start_line)
     end_l = max(start_l, end_line)
+    parsed_nb = parse_notebook_cell_anchor(file_path)
+    if parsed_nb is not None:
+        nb_base, cell_idx = parsed_nb
+        nb_text = _load_notebook_raw_text_for_mapping(nb_base, repo_root=repo_root)
+        cell_map = (
+            _map_notebook_cell_lines_to_json_spans(nb_text, cell_idx)
+            if nb_text is not None
+            else None
+        )
+        if not cell_map:
+            return unknown_blame
+        mapped_spans = [
+            cell_map[ln] for ln in range(start_l, end_l + 1) if ln in cell_map
+        ]
+        if not mapped_spans:
+            return unknown_blame
+        start_l = min(sp[0] for sp in mapped_spans)
+        end_l = max(sp[1] for sp in mapped_spans)
     args = ["blame", "-L", f"{start_l},{end_l}", "--porcelain", "--", norm_file]
 
     blame_text = _run_git_command(args, cwd=repo_root)
     if not blame_text:
-        return {"author": "Unknown", "commit": "unknown", "timestamp": 0, "summary": ""}
+        return unknown_blame
 
     latest_time = 0
     latest_commit = "unknown"
@@ -620,7 +876,7 @@ def get_git_blame_info(
     commit_times: Dict[str, int] = {}
     current_commit = ""
 
-    for line in blame_text.splitlines():
+    for line in _split_git_lines(blame_text):
         parts = line.split(" ", 1)
         if len(parts[0]) in (40, 64) and all(c in "0123456789abcdefABCDEF" for c in parts[0]):
             current_commit = parts[0][:8]

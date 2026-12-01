@@ -11,6 +11,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 import warnings
@@ -440,13 +441,17 @@ def _emit_indented_suggestion(
     lines.append(indent + sug.replace("\n", "\n" + indent))
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
 def _emit_indented_diff(lines: List[str], diff_out: str, *, indent: str) -> None:
-    """Prints and records an indented unified diff block."""
+    """Prints and records an indented unified diff block, keeping plain text in report lines."""
     if not diff_out:
         return
     print(f"{indent}--- Diff ---")
     print(indent + diff_out.replace("\n", "\n" + indent))
-    lines.append(f"{indent}--- Diff ---\n{indent}" + diff_out.replace("\n", "\n" + indent))
+    plain_diff = _ANSI_ESCAPE_RE.sub("", diff_out)
+    lines.append(f"{indent}--- Diff ---\n{indent}" + plain_diff.replace("\n", "\n" + indent))
 
 
 def _append_preload_failure_lines(
@@ -574,8 +579,8 @@ def _render_pair_diff_and_suggestions(
             diff_kwargs["source_text2"] = src2
         diff_out = _run_pair_render_step(
             lambda: generate_clone_diff(
-                with_unit_source_text(u1, src1),
-                with_unit_source_text(u2, src2),
+                with_unit_source_text(u1, src1, buffer_format="python"),
+                with_unit_source_text(u2, src2, buffer_format="python"),
                 **diff_kwargs,
             ),
             action_desc="render unified diff",
@@ -665,7 +670,8 @@ def _normalize_modified_ranges_for_target(
         cp = resolver.resolve(p_str, basis="repo")
         rel = cp.target_relative
         if rel and rel != ".":
-            repo_ranges[p_str] = ranges
+            r_key = cp.repo_relative or p_str
+            repo_ranges[r_key] = ranges
             target_ranges[rel] = ranges
 
     flat_tagged: Dict[str, List[Tuple[int, int]]] = {}
@@ -859,15 +865,16 @@ def _render_text_violations(
         print(colorize(title, COLOR_BOLD + COLOR_RED, use_color))
         report_lines.append(title)
         for fam in families:
-            fam_badge = colorize(f"[{fam['family_id']}]", COLOR_BOLD + COLOR_MAGENTA, use_color)
+            raw_fam_badge = f"[{fam['family_id']}]"
+            fam_badge = colorize(raw_fam_badge, COLOR_BOLD + COLOR_MAGENTA, use_color)
             coherence_str = f", {fam['coherence']:.1%} coherence" if "coherence" in fam else ""
-            f_head = (
-                f"  * {fam_badge} {fam['member_count']} members "
+            f_tail = (
+                f" {fam['member_count']} members "
                 f"(avg sim {fam['avg_similarity']:.1%}{coherence_str}, max {fam['max_similarity']:.1%}, "
                 f"{fam['total_lines']} lines across {len(fam['unique_files'])} file(s)):"
             )
-            print(f_head)
-            report_lines.append(f_head)
+            print(f"  * {fam_badge}{f_tail}")
+            report_lines.append(f"  * {raw_fam_badge}{f_tail}")
             medoid_key = (
                 unit_key(fam["medoid"])
                 if isinstance(fam.get("medoid"), dict)
@@ -916,21 +923,25 @@ def _render_text_violations(
         print(colorize(title, COLOR_BOLD + COLOR_RED, use_color))
         report_lines.append(title)
         for sim, u1, u2 in clones:
-            sim_badge = colorize(f"[{sim:.1%}]", COLOR_BOLD + COLOR_CYAN, use_color)
+            raw_sim_badge = f"[{sim:.1%}]"
+            sim_badge = colorize(raw_sim_badge, COLOR_BOLD + COLOR_CYAN, use_color)
             prefix = f"  * {sim_badge}"
+            plain_prefix = f"  * {raw_sim_badge}"
             if sort_by == "priority":
                 p_val = compute_priority_score(sim, u1, u2)
-                p_badge = colorize(f"[Priority {p_val:.1f}]", COLOR_BOLD + COLOR_MAGENTA, use_color)
+                raw_p_badge = f"[Priority {p_val:.1f}]"
+                p_badge = colorize(raw_p_badge, COLOR_BOLD + COLOR_MAGENTA, use_color)
                 prefix = f"  * {sim_badge} {p_badge}"
+                plain_prefix = f"  * {raw_sim_badge} {raw_p_badge}"
             f1 = normalize_path_string(unit_file_str(u1), strip_anchor=False)
             f2 = normalize_path_string(unit_file_str(u2), strip_anchor=False)
             s1, e1 = resolve_unit_line_bounds(u1)
             s2, e2 = resolve_unit_line_bounds(u2)
             n1 = str(u1.get("name") or "unit1")
             n2 = str(u2.get("name") or "unit2")
-            line = f"{prefix} {f1}:{s1}-{e1} ({n1}) <===> {f2}:{s2}-{e2} ({n2})"
-            print(line)
-            report_lines.append(line)
+            tail = f" {f1}:{s1}-{e1} ({n1}) <===> {f2}:{s2}-{e2} ({n2})"
+            print(f"{prefix}{tail}")
+            report_lines.append(f"{plain_prefix}{tail}")
             report_lines.extend(
                 _audit_clone_risk_warnings(
                     u1,
@@ -1044,7 +1055,11 @@ def _resolve_frequency_option(
         return _safe_index_frequency(cfg_val) if cfg_val is not None else None
     if "max_index_frequency" in active_calib:
         calib_val = active_calib["max_index_frequency"]
-        if calib_val is None:
+        if calib_val is None or (
+            isinstance(calib_val, (int, float))
+            and not isinstance(calib_val, bool)
+            and calib_val == 0
+        ):
             return None
         parsed_val = _safe_index_frequency(calib_val)
         return parsed_val if parsed_val is not None else 0.25
@@ -1178,14 +1193,21 @@ def _resolve_effective_config(
     min_frequency = resolved_ints.get("min_frequency", 1) or 1
     novel_pair_budget = resolved_ints.get("novel_pair_budget")
 
+    cfg_excludes_raw = tool_cfg.get("exclude")
+    cfg_excludes = (
+        list(cfg_excludes_raw)
+        if isinstance(cfg_excludes_raw, Sequence)
+        and not isinstance(cfg_excludes_raw, (str, bytes, bytearray))
+        else list(DEFAULT_EXCLUDES)
+    )
     if not args.exclude and (not has_explicit_cfg or "exclude" not in tool_cfg) and "excludes" in active_calib:
         raw_ex = active_calib.get("excludes")
         if isinstance(raw_ex, (list, tuple, set)):
             excludes = [str(x) for x in raw_ex]
         else:
-            excludes = list(tool_cfg.get("exclude", DEFAULT_EXCLUDES))
+            excludes = cfg_excludes
     else:
-        excludes = list(tool_cfg.get("exclude", DEFAULT_EXCLUDES)) + args.exclude
+        excludes = cfg_excludes + args.exclude
 
     strip_specs = (
         ("strip_annotations", "preserve_annotations"),
@@ -1419,10 +1441,8 @@ def _emit_post_scan_calibration_diagnostics(
     git_worktree_root: str,
     use_color: bool,
 ) -> None:
-    """Emits drift, config-mismatch, commit-skew, and novel-shingle budget diagnostics in text mode."""
-    if args.format != "text":
-        return
-    if calib_dict and isinstance(calib_dict, dict):
+    """Emits drift advisories in text mode and verbose calibration diagnostics (stderr in structured formats)."""
+    if args.format == "text" and calib_dict and isinstance(calib_dict, dict):
         drift = calib_dict.get("unit_drift")
         if drift is not None and drift >= 0.20:
             curr_units = calib_dict.get("current_units")
@@ -1711,9 +1731,37 @@ def _resolve_cli_run_options(
             parser.error(
                 f"max_index_frequency must be in [0.0, 1.0], got {cfg_freq!r}"
             )
-    cfg_exemptions = (
-        [tuple(p) for p in tool_cfg["exemptions"]] if "exemptions" in tool_cfg else None
-    )
+    def _is_str_seq(val: Any, exact_len: Optional[int] = None) -> bool:
+        return (
+            not isinstance(val, (str, bytes, bytearray))
+            and isinstance(val, Sequence)
+            and (exact_len is None or len(val) == exact_len)
+            and all(isinstance(el, str) for el in val)
+        )
+
+    if "exclude" in tool_cfg and tool_cfg["exclude"] is not None:
+        raw_cfg_ex = tool_cfg["exclude"]
+        if not _is_str_seq(raw_cfg_ex):
+            parser.error(
+                f"Invalid 'exclude' configuration value {raw_cfg_ex!r}; expected a list of strings"
+            )
+    cfg_exemptions: Optional[List[Tuple[str, ...]]] = None
+    if "exemptions" in tool_cfg and tool_cfg["exemptions"] is not None:
+        raw_ex_pairs = tool_cfg["exemptions"]
+        if isinstance(raw_ex_pairs, (str, bytes, bytearray)) or not isinstance(
+            raw_ex_pairs, Sequence
+        ):
+            parser.error(
+                f"Invalid 'exemptions' configuration value {raw_ex_pairs!r}; expected a list of [a, b] string pairs"
+            )
+        parsed_pairs: List[Tuple[str, ...]] = []
+        for pair in raw_ex_pairs:
+            if not _is_str_seq(pair, exact_len=2):
+                parser.error(
+                    f"Invalid 'exemptions' entry {pair!r}; expected a 2-element list of strings"
+                )
+            parsed_pairs.append((pair[0], pair[1]))
+        cfg_exemptions = parsed_pairs
     raw_binding = args.method_binding or str(tool_cfg.get("method_binding", "auto"))
     method_binding = raw_binding if raw_binding in ("auto", "method", "module") else "auto"
     replace_clones = args.replace_clones or bool(tool_cfg.get("replace_clones", False))
@@ -1975,7 +2023,7 @@ def _main_impl(argv: Optional[Sequence[str]] = None) -> int:
     cov_data: Dict[str, Set[int]] = (
         read_coverage_data(args.coverage) if args.coverage else {}
     )
-    with heuristic_ctx_manager_session(warn=True), analysis_session():
+    with heuristic_ctx_manager_session(), analysis_session():
         return _emit_scan_artifacts_and_report(
             args=args,
             clones=clones,

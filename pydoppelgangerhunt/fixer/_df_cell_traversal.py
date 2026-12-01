@@ -54,6 +54,7 @@ from pydoppelgangerhunt.fixer._df_scope_ctx import (
     _extract_comprehension_deferred_closure_info,
     _extract_decorator_carrier_targets,
     _extract_expr_scope_free_reads,
+    _extract_receiver_root_names,
     _get_fn_scope_context,
     _is_node_inside_span,
     _iter_comprehension_body_exprs_and_targets,
@@ -80,6 +81,7 @@ from pydoppelgangerhunt.fixer._df_cell_receivers import (
     _collect_method_receiver_sibling_closures,
     _collect_propagated_prefix_closures,
     _extract_method_receiver_param,
+    _find_enclosing_method_class_chain,
     _find_enclosing_method_class_node,
     _has_staticmethod_decorator,
     _resolve_enclosing_receiver_shadowed_builtins,
@@ -89,6 +91,7 @@ from pydoppelgangerhunt.fixer._df_closures import (
     _COMPREHENSION_TYPES,
     _extract_node_type_param_names,
     _extract_single_node_local_names,
+    _extract_strict_fn_local_names,
     _node_earliest_start_pos,
 )
 from pydoppelgangerhunt.fixer._df_span_index import _extract_direct_nonlocals
@@ -331,7 +334,10 @@ def _handle_def_or_class_scope_node(
     """Processes nested def/async-def/class statements and schedules class bodies/headers."""
     state = bufs.state
     estart, ecol = _node_earliest_start_pos(curr)
-    hdr_nodes = list(iter_nested_scope_header_nodes(curr))
+    hdr_nodes = [
+        *iter_nested_scope_header_nodes(curr),
+        *getattr(curr, "type_params", ()),
+    ]
     span_in_hdr = any(
         _is_node_inside_span(hdr, span) or _strictly_encloses_span(hdr, span)
         for hdr in hdr_nodes
@@ -1526,6 +1532,7 @@ def _analyze_enclosing_fn_cells_uncached(
         for edge in bufs.alias_edges
         if edge.is_mutation
     ]
+    direct_post_reads = frozenset(bufs.state.post_reads)
     propagated_closures = _propagate_sibling_closures(
         bufs.sibling_closures,
         post_reads=bufs.state.post_reads,
@@ -1539,6 +1546,11 @@ def _analyze_enclosing_fn_cells_uncached(
         concurrent_sib_vars.update(s_muts)
     all_sib_nl = (
         set().union(*(nl for _, _, nl in propagated_closures)) if propagated_closures else set()
+    )
+    ext_closures, ext_targets, ext_alias_edges, ext_mut_edges = (
+        _collect_enclosing_cls_external_closures_and_targets(fn_node, enclosed_fn, bufs)
+        if enclosed_fn is not None
+        else ((frozenset(), frozenset()), frozenset(), (), ())
     )
     return _EnclosingFnCellInfo(
         fn_locals=frozenset(fn_locals),
@@ -1557,20 +1569,22 @@ def _analyze_enclosing_fn_cells_uncached(
         heuristic_ctx_managers=tuple(sorted(fn_heuristics)),
         wildcard_ctx_managers=tuple(sorted(fn_wildcards)),
         mutation_edges=tuple((t_name, frozenset(srcs)) for t_name, srcs in mutation_edges),
-        receiver_external_closures=(
-            _collect_enclosing_cls_external_closures(fn_node, enclosed_fn, bufs)
-            if enclosed_fn is not None
-            else (frozenset(), frozenset())
-        ),
+        receiver_external_closures=ext_closures,
+        receiver_carrier_targets=ext_targets,
+        external_alias_edges=ext_alias_edges,
+        external_mutation_edges=ext_mut_edges,
+        direct_post_reads=direct_post_reads,
     )
 
 
 def _collect_receiver_carrier_names(
-    cls_name: str,
+    cls_names: Union[str, Iterable[str]],
     bufs: _CellTraversalBuffers,
 ) -> Set[str]:
-    """Collects cls_name, aliases, instantiated bindings, and returned aliases in bufs."""
-    targets: Set[str] = {cls_name}
+    """Collects cls_names, aliases, instantiated bindings, and returned aliases in bufs."""
+    targets: Set[str] = (
+        {cls_names} if isinstance(cls_names, str) else {n for n in cls_names if n}
+    )
     factory_targets: Set[str] = set()
     changed = True
     while changed:
@@ -1638,8 +1652,7 @@ def _collect_direct_ctor_arg_closures(
         if curr is cls_node:
             continue
         if isinstance(curr, ast.Call):
-            callee_name = curr.func.id if isinstance(curr.func, ast.Name) else None
-            if callee_name is not None and callee_name in targets:
+            if bool(_extract_receiver_root_names(curr.func) & targets):
                 arg_exprs: List[ast.AST] = [
                     *curr.args,
                     *(kw.value for kw in curr.keywords if kw.value is not None),
@@ -1659,30 +1672,49 @@ def _collect_direct_ctor_arg_closures(
     return reads, muts
 
 
-def _collect_enclosing_cls_external_closures(
+def _collect_enclosing_cls_external_closures_and_targets(
     fn_node: ast.AST,
     enclosed_fn: ast.AST,
     bufs: _CellTraversalBuffers,
-) -> Tuple[frozenset[str], frozenset[str]]:
-    """Collects reads and nonlocal mutations from external closures attached to or injected into enclosed_fn's class or instances."""
-    cls_node = _find_enclosing_method_class_node(fn_node, enclosed_fn)
-    if cls_node is None:
-        return (frozenset(), frozenset())
-    ext_sibs = [
-        (s_name, set(s_reads), set(s_muts))
-        for idx, (s_name, s_reads, s_muts) in enumerate(bufs.sibling_closures)
-        if idx not in bufs.class_body_sib_indices
-    ]
-    targets = _collect_receiver_carrier_names(cls_node.name, bufs)
+) -> Tuple[
+    Tuple[frozenset[str], frozenset[str]],
+    frozenset[str],
+    Tuple[Tuple[str, frozenset[str]], ...],
+    Tuple[Tuple[str, frozenset[str]], ...],
+]:
+    """Collects external closures, carrier target names, and non-class-body edges for enclosed_fn's class."""
+    cls_chain = _find_enclosing_method_class_chain(fn_node, enclosed_fn)
     ext_rebound_edges: List[Tuple[str, Set[str]]] = []
     ext_mut_edges: List[Tuple[str, Set[str]]] = []
     for idx, edge in enumerate(bufs.alias_edges):
-        if idx in bufs.class_body_alias_edge_indices:
+        if cls_chain and idx in bufs.class_body_alias_edge_indices:
             continue
         if edge.is_mutation:
             ext_mut_edges.append((edge.target, set(edge.sources)))
         else:
             ext_rebound_edges.append((edge.target, set(edge.sources)))
+    ext_rebound_tuple = tuple((t_name, frozenset(srcs)) for t_name, srcs in ext_rebound_edges)
+    ext_mut_tuple = tuple((t_name, frozenset(srcs)) for t_name, srcs in ext_mut_edges)
+    if not cls_chain:
+        if isinstance(enclosed_fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            ret_targets = _collect_receiver_carrier_names(enclosed_fn.name, bufs) - {
+                enclosed_fn.name
+            }
+            if ret_targets:
+                return (
+                    (frozenset(), frozenset()),
+                    frozenset(ret_targets),
+                    ext_rebound_tuple,
+                    ext_mut_tuple,
+                )
+        return ((frozenset(), frozenset()), frozenset(), (), ())
+    cls_node = cls_chain[0]
+    ext_sibs = [
+        (s_name, set(s_reads), set(s_muts))
+        for idx, (s_name, s_reads, s_muts) in enumerate(bufs.sibling_closures)
+        if idx not in bufs.class_body_sib_indices
+    ]
+    targets = _collect_receiver_carrier_names((c.name for c in cls_chain), bufs)
     propagated_ext = (
         _propagate_sibling_closures(
             ext_sibs,
@@ -1703,9 +1735,17 @@ def _collect_enclosing_cls_external_closures(
     )
     ext_reads.update(ctor_reads)
     ext_muts.update(ctor_muts)
-    if not ext_reads and not ext_muts:
-        return (frozenset(), frozenset())
-    return (frozenset(ext_reads), frozenset(ext_muts))
+    ext_closures = (
+        (frozenset(ext_reads), frozenset(ext_muts))
+        if (ext_reads or ext_muts)
+        else (frozenset(), frozenset())
+    )
+    return (
+        ext_closures,
+        frozenset(targets),
+        ext_rebound_tuple,
+        ext_mut_tuple,
+    )
 
 
 def _resolve_call_carrier_alias_edges(bufs: _CellTraversalBuffers) -> None:
@@ -1868,6 +1908,31 @@ def _collect_enclosed_fn_call_arg_closures(
     sib_map = _index_sibling_closures_by_name(sibling_closures)
 
     callee_names: Set[str] = {enc_child.name}
+    bound_method_aliases: Set[str] = set()
+    if is_bound_method:
+        alias_scan: List[ast.AST] = [fn_node]
+        while alias_scan:
+            a_curr = alias_scan.pop()
+            if a_curr is enc_child:
+                continue
+            if isinstance(a_curr, ast.Assign):
+                if isinstance(a_curr.value, ast.Attribute) and a_curr.value.attr == enc_child.name:
+                    for tgt in a_curr.targets:
+                        bound_method_aliases.update(_extract_target_bound_names(tgt))
+            elif (
+                isinstance(a_curr, ast.AnnAssign)
+                and isinstance(a_curr.value, ast.Attribute)
+                and a_curr.value.attr == enc_child.name
+            ):
+                bound_method_aliases.update(_extract_target_bound_names(a_curr.target))
+            elif (
+                isinstance(a_curr, ast.NamedExpr)
+                and isinstance(a_curr.target, ast.Name)
+                and isinstance(a_curr.value, ast.Attribute)
+                and a_curr.value.attr == enc_child.name
+            ):
+                bound_method_aliases.add(a_curr.target.id)
+            alias_scan.extend(ast.iter_child_nodes(a_curr))
     changed = True
     while changed:
         changed = False
@@ -1875,6 +1940,27 @@ def _collect_enclosed_fn_call_arg_closures(
             if t_name and t_name not in callee_names and bool(srcs & callee_names):
                 callee_names.add(t_name)
                 changed = True
+            if (
+                t_name
+                and t_name not in bound_method_aliases
+                and bool(srcs & bound_method_aliases)
+            ):
+                bound_method_aliases.add(t_name)
+                changed = True
+
+    is_classmethod = any(
+        (isinstance(d, ast.Name) and d.id == "classmethod")
+        or (isinstance(d, ast.Attribute) and d.attr == "classmethod")
+        for d in enc_child.decorator_list
+    )
+    cls_chain_names: Set[str] = (
+        {c.name for c in _find_enclosing_method_class_chain(fn_node, enc_child)}
+        if is_bound_method
+        else set()
+    )
+    enc_child_own_locals = _extract_strict_fn_local_names(enc_child)
+    can_self_recurse = enc_child.name not in enc_child_own_locals
+    rec_param_self = pos_params[0] if (is_bound_method and pos_params) else None
 
     param_closures: Dict[str, Tuple[Set[str], Set[str]]] = {}
 
@@ -1899,46 +1985,95 @@ def _collect_enclosed_fn_call_arg_closures(
                 pr.update(eff_r)
                 pm.update(eff_m)
 
+    def _map_call_args_to_params(call_node: ast.Call, eff_pos_lists: Sequence[List[str]]) -> None:
+        has_star = any(isinstance(a, ast.Starred) for a in call_node.args) or any(
+            kw.arg is None for kw in call_node.keywords
+        )
+        if has_star:
+            all_exprs: List[ast.AST] = [
+                *call_node.args,
+                *(kw.value for kw in call_node.keywords if kw.value is not None),
+            ]
+            _record_exprs_for_params(all_params, all_exprs)
+            return
+        for eff_pos in eff_pos_lists:
+            for a_idx, arg_expr in enumerate(call_node.args):
+                tgt_p = eff_pos[a_idx] if a_idx < len(eff_pos) else vararg_name
+                if tgt_p is not None:
+                    _record_exprs_for_params((tgt_p,), (arg_expr,))
+        for kw in call_node.keywords:
+            if kw.value is None:
+                continue
+            tgt_p = kw.arg if (kw.arg in all_params) else kwarg_name
+            if tgt_p is not None:
+                _record_exprs_for_params((tgt_p,), (kw.value,))
+
     for p_name, default_expr in _iter_fn_param_defaults(enc_child):
         _record_exprs_for_params((p_name,), (default_expr,))
 
-    stack: List[ast.AST] = [fn_node]
+    stack: List[Tuple[ast.AST, bool]] = [(fn_node, False)]
     while stack:
-        curr = stack.pop()
+        curr, in_self_body = stack.pop()
         if curr is enc_child:
+            if can_self_recurse or is_bound_method:
+                for stmt in enc_child.body:
+                    stack.append((stmt, True))
             continue
         if isinstance(curr, ast.Call):
-            eff_pos: Optional[List[str]] = None
-            if isinstance(curr.func, ast.Name) and curr.func.id in callee_names:
-                eff_pos = pos_params
-            elif (
-                is_bound_method
-                and isinstance(curr.func, ast.Attribute)
-                and curr.func.attr == enc_child.name
-            ):
-                eff_pos = pos_params[1:]
-            if eff_pos is not None:
-                has_star = any(isinstance(a, ast.Starred) for a in curr.args) or any(
-                    kw.arg is None for kw in curr.keywords
-                )
-                if has_star:
-                    all_exprs: List[ast.AST] = [
-                        *curr.args,
-                        *(kw.value for kw in curr.keywords if kw.value is not None),
-                    ]
-                    _record_exprs_for_params(all_params, all_exprs)
-                else:
-                    for a_idx, arg_expr in enumerate(curr.args):
-                        tgt_p = eff_pos[a_idx] if a_idx < len(eff_pos) else vararg_name
-                        if tgt_p is not None:
-                            _record_exprs_for_params((tgt_p,), (arg_expr,))
-                    for kw in curr.keywords:
-                        if kw.value is None:
-                            continue
-                        tgt_p = kw.arg if (kw.arg in all_params) else kwarg_name
-                        if tgt_p is not None:
-                            _record_exprs_for_params((tgt_p,), (kw.value,))
-        stack.extend(ast.iter_child_nodes(curr))
+            eff_pos_lists: List[List[str]] = []
+            if in_self_body:
+                if (
+                    can_self_recurse
+                    and isinstance(curr.func, ast.Name)
+                    and curr.func.id == enc_child.name
+                ):
+                    eff_pos_lists.append(pos_params)
+                elif (
+                    is_bound_method
+                    and isinstance(curr.func, ast.Attribute)
+                    and curr.func.attr == enc_child.name
+                    and (
+                        (
+                            rec_param_self is not None
+                            and isinstance(curr.func.value, ast.Name)
+                            and curr.func.value.id == rec_param_self
+                        )
+                        or bool(_extract_receiver_root_names(curr.func.value) & cls_chain_names)
+                    )
+                ):
+                    eff_pos_lists.append(pos_params[1:])
+                    if not is_classmethod and (
+                        len(curr.args) >= len(pos_params)
+                        or bool(_extract_receiver_root_names(curr.func.value) & cls_chain_names)
+                    ):
+                        eff_pos_lists.append(pos_params)
+            else:
+                callee_roots = _extract_receiver_root_names(curr.func)
+                if isinstance(curr.func, ast.Name) and curr.func.id in callee_names:
+                    eff_pos_lists.append(pos_params)
+                elif isinstance(curr.func, ast.Name) and curr.func.id in bound_method_aliases:
+                    eff_pos_lists.append(pos_params[1:])
+                elif (
+                    is_bound_method
+                    and isinstance(curr.func, ast.Attribute)
+                    and curr.func.attr == enc_child.name
+                ):
+                    eff_pos_lists.append(pos_params[1:])
+                    if not is_classmethod and (
+                        len(curr.args) >= len(pos_params)
+                        or bool(_extract_receiver_root_names(curr.func.value) & cls_chain_names)
+                    ):
+                        eff_pos_lists.append(pos_params)
+                elif bool(callee_roots & callee_names):
+                    eff_pos_lists.append(pos_params)
+                    if is_bound_method:
+                        eff_pos_lists.append(pos_params[1:])
+                elif bool(callee_roots & bound_method_aliases):
+                    eff_pos_lists.append(pos_params[1:])
+            if eff_pos_lists:
+                _map_call_args_to_params(curr, eff_pos_lists)
+        for child in ast.iter_child_nodes(curr):
+            stack.append((child, in_self_body))
 
     return tuple(
         (p_name, frozenset(pr), frozenset(pm))
@@ -1978,8 +2113,7 @@ def _build_enclosing_chain_cell_infos(
     """Builds _EnclosingFnCellInfo summaries for each function in enclosing_chain."""
     rev_infos: List[_EnclosingFnCellInfo] = []
     escaping_muts: Set[str] = set(unit_mutations)
-    cross_level_receivers: List[Tuple[int, ast.AST, ast.AST, str]] = []
-    cross_level_calls: List[Tuple[int, ast.AST, ast.AST, bool]] = []
+    level_meta: Dict[int, Tuple[ast.AST, ast.AST, Optional[str], bool]] = {}
     for idx in range(len(enclosing_chain) - 1, -1, -1):
         _estart, _nend, fn_node = enclosing_chain[idx]
         if idx == len(enclosing_chain) - 1:
@@ -2011,18 +2145,21 @@ def _build_enclosing_chain_cell_infos(
             strict_with_suppression=strict_with_suppression,
             extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
         )
-        is_static_enc = _has_staticmethod_decorator(enc_child)
+        enc_shadowed = _resolve_enclosing_receiver_shadowed_builtins(
+            fn_node,
+            mod_tree,
+            tuple(n for _, _, n in enclosing_chain[:idx]),
+        )
+        is_static_enc = _has_staticmethod_decorator(
+            enc_child, shadowed_builtins=enc_shadowed
+        )
         is_bound_method = False
+        rec_param: Optional[str] = None
         if enc_child is not None and not is_static_enc and rev_infos:
             rec_param, _ = _extract_method_receiver_param(enc_child)
             if rec_param is not None:
                 is_bound_method = (
                     _find_enclosing_method_class_node(fn_node, enc_child) is not None
-                )
-                enc_shadowed = _resolve_enclosing_receiver_shadowed_builtins(
-                    fn_node,
-                    mod_tree,
-                    tuple(n for _, _, n in enclosing_chain[:idx]),
                 )
                 extra_sibs = _collect_method_receiver_sibling_closures(
                     fn_node,
@@ -2035,10 +2172,6 @@ def _build_enclosing_chain_cell_infos(
                 if extra_sibs:
                     rev_infos[-1] = _attach_receiver_closures_to_info(
                         rev_infos[-1], rec_param, extra_sibs
-                    )
-                if idx > 0 and is_bound_method:
-                    cross_level_receivers.append(
-                        (idx, fn_node, enc_child, rec_param)
                     )
         if (
             enc_child is not None
@@ -2054,8 +2187,8 @@ def _build_enclosing_chain_cell_infos(
             )
             if arg_sibs:
                 rev_infos[-1] = _attach_extra_closures_to_info(rev_infos[-1], arg_sibs)
-            if idx > 0:
-                cross_level_calls.append((idx, fn_node, enc_child, is_bound_method))
+        if enc_child is not None and idx > 0:
+            level_meta[idx] = (fn_node, enc_child, rec_param, is_bound_method)
         rev_infos.append(info)
         own_bound_locals = (
             _extract_single_node_local_names(fn_node)
@@ -2064,59 +2197,111 @@ def _build_enclosing_chain_cell_infos(
         )
         escaping_muts = escaping_muts - own_bound_locals
     rev_infos.reverse()
-    for idx, fn_node, enc_child, rec_param in cross_level_receivers:
+    for idx in range(1, len(enclosing_chain) - 1):
+        meta = level_meta.get(idx)
+        if meta is None:
+            continue
+        fn_node, enc_child, rec_param, is_bound_method = meta
         chain_sibs = _collect_propagated_prefix_closures(rev_infos, idx)
-        enc_shadowed = _resolve_enclosing_receiver_shadowed_builtins(
-            fn_node,
-            mod_tree,
-            tuple(n for _, _, n in enclosing_chain[:idx]),
-        )
-        cls_node = _find_enclosing_method_class_node(fn_node, enc_child)
-        ext_r = set(rev_infos[idx].receiver_external_closures[0])
-        ext_m = set(rev_infos[idx].receiver_external_closures[1])
-        if cls_node is not None:
-            cls_targets: Set[str] = {cls_node.name}
-            changed_t = True
-            while changed_t:
-                changed_t = False
-                for t_name, srcs in rev_infos[idx].alias_edges:
-                    if t_name and t_name not in cls_targets and bool(srcs & cls_targets):
-                        cls_targets.add(t_name)
-                        changed_t = True
-            for p_name, p_reads, p_muts in chain_sibs:
-                if p_name is not None and p_name in cls_targets and p_name != cls_node.name:
-                    ext_r.update(p_reads)
-                    ext_m.update(p_muts)
-            ctor_r, ctor_m = _collect_direct_ctor_arg_closures(
-                fn_node, cls_node, cls_targets, chain_sibs
+        if is_bound_method and rec_param is not None:
+            enc_shadowed = _resolve_enclosing_receiver_shadowed_builtins(
+                fn_node,
+                mod_tree,
+                tuple(n for _, _, n in enclosing_chain[:idx]),
             )
-            ext_r.update(ctor_r)
-            ext_m.update(ctor_m)
-        extra_sibs = _collect_method_receiver_sibling_closures(
-            fn_node,
-            enc_child,
-            rec_param,
-            chain_sibs,
-            (frozenset(ext_r), frozenset(ext_m)),
-            shadowed_builtins=enc_shadowed,
-        )
-        if extra_sibs:
-            rev_infos[idx + 1] = _attach_receiver_closures_to_info(
-                rev_infos[idx + 1], rec_param, extra_sibs
+            cls_chain = _find_enclosing_method_class_chain(fn_node, enc_child)
+            ext_r = set(rev_infos[idx].receiver_external_closures[0])
+            ext_m = set(rev_infos[idx].receiver_external_closures[1])
+            if cls_chain:
+                cls_node = cls_chain[0]
+                cls_targets: Set[str] = (
+                    set(rev_infos[idx].receiver_carrier_targets)
+                    | {c.name for c in cls_chain}
+                )
+                changed_t = True
+                while changed_t:
+                    changed_t = False
+                    for t_name, srcs in rev_infos[idx].alias_edges:
+                        if t_name and t_name not in cls_targets and bool(srcs & cls_targets):
+                            cls_targets.add(t_name)
+                            changed_t = True
+                # Propagate outer-prefix closures (levels 0..idx-1) through this level's
+                # external (non-class-body) edges so attachments like Box.cb = bump or
+                # inst.cb = bump reach rec_param without pulling in pruned sibling methods.
+                outer_prefix_sibs = _collect_propagated_prefix_closures(
+                    rev_infos, idx - 1
+                )
+                if outer_prefix_sibs:
+                    propagated_outer_ext = _propagate_sibling_closures(
+                        [
+                            (n, set(r), set(m))
+                            for n, r, m in outer_prefix_sibs
+                        ],
+                        alias_edges=[
+                            (t_name, set(srcs))
+                            for t_name, srcs in rev_infos[idx].external_alias_edges
+                        ],
+                        mutation_edges=[
+                            (t_name, set(srcs))
+                            for t_name, srcs in rev_infos[idx].external_mutation_edges
+                        ],
+                    )
+                    for p_name, p_reads, p_muts in propagated_outer_ext:
+                        if p_name is not None and p_name in cls_targets:
+                            ext_r.update(p_reads)
+                            ext_m.update(p_muts)
+                for outer_idx in range(idx):
+                    outer_targets = rev_infos[outer_idx].receiver_carrier_targets
+                    if not outer_targets:
+                        continue
+                    outer_sibs = _collect_propagated_prefix_closures(
+                        rev_infos, outer_idx
+                    )
+                    for o_name, o_reads, o_muts in outer_sibs:
+                        if o_name is not None and o_name in outer_targets:
+                            ext_r.update(o_reads)
+                            ext_m.update(o_muts)
+                    outer_ctor_r, outer_ctor_m = _collect_direct_ctor_arg_closures(
+                        enclosing_chain[outer_idx][2],
+                        cls_node,
+                        outer_targets,
+                        outer_sibs,
+                    )
+                    ext_r.update(outer_ctor_r)
+                    ext_m.update(outer_ctor_m)
+                for c_name, c_reads, c_muts in chain_sibs:
+                    if c_name is not None and c_name in cls_targets and c_name != cls_node.name:
+                        ext_r.update(c_reads)
+                        ext_m.update(c_muts)
+                ctor_r, ctor_m = _collect_direct_ctor_arg_closures(
+                    fn_node, cls_node, cls_targets, chain_sibs
+                )
+                ext_r.update(ctor_r)
+                ext_m.update(ctor_m)
+            extra_sibs = _collect_method_receiver_sibling_closures(
+                fn_node,
+                enc_child,
+                rec_param,
+                chain_sibs,
+                (frozenset(ext_r), frozenset(ext_m)),
+                shadowed_builtins=enc_shadowed,
             )
-    for idx, fn_node, enc_child, is_bound_method in cross_level_calls:
-        chain_sibs = _collect_propagated_prefix_closures(rev_infos, idx)
-        arg_sibs = _collect_enclosed_fn_call_arg_closures(
-            fn_node,
-            enc_child,
-            chain_sibs,
-            rev_infos[idx].alias_edges,
-            is_bound_method=is_bound_method,
-        )
-        if arg_sibs:
-            rev_infos[idx + 1] = _attach_extra_closures_to_info(
-                rev_infos[idx + 1], arg_sibs
+            if extra_sibs:
+                rev_infos[idx + 1] = _attach_receiver_closures_to_info(
+                    rev_infos[idx + 1], rec_param, extra_sibs
+                )
+        if isinstance(enc_child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            arg_sibs = _collect_enclosed_fn_call_arg_closures(
+                fn_node,
+                enc_child,
+                chain_sibs,
+                rev_infos[idx].alias_edges,
+                is_bound_method=is_bound_method,
             )
+            if arg_sibs:
+                rev_infos[idx + 1] = _attach_extra_closures_to_info(
+                    rev_infos[idx + 1], arg_sibs
+                )
     return rev_infos
 
 

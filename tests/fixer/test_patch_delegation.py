@@ -591,6 +591,9 @@ def test_generate_refactoring_patch_custom_receiver_paired_with_standalone(tmp_p
     assert "--- a/a.py" in patch
     assert "--- a/b.py" in patch
     assert "_shared_execute_execute_standalone" in patch
+    assert "-    def execute(" not in patch
+    assert "-def execute_standalone(" not in patch
+    assert "+    return _shared_execute_execute_standalone(val)" in patch
 
 def test_generate_refactoring_patch_custom_receiver_different_attrs_rejected(tmp_path: Path) -> None:
     """Verifies that methods accessing different attributes on custom receivers are not falsely merged."""
@@ -637,6 +640,9 @@ def test_generate_refactoring_patch_cross_receiver_attrs_matching(tmp_path: Path
     assert "--- a/a.py" in patch
     assert "--- a/b.py" in patch
     assert "_shared_get_val" in patch
+    assert "-    def get_val(" not in patch
+    assert "+        return _shared_get_val(self)" in patch
+    assert "+        return _shared_get_val(this)" in patch
 
 def test_canonicalize_helper_preserves_comments_and_pragmas() -> None:
     """Verifies that canonicalizing relative imports preserves inline comments, pragmas, and formatting."""
@@ -3590,3 +3596,42 @@ def test_async_gen_delegation_avoids_enclosing_item_and_preserves_crlf(tmp_path:
         scope={"inputs": ["x"], "has_return": True},
     )
     assert sub_crlf == "    return _shared_f1_f2(x)\r\n"
+
+
+def test_subline_terminal_return_and_relative_future_helper_insertion() -> None:
+    """Verifies sub-line column slicing in terminal-return detection and relative __future__ exclusion."""
+    from pydoppelgangerhunt.fixer._patch_delegation import (  # pylint: disable=import-outside-toplevel
+        _find_safe_module_helper_insertion_index,
+        _has_unconditional_terminal_return,
+    )
+
+    lines = ["def f(x):\n", "    b = x + 1; return b\n"]
+    prefix_s = lines[1].index("b = x + 1")
+    prefix_e = prefix_s + len("b = x + 1")
+    assert (
+        _has_unconditional_terminal_return(
+            {"start": 2, "end": 2, "start_col": prefix_s, "end_col": prefix_e},
+            lines,
+        )
+        is False
+    )
+    assert (
+        _has_unconditional_terminal_return(
+            {"start": 2, "end": 2, "start_col": prefix_s, "end_col": len(lines[1].rstrip("\n"))},
+            lines,
+        )
+        is True
+    )
+
+    # Relative from .__future__ import annotations does not postpone eager helper annotations
+    mod_lines = [
+        "from .__future__ import annotations\n",
+        "class Token:\n",
+        "    pass\n",
+        "def run_a(t: Token) -> Token:\n",
+        "    return t\n",
+    ]
+    ins_idx = _find_safe_module_helper_insertion_index(
+        mod_lines, ["def _shared(t: Token) -> Token:\n    return t\n"]
+    )
+    assert ins_idx >= 3

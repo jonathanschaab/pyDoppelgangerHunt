@@ -3504,3 +3504,283 @@ def test_dunder_builtins_import_from_not_exempted_as_stdlib_builtins() -> None:
     assert "len" not in _extract_single_node_local_names(
         mod_stdlib.body[0], ignore_stdlib_builtin_imports=True
     )
+
+
+@pytest.mark.parametrize(
+    ("src", "unit_kind", "start_marker", "end_marker", "strictness", "expect_hazard", "expected_reason"),
+    [
+        pytest.param(
+            (
+                "G = 10\n"
+                "def mutate_g():\n"
+                "    global G\n"
+                "    G = 99\n"
+                "    return 1\n"
+                "def f(n):\n"
+                "    a = mutate_g() + n\n"
+                "    b = G + a\n"
+                "    return b\n"
+            ),
+            "sliding_window",
+            "a = mutate_g() + n",
+            "b = G + a",
+            "pedantic",
+            True,
+            "global_escape",
+            id="implicit_module_global_read_with_mutating_call_flagged_in_pedantic",
+        ),
+        pytest.param(
+            (
+                "G = 10\n"
+                "def f(n):\n"
+                "    a = n\n"
+                "    b = (G, a)\n"
+                "    return b\n"
+            ),
+            "sliding_window",
+            "a = n",
+            "b = (G, a)",
+            "pedantic",
+            False,
+            None,
+            id="control_implicit_module_global_read_without_call_or_dunder_stays_clean",
+        ),
+        pytest.param(
+            (
+                "G = 10\n"
+                "def f(n):\n"
+                "    a = n + 1\n"
+                "    b = G + a\n"
+                "    return b\n"
+            ),
+            "sliding_window",
+            "a = n + 1",
+            "b = G + a",
+            "strict",
+            False,
+            None,
+            id="control_implicit_module_global_read_arithmetic_stays_clean_in_strict",
+        ),
+        pytest.param(
+            (
+                "G = 10\n"
+                "def bump_g():\n"
+                "    global G\n"
+                "    G += 1\n"
+                "def outer():\n"
+                "    def inner(n):\n"
+                "        bump_g()\n"
+                "        return G + n\n"
+                "    return inner\n"
+            ),
+            "closure",
+            "def inner(n):",
+            "return G + n",
+            "pedantic",
+            True,
+            "global_escape",
+            id="closure_unit_reading_global_with_mutating_call_flagged_global_escape",
+        ),
+        pytest.param(
+            (
+                "G = 10\n"
+                "def bump_g():\n"
+                "    global G\n"
+                "    G += 1\n"
+                "def outer():\n"
+                "    def inner(n):\n"
+                "        return lambda: G + n\n"
+                "    return inner\n"
+            ),
+            "closure",
+            "def inner(n):",
+            "return lambda: G + n",
+            "pedantic",
+            True,
+            "global_escape",
+            id="closure_unit_returning_inner_lambda_reading_global_flagged_global_escape",
+        ),
+        pytest.param(
+            (
+                "G = 10\n"
+                "def outer():\n"
+                "    def inner(n):\n"
+                "        return (G, n)\n"
+                "    return inner\n"
+            ),
+            "closure",
+            "def inner(n):",
+            "return (G, n)",
+            "pedantic",
+            False,
+            None,
+            id="control_pure_closure_unit_reading_global_without_mutation_stays_clean",
+        ),
+        pytest.param(
+            (
+                "def gen(b):\n"
+                "    x = 10\n"
+                "    if b:\n"
+                "        x = 20\n"
+                "    yield 1\n"
+                "    return x\n"
+            ),
+            "sliding_window",
+            "if b:",
+            "yield 1",
+            "pedantic",
+            True,
+            "cell_severing",
+            id="generator_subroutine_unseeded_conditional_store_rejected_pedantic",
+        ),
+        pytest.param(
+            (
+                "def gen(b):\n"
+                "    x = 10\n"
+                "    if b:\n"
+                "        x = 20\n"
+                "    yield 1\n"
+                "    return x\n"
+            ),
+            "sliding_window",
+            "if b:",
+            "yield 1",
+            "lenient",
+            True,
+            "cell_severing",
+            id="generator_subroutine_unseeded_conditional_store_rejected_lenient",
+        ),
+        pytest.param(
+            (
+                "def gen(b):\n"
+                "    x = 10\n"
+                "    x = 20 if b else 30\n"
+                "    yield 1\n"
+                "    return x\n"
+            ),
+            "sliding_window",
+            "x = 20 if b else 30",
+            "yield 1",
+            "pedantic",
+            False,
+            None,
+            id="control_generator_subroutine_definite_store_stays_clean",
+        ),
+    ],
+)
+def test_global_escape_closure_unit_and_generator_conditional_store_hazards(
+    src: str,
+    unit_kind: str,
+    start_marker: str,
+    end_marker: str,
+    strictness: str,
+    expect_hazard: bool,
+    expected_reason: str | None,
+) -> None:
+    """Verifies implicit module global escapes, closure-unit global checks, and generator conditional stores."""
+    compile(src, "<hazard_case>", "exec")
+    lines = src.splitlines()
+    u_start = next(i for i, ln in enumerate(lines, start=1) if start_marker in ln)
+    u_end = next(
+        i for i, ln in enumerate(lines[u_start - 1 :], start=u_start) if end_marker in ln
+    )
+    clear_dataflow_cache()
+    sc = inspect_single_unit_scope(
+        {
+            "name": "hazard_case",
+            "kind": unit_kind,
+            "start": u_start,
+            "end": u_end,
+            "source_text": src,
+            "closure_strictness": strictness,
+        },
+        tree=ast.parse(src),
+    )
+    assert ("severed_closure_cell" in sc["control_flow_hazards"]) is expect_hazard, sc
+    if expected_reason is not None:
+        assert expected_reason in sc["closure_hazard_reasons"], sc
+
+
+def test_conditionally_evaluated_expr_inputs_respect_lambda_and_comp_shadowing() -> None:
+    """Verifies lambda parameters and comprehension targets shadow outer names in conditional expr inputs."""
+    from pydoppelgangerhunt.fixer._df_cell_hazards import (
+        _UnshadowedChainClosureInfo,
+        _collect_conditionally_evaluated_expr_inputs,
+    )
+
+    # Immutable default check on _UnshadowedChainClosureInfo.loop_mutated
+    info_a = _UnshadowedChainClosureInfo(set(), set(), set(), [])
+    info_b = _UnshadowedChainClosureInfo(set(), set(), set(), [])
+    assert isinstance(info_a.loop_mutated, frozenset)
+    assert info_a.loop_mutated == info_b.loop_mutated == frozenset()
+
+    # Lambda param shadows outer x -> x is NOT conditionally evaluated in lambda body
+    stmts_shadow_lambda = ast.parse("fn(x, lambda x: x + 1)").body
+    assert "x" not in _collect_conditionally_evaluated_expr_inputs(stmts_shadow_lambda, {"x"})
+
+    # Negative control: unshadowed y inside lambda IS conditionally evaluated
+    stmts_free_lambda = ast.parse("fn(x, lambda z: y + z)").body
+    assert "y" in _collect_conditionally_evaluated_expr_inputs(stmts_free_lambda, {"x", "y"})
+
+    # Comprehension target shadows outer x -> x in elt is NOT conditionally evaluated
+    stmts_shadow_comp = ast.parse("[x + 1 for x in items]").body
+    assert "x" not in _collect_conditionally_evaluated_expr_inputs(stmts_shadow_comp, {"x", "items"})
+
+    # Negative control: unshadowed y in comprehension elt IS conditionally evaluated
+    stmts_free_comp = ast.parse("[x + y for x in items]").body
+    assert "y" in _collect_conditionally_evaluated_expr_inputs(stmts_free_comp, {"y", "items"})
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 type parameters require Python 3.12+")
+def test_pep695_class_type_params_visibility_and_header_span_detection() -> None:
+    """Verifies ancestor ClassDef type_params stay visible in methods and class type-param bounds count as headers."""
+    from pydoppelgangerhunt.fixer._df_closures import _extract_scope_local_names
+
+    src = (
+        "def outer():\n"
+        "    class C[T]:\n"
+        "        class_only = 1\n"
+        "        def m(self) -> T:\n"
+        "            return T\n"
+        "    return C\n"
+    )
+    tree = ast.parse(src)
+    outer_fn = tree.body[0]
+    cls_node = outer_fn.body[0]  # type: ignore[attr-defined]
+    method_node = cls_node.body[1]
+    names_via_tree = _extract_scope_local_names(
+        method_node, module_tree=tree, include_classes=False
+    )
+    names_via_enc = _extract_scope_local_names(
+        method_node, enclosing_scopes=[outer_fn, cls_node], include_classes=False
+    )
+    assert "T" in names_via_tree
+    assert "class_only" not in names_via_tree
+    assert "T" in names_via_enc
+    assert "class_only" not in names_via_enc
+
+    # Expression unit inside PEP 695 class type_params bound
+    src_bound = (
+        "def outer(flag):\n"
+        "    base = int\n"
+        "    class Box[T: (base if flag else str)]:\n"
+        "        pass\n"
+        "    return Box\n"
+    )
+    tree_bound = ast.parse(src_bound)
+    ifexp = next(n for n in ast.walk(tree_bound) if isinstance(n, ast.IfExp))
+    clear_dataflow_cache()
+    sc_bound = inspect_single_unit_scope(
+        {
+            "name": "pep695_bound_expr",
+            "kind": "complex_expr",
+            "start": ifexp.lineno,
+            "end": ifexp.end_lineno,
+            "start_col": ifexp.col_offset,
+            "end_col": ifexp.end_col_offset,
+            "source_text": src_bound,
+            "closure_strictness": "pedantic",
+        },
+        tree=tree_bound,
+    )
+    assert sc_bound["is_control_flow_safe"] is True, sc_bound

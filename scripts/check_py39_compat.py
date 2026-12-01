@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import ast
+import io
 from pathlib import Path
 import sys
+import tokenize
 from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
 _PY310_PLUS_TYPING_SYMBOLS: FrozenSet[str] = frozenset(
@@ -16,6 +18,7 @@ _PY310_PLUS_TYPING_SYMBOLS: FrozenSet[str] = frozenset(
         "ParamSpecKwargs",
         "Concatenate",
         "TypeAlias",
+        "TypeAliasType",
         "is_typeddict",
         "Self",
         "Never",
@@ -37,10 +40,18 @@ _PY310_PLUS_TYPING_SYMBOLS: FrozenSet[str] = frozenset(
     }
 )
 
+_PY310_PLUS_BUILTINS: FrozenSet[str] = frozenset(
+    {"aiter", "anext", "ExceptionGroup", "BaseExceptionGroup"}
+)
+
 _PY310_PLUS_MODULES: FrozenSet[str] = frozenset({"tomllib"})
 
 _PY310_PLUS_MODULE_ATTRS: Dict[str, FrozenSet[str]] = {
     "typing": _PY310_PLUS_TYPING_SYMBOLS,
+    "builtins": _PY310_PLUS_BUILTINS,
+    "dataclasses": frozenset({"KW_ONLY"}),
+    "asyncio": frozenset({"TaskGroup", "timeout", "timeout_at", "Runner", "Barrier"}),
+    "tokenize": frozenset({"FSTRING_START", "FSTRING_MIDDLE", "FSTRING_END"}),
     "itertools": frozenset({"pairwise", "batched"}),
     "contextlib": frozenset({"chdir", "aclosing"}),
     "sys": frozenset({"stdlib_module_names"}),
@@ -68,10 +79,6 @@ _PY310_PLUS_MODULE_ATTRS: Dict[str, FrozenSet[str]] = {
         }
     ),
 }
-
-_PY310_PLUS_BUILTINS: FrozenSet[str] = frozenset(
-    {"aiter", "anext", "ExceptionGroup", "BaseExceptionGroup"}
-)
 
 _PY310_PLUS_BISECT_FUNCS: FrozenSet[str] = frozenset(
     {
@@ -218,28 +225,135 @@ def _has_future_annotations(tree: ast.Module) -> bool:
     return False
 
 
-def _collect_scope_bound_names(stmts: Sequence[ast.stmt]) -> Set[str]:
-    """Collects names bound directly within a block without descending into nested scopes."""
-    bound: Set[str] = set()
+_COMPREHENSION_NODES = (
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+)
+
+
+def _extract_target_names(target: ast.AST) -> Set[str]:
+    """Extracts bound identifier names from an assignment/comprehension target."""
+    return {
+        sub.id
+        for sub in ast.walk(target)
+        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store)
+    }
+
+
+def _collect_scope_bound_names(stmts: Sequence[ast.stmt]) -> Tuple[Set[str], Set[str]]:
+    """Collects (all_bound, non_import_bound) names directly within a block.
+
+    Does not descend into nested callable/class scopes or treat comprehension
+    loop targets as bound in the enclosing scope (while preserving PEP 572
+    walrus ``:=`` bindings inside comprehensions).
+    """
+    all_bound: Set[str] = set()
+    non_import_bound: Set[str] = set()
     stack: List[ast.AST] = list(stmts)
     while stack:
         node = stack.pop()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            bound.add(node.name)
+            all_bound.add(node.name)
+            non_import_bound.add(node.name)
             continue
         if isinstance(node, ast.Lambda):
+            continue
+        if isinstance(node, _COMPREHENSION_NODES):
+            comp_stack: List[ast.AST] = list(ast.iter_child_nodes(node))
+            while comp_stack:
+                c_node = comp_stack.pop()
+                if isinstance(
+                    c_node,
+                    (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
+                ):
+                    continue
+                if isinstance(c_node, ast.NamedExpr) and isinstance(
+                    c_node.target, ast.Name
+                ):
+                    all_bound.add(c_node.target.id)
+                    non_import_bound.add(c_node.target.id)
+                comp_stack.extend(ast.iter_child_nodes(c_node))
             continue
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
                 if alias.name != "*":
-                    bound.add(alias.asname or alias.name.split(".", 1)[0])
+                    all_bound.add(alias.asname or alias.name.split(".", 1)[0])
             continue
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-            bound.add(node.id)
+            all_bound.add(node.id)
+            non_import_bound.add(node.id)
         elif isinstance(node, ast.ExceptHandler) and isinstance(node.name, str):
-            bound.add(node.name)
+            all_bound.add(node.name)
+            non_import_bound.add(node.name)
         stack.extend(ast.iter_child_nodes(node))
-    return bound
+    return all_bound, non_import_bound
+
+
+_IGNORED_TOKEN_TYPES: FrozenSet[int] = frozenset(
+    {
+        tokenize.NL,
+        tokenize.NEWLINE,
+        tokenize.COMMENT,
+        tokenize.INDENT,
+        tokenize.DEDENT,
+        tokenize.ENCODING,
+        tokenize.ENDMARKER,
+    }
+)
+
+
+def _find_py310_parenthesized_with_errors(text: str, rel_path: str) -> List[str]:
+    """Detects Python 3.10+ parenthesized multi-item or `as`-bound `with (...)` syntax."""
+    if "with" not in text:
+        return []
+    sig_tokens: List[Tuple[int, str, int]] = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type not in _IGNORED_TOKEN_TYPES:
+                sig_tokens.append((tok.type, tok.string, tok.start[0]))
+    except (tokenize.TokenError, IndentationError):
+        return []
+
+    errors: List[str] = []
+    total = len(sig_tokens)
+    for idx, (tok_type, tok_str, line_no) in enumerate(sig_tokens):
+        if tok_type != tokenize.NAME or tok_str != "with":
+            continue
+        if idx > 0 and sig_tokens[idx - 1][0] == tokenize.OP and sig_tokens[idx - 1][1] == ".":
+            continue
+        if idx + 1 >= total:
+            continue
+        next_type, next_str, _ = sig_tokens[idx + 1]
+        if next_type != tokenize.OP or next_str != "(":
+            continue
+        depth = 1
+        saw_multi_or_as = False
+        j = idx + 2
+        while j < total and depth > 0:
+            t_type, t_str, _ = sig_tokens[j]
+            if t_type == tokenize.OP and t_str in ("(", "[", "{"):
+                depth += 1
+            elif t_type == tokenize.OP and t_str in (")", "]", "}"):
+                depth -= 1
+            elif depth == 1 and (
+                (t_type == tokenize.OP and t_str == ",")
+                or (t_type == tokenize.NAME and t_str == "as")
+            ):
+                saw_multi_or_as = True
+            j += 1
+        if (
+            depth == 0
+            and saw_multi_or_as
+            and j < total
+            and sig_tokens[j][0] == tokenize.OP
+            and sig_tokens[j][1] == ":"
+        ):
+            errors.append(
+                f"{rel_path}:{line_no}: Parenthesized 'with (...)' context managers require Python 3.10+"
+            )
+    return errors
 
 
 def _is_type_checking_test(test: ast.AST) -> bool:
@@ -289,15 +403,35 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
         self._try_sym_import_depth = 0
         self._try_attr_depth = 0
         self._in_annotation = 0
-        self._fn_depth = 0
+        self._scope_kinds: List[str] = []
         self._guarded_hasattrs: List[Set[Tuple[str, str]]] = []
-        self._module_aliases: Dict[str, str] = {}
-        self._symbol_aliases: Dict[str, str] = {}
+        self._module_aliases: List[Dict[str, str]] = []
+        self._symbol_aliases: List[Dict[str, str]] = []
         self._bound_scopes: List[Set[str]] = []
+        self._non_import_locals: List[Set[str]] = []
 
     def _report(self, node: ast.AST, msg: str) -> None:
         lineno = getattr(node, "lineno", 1) or 1
         self.errors.append(f"{self.rel_path}:{lineno}: {msg}")
+
+    def _push_scope(
+        self,
+        kind: str,
+        all_bound: Set[str],
+        non_import_bound: Set[str],
+    ) -> None:
+        self._scope_kinds.append(kind)
+        self._bound_scopes.append(all_bound)
+        self._non_import_locals.append(non_import_bound)
+        self._module_aliases.append({})
+        self._symbol_aliases.append({})
+
+    def _pop_scope(self) -> None:
+        self._scope_kinds.pop()
+        self._bound_scopes.pop()
+        self._non_import_locals.pop()
+        self._module_aliases.pop()
+        self._symbol_aliases.pop()
 
     def _is_locally_bound(self, name: str) -> bool:
         return any(name in scope for scope in self._bound_scopes)
@@ -305,13 +439,32 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
     def _is_attr_guarded_by_hasattr(self, local_obj: str, attr: str) -> bool:
         return any((local_obj, attr) in frame for frame in self._guarded_hasattrs)
 
+    def _resolve_module_name(self, name: str) -> Optional[str]:
+        for idx in range(len(self._module_aliases) - 1, -1, -1):
+            if name in self._module_aliases[idx]:
+                return self._module_aliases[idx][name]
+            if name in self._symbol_aliases[idx]:
+                return self._symbol_aliases[idx][name]
+            if name in self._non_import_locals[idx]:
+                return None
+        return name
+
     def _resolve_call_target(self, target: Optional[str]) -> Optional[str]:
         if target is None:
             return None
         if "." not in target:
-            return self._symbol_aliases.get(target, target)
+            for idx in range(len(self._symbol_aliases) - 1, -1, -1):
+                if target in self._symbol_aliases[idx]:
+                    return self._symbol_aliases[idx][target]
+                if target in self._module_aliases[idx]:
+                    return self._module_aliases[idx][target]
+                if target in self._non_import_locals[idx]:
+                    return None
+            return target
         root, rest = target.split(".", 1)
-        resolved_root = self._module_aliases.get(root, root)
+        resolved_root = self._resolve_module_name(root)
+        if resolved_root is None:
+            return None
         return f"{resolved_root}.{rest}"
 
     def _visit_annotation(
@@ -335,17 +488,32 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
             self._in_annotation -= 1
 
     def visit_Module(self, node: ast.Module) -> None:
-        self._bound_scopes.append(_collect_scope_bound_names(node.body))
+        all_bound, non_imp = _collect_scope_bound_names(node.body)
+        self._push_scope("module", all_bound, non_imp)
         try:
             self.generic_visit(node)
         finally:
-            self._bound_scopes.pop()
+            self._pop_scope()
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._visit_func(node)
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
         self._visit_func(node)
+
+    def _is_skipif_version_decorator(self, dec: ast.AST) -> bool:
+        if not isinstance(dec, ast.Call):
+            return False
+        resolved = self._resolve_call_target(_call_target_name(dec.func))
+        if resolved not in ("pytest.mark.skipif", "unittest.skipIf"):
+            return False
+        cond_node: Optional[ast.AST] = dec.args[0] if dec.args else None
+        if cond_node is None:
+            for kw in dec.keywords:
+                if kw.arg == "condition":
+                    cond_node = kw.value
+                    break
+        return cond_node is not None and _is_inverse_version_guard_test(cond_node)
 
     def _visit_func(self, node: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> None:
         for dec in node.decorator_list:
@@ -365,17 +533,12 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
             self.visit(default)
         self._visit_annotation(node.returns, evaluated_at_runtime=True)
 
-        fn_bound = {arg.arg for arg in all_args} | _collect_scope_bound_names(node.body)
+        body_all, body_non_imp = _collect_scope_bound_names(node.body)
+        param_names = {arg.arg for arg in all_args}
         is_skipif_guarded = any(
-            isinstance(dec, ast.Call)
-            and self._resolve_call_target(_call_target_name(dec.func))
-            in ("skipif", "pytest.mark.skipif", "unittest.skipIf")
-            and bool(dec.args)
-            and _is_inverse_version_guard_test(dec.args[0])
-            for dec in node.decorator_list
+            self._is_skipif_version_decorator(dec) for dec in node.decorator_list
         )
-        self._bound_scopes.append(fn_bound)
-        self._fn_depth += 1
+        self._push_scope("function", param_names | body_all, param_names | body_non_imp)
         if is_skipif_guarded:
             self._guarded_depth += 1
         try:
@@ -384,8 +547,7 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
         finally:
             if is_skipif_guarded:
                 self._guarded_depth -= 1
-            self._fn_depth -= 1
-            self._bound_scopes.pop()
+            self._pop_scope()
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         for dec in node.decorator_list:
@@ -394,12 +556,13 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
             self.visit(base)
         for kw in node.keywords:
             self.visit(kw)
-        self._bound_scopes.append(_collect_scope_bound_names(node.body))
+        cls_all, cls_non_imp = _collect_scope_bound_names(node.body)
+        self._push_scope("class", cls_all, cls_non_imp)
         try:
             for stmt in node.body:
                 self.visit(stmt)
         finally:
-            self._bound_scopes.pop()
+            self._pop_scope()
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
         for default in list(node.args.defaults) + [
@@ -413,17 +576,97 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
             + ([node.args.vararg] if node.args.vararg else [])
             + ([node.args.kwarg] if node.args.kwarg else [])
         )
-        self._bound_scopes.append({arg.arg for arg in all_args})
+        param_names = {arg.arg for arg in all_args}
+        self._push_scope("lambda", param_names, set(param_names))
         try:
             self.visit(node.body)
         finally:
-            self._bound_scopes.pop()
+            self._pop_scope()
+
+    def _visit_comprehension_node(
+        self,
+        generators: Sequence[ast.comprehension],
+        body_exprs: Sequence[ast.AST],
+    ) -> None:
+        if generators:
+            self.visit(generators[0].iter)
+        comp_targets: Set[str] = set()
+        for gen in generators:
+            comp_targets.update(_extract_target_names(gen.target))
+        self._push_scope("comprehension", comp_targets, set(comp_targets))
+        try:
+            for idx, gen in enumerate(generators):
+                if idx > 0:
+                    self.visit(gen.iter)
+                self.visit(gen.target)
+                for cond in gen.ifs:
+                    self.visit(cond)
+            for expr in body_exprs:
+                self.visit(expr)
+        finally:
+            self._pop_scope()
+
+    def visit_ListComp(self, node: ast.ListComp) -> None:
+        self._visit_comprehension_node(node.generators, (node.elt,))
+
+    def visit_SetComp(self, node: ast.SetComp) -> None:
+        self._visit_comprehension_node(node.generators, (node.elt,))
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+        self._visit_comprehension_node(node.generators, (node.elt,))
+
+    def visit_DictComp(self, node: ast.DictComp) -> None:
+        self._visit_comprehension_node(node.generators, (node.key, node.value))
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         self.visit(node.target)
-        self._visit_annotation(node.annotation, evaluated_at_runtime=(self._fn_depth == 0))
+        in_eval_scope = bool(
+            self._scope_kinds and self._scope_kinds[-1] in ("module", "class")
+        )
+        evaluated_at_runtime = in_eval_scope and bool(getattr(node, "simple", 1))
+        self._visit_annotation(
+            node.annotation, evaluated_at_runtime=evaluated_at_runtime
+        )
         if node.value is not None:
             self.visit(node.value)
+
+    def visit_BoolOp(self, node: ast.BoolOp) -> None:
+        if not isinstance(node.op, ast.And):
+            self.generic_visit(node)
+            return
+        accum_hasattrs: Set[Tuple[str, str]] = set()
+        version_guarded = False
+        for val in node.values:
+            if version_guarded:
+                self._guarded_depth += 1
+            if accum_hasattrs:
+                self._guarded_hasattrs.append(set(accum_hasattrs))
+            try:
+                self.visit(val)
+            finally:
+                if accum_hasattrs:
+                    self._guarded_hasattrs.pop()
+                if version_guarded:
+                    self._guarded_depth -= 1
+            accum_hasattrs.update(_extract_hasattr_guards(val))
+            if _is_version_guard_test(val) or _is_type_checking_test(val):
+                version_guarded = True
+
+    def visit_BinOp(self, node: ast.BinOp) -> None:
+        if (
+            self._guarded_depth == 0
+            and self._in_annotation == 0
+            and isinstance(node.op, ast.BitOr)
+            and (
+                (isinstance(node.left, ast.Constant) and node.left.value is None)
+                or (isinstance(node.right, ast.Constant) and node.right.value is None)
+            )
+        ):
+            self._report(
+                node,
+                "PEP 604 union syntax with None (T | None) requires Python 3.10+",
+            )
+        self.generic_visit(node)
 
     def visit_If(self, node: ast.If) -> None:
         self.visit(node.test)
@@ -533,7 +776,10 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
         for alias in node.names:
             root_mod = alias.name.split(".", 1)[0]
             local_name = alias.asname or root_mod
-            self._module_aliases[local_name] = alias.name if alias.asname else root_mod
+            if self._module_aliases:
+                self._module_aliases[-1][local_name] = (
+                    alias.name if alias.asname else root_mod
+                )
             if (
                 self._guarded_depth == 0
                 and self._try_mod_import_depth == 0
@@ -550,7 +796,8 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
         for alias in node.names:
             if alias.name != "*":
                 local_name = alias.asname or alias.name
-                self._symbol_aliases[local_name] = f"{node.module}.{alias.name}"
+                if self._symbol_aliases:
+                    self._symbol_aliases[-1][local_name] = f"{node.module}.{alias.name}"
         if self._guarded_depth > 0:
             return
         root_mod = node.module.split(".", 1)[0]
@@ -578,13 +825,14 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
             and isinstance(node.value, ast.Name)
             and not self._is_attr_guarded_by_hasattr(node.value.id, node.attr)
         ):
-            resolved_mod = self._module_aliases.get(node.value.id, node.value.id)
-            forbidden = _PY310_PLUS_MODULE_ATTRS.get(resolved_mod)
-            if forbidden and node.attr in forbidden:
-                self._report(
-                    node,
-                    f"Unguarded Python 3.10+ attribute '{resolved_mod}.{node.attr}'",
-                )
+            resolved_mod = self._resolve_module_name(node.value.id)
+            if resolved_mod is not None:
+                forbidden = _PY310_PLUS_MODULE_ATTRS.get(resolved_mod)
+                if forbidden and node.attr in forbidden:
+                    self._report(
+                        node,
+                        f"Unguarded Python 3.10+ attribute '{resolved_mod}.{node.attr}'",
+                    )
         self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name) -> None:
@@ -603,19 +851,58 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         if self._guarded_depth == 0 and self._in_annotation == 0:
             target = self._resolve_call_target(_call_target_name(node.func))
-            if target in ("isinstance", "issubclass") and len(node.args) >= 2:
+            if (
+                target
+                in (
+                    "isinstance",
+                    "builtins.isinstance",
+                    "issubclass",
+                    "builtins.issubclass",
+                )
+                and len(node.args) >= 2
+            ):
                 if _expr_contains_bitor(node.args[1]):
                     self._report(
                         node,
                         f"PEP 604 union syntax in {target}(..., A | B) requires Python 3.10+",
                     )
-            elif target in ("cast", "typing.cast") and len(node.args) >= 1:
-                if _expr_contains_bitor(node.args[0]):
+            elif target in ("cast", "typing.cast", "typing_extensions.cast"):
+                cast_typ: Optional[ast.AST] = node.args[0] if node.args else None
+                if cast_typ is None:
+                    for kw in node.keywords:
+                        if kw.arg == "typ":
+                            cast_typ = kw.value
+                            break
+                if cast_typ is not None and _expr_contains_bitor(cast_typ):
                     self._report(
                         node,
                         "PEP 604 union syntax in typing.cast(A | B, ...) requires Python 3.10+",
                     )
-            elif target == "zip":
+            elif target in ("TypeVar", "typing.TypeVar", "typing_extensions.TypeVar"):
+                tv_exprs: List[ast.AST] = list(node.args[1:])
+                for kw in node.keywords:
+                    if kw.arg in ("bound", "default"):
+                        tv_exprs.append(kw.value)
+                if any(_expr_contains_bitor(expr) for expr in tv_exprs):
+                    self._report(
+                        node,
+                        "PEP 604 union syntax in typing.TypeVar(...) requires Python 3.10+",
+                    )
+            elif target in ("NewType", "typing.NewType", "typing_extensions.NewType"):
+                nt_typ: Optional[ast.AST] = (
+                    node.args[1] if len(node.args) >= 2 else None
+                )
+                if nt_typ is None:
+                    for kw in node.keywords:
+                        if kw.arg == "tp":
+                            nt_typ = kw.value
+                            break
+                if nt_typ is not None and _expr_contains_bitor(nt_typ):
+                    self._report(
+                        node,
+                        "PEP 604 union syntax in typing.NewType(...) requires Python 3.10+",
+                    )
+            elif target in ("zip", "builtins.zip"):
                 for kw in node.keywords:
                     if kw.arg == "strict":
                         self._report(node, "zip(..., strict=...) requires Python 3.10+")
@@ -656,6 +943,7 @@ def check_paths(
             except SyntaxError as exc:
                 syntax_errors.append(f"{rel_str}:{exc.lineno}: {exc.msg}")
                 continue
+            syntax_errors.extend(_find_py310_parenthesized_with_errors(text, rel_str))
             visitor = _Py39RuntimeVisitor(
                 rel_str, has_future_annotations=_has_future_annotations(tree)
             )

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import copy
-import difflib
 import logging
 import re
 from typing import (
@@ -52,6 +51,7 @@ from pydoppelgangerhunt._ast_compat import (
     is_match_as_node,
     is_match_mapping_node,
     is_match_star_node,
+    is_type_alias_node,
     safe_parse_ast,
 )
 from pydoppelgangerhunt.fixer._df_cache import (
@@ -496,13 +496,13 @@ def _format_call_arguments(
     param_map: Dict[str, str] = {
         p["name"].lstrip("*"): p.get("kind", "pos") for p in param_details
     }
-    rank_receivers: Optional[Sequence[str]] = (
+    rank_receivers: Sequence[str] = (
         (primary_receiver,)
         if primary_receiver is not None
         else (
             (receiver_to_omit,)
             if receiver_to_omit is not None and receiver_to_omit != "receivers"
-            else ("self",)
+            else ()
         )
     )
     sorted_inputs = sorted(
@@ -524,10 +524,7 @@ def _format_call_arguments(
         and receiver_to_omit != "receivers"
         and any(
             param_map.get(h_v.lstrip("*"), "pos") == "pos"
-            and (
-                t_v.lstrip("*") == receiver_to_omit
-                or h_v.lstrip("*") == receiver_to_omit
-            )
+            and t_v.lstrip("*") == receiver_to_omit
             for h_v, t_v in paired
         )
     )
@@ -546,7 +543,7 @@ def _format_call_arguments(
                 if clean_t in ("self", "cls", "this", "klass"):
                     continue
             elif not omitted_receiver:
-                if receiver_to_omit in (clean_t, clean_h):
+                if clean_t == receiver_to_omit:
                     omitted_receiver = True
                     continue
                 if (
@@ -973,6 +970,19 @@ class _CanonicalRenameTransformer(ast.NodeTransformer):
         return node
 
     def generic_visit(self, node: ast.AST) -> ast.AST:
+        if is_type_alias_node(node):
+            name_node = getattr(node, "name", None)
+            if isinstance(name_node, ast.Name):
+                name_node.id = self._resolve_name(name_node.id)
+            pushed_tp = self._push_type_params(node)
+            try:
+                val_node = getattr(node, "value", None)
+                if isinstance(val_node, ast.AST):
+                    setattr(node, "value", self.visit(val_node))
+            finally:
+                if pushed_tp:
+                    self._stack.pop()
+            return node
         if is_match_as_node(node) or is_match_star_node(node):
             pat_name = getattr(node, "name", None)
             if isinstance(pat_name, str):
@@ -1021,6 +1031,38 @@ def _canonical_stmts_dump(
     return ast.dump(ast.Module(body=normalized, type_ignores=[]), include_attributes=False)
 
 
+def _has_incompatible_param_kinds(
+    inputs1: Sequence[str],
+    inputs2: Sequence[str],
+    param_details1: Sequence[Dict[str, Any]],
+    param_details2: Sequence[Dict[str, Any]],
+    *,
+    positional_target_map: bool = False,
+) -> bool:
+    """Returns True when paired inputs disagree on vararg (*) or kwarg (**) parameter kind."""
+    if len(inputs1) != len(inputs2):
+        return False
+    m1 = {p["name"].lstrip("*"): str(p.get("kind") or "pos") for p in param_details1}
+    m2 = {p["name"].lstrip("*"): str(p.get("kind") or "pos") for p in param_details2}
+    use_pos = positional_target_map or set(inputs1) != set(inputs2)
+    pairs = list(zip(inputs1, inputs2)) if use_pos else [(v, v) for v in inputs1]
+    for v1, v2 in pairs:
+        c1, c2 = v1.lstrip("*"), v2.lstrip("*")
+        k1 = (
+            "kwarg"
+            if v1.startswith("**")
+            else ("vararg" if v1.startswith("*") else m1.get(c1, "pos"))
+        )
+        k2 = (
+            "kwarg"
+            if v2.startswith("**")
+            else ("vararg" if v2.startswith("*") else m2.get(c2, "pos"))
+        )
+        if (k1 in ("vararg", "kwarg") or k2 in ("vararg", "kwarg")) and k1 != k2:
+            return True
+    return False
+
+
 def _resolve_pair_input_mapping(
     u1: Dict[str, Any],
     u2: Dict[str, Any],
@@ -1031,21 +1073,19 @@ def _resolve_pair_input_mapping(
     lines2: Optional[Sequence[str]] = None,
     repo_root: Optional[str] = None,
 ) -> Optional[bool]:
-    """Resolves whether permuted common inputs map positionally, by identity, or fail closed.
+    """Resolves whether differing multi-input pairs map positionally, by identity, or fail closed.
 
     Returns:
-        ``False`` when no common input names are permuted or AST equivalence proves
-        identity mapping; ``True`` when AST equivalence proves positional mapping
-        (e.g. alpha-renamed swapped parameters ``f1(a, b)`` vs ``f2(b, a)``); or
-        ``None`` when common inputs are permuted and neither bijection can be proved
-        unambiguously.
+        ``False`` when inputs are identical or fewer than two, or when AST equivalence
+        proves identity mapping; ``True`` when AST equivalence proves positional mapping
+        (e.g. alpha-renamed parameters ``f1(a, b)`` vs ``f2(b, a)`` or ``f2(x, y)``);
+        or ``None`` when neither bijection can be proved unambiguously.
     """
     clean1 = [name.lstrip("*") for name in inputs1]
     clean2 = [name.lstrip("*") for name in inputs2]
     if len(clean1) != len(clean2):
         return False
-    common = set(clean1) & set(clean2)
-    if not any(clean1.index(name) != clean2.index(name) for name in common):
+    if len(clean1) < 2 or clean1 == clean2:
         return False
 
     raw1 = list(lines1) if lines1 is not None else _extract_unit_token_lines_with_state(u1, repo_root=repo_root).lines
@@ -1146,13 +1186,7 @@ def _prepare_synthesis_lines(
         lines1 = _strip_stmt_target_lines(lines1)
         lines2 = _strip_stmt_target_lines(lines2)
 
-    matcher = difflib.SequenceMatcher(None, lines1, lines2)
-    common_lines: List[str] = []
-    for tag, i1, i2, _, _ in matcher.get_opcodes():
-        if tag == "equal":
-            common_lines.extend(lines1[i1:i2])
-    if not common_lines or len(common_lines) < len(lines1):
-        common_lines = lines1
+    common_lines = list(lines1)
     if preserve_pragmas:
         common_lines = _attach_pragmas(common_lines, pragmas1 + pragmas2)
 
@@ -1500,6 +1534,14 @@ def _resolve_synthesis_binding(
     )
     if resolved_pos_map is None:
         return None
+    if _has_incompatible_param_kinds(
+        inputs,
+        inputs2,
+        scope1.get("param_details", ()),
+        scope2.get("param_details", ()),
+        positional_target_map=resolved_pos_map,
+    ):
+        return None
     resolved_indent = "    " if (effective_binding == "method" and not indent) else indent
     return _ResolvedSynthesisBinding(
         effective_binding=effective_binding,
@@ -1598,9 +1640,15 @@ def _normalize_synthesis_body_lines(
     ]
     prefix_stmts: List[str] = []
     if scope.get("globals"):
-        g_vars = sorted(set(scope["globals"]))
-        if not any(ln.strip().startswith("global ") for ln in lines):
-            prefix_stmts.append(f"global {', '.join(g_vars)}")
+        parsed_body_stmts = _parse_dedented_stmts("\n".join(lines))
+        existing_globals = (
+            set(_collect_scope_direct_bindings(parsed_body_stmts).globals)
+            if parsed_body_stmts
+            else set()
+        )
+        missing_globals = sorted(set(scope["globals"]) - existing_globals)
+        if missing_globals:
+            prefix_stmts.append(f"global {', '.join(missing_globals)}")
     if is_subroutine:
         for out_var in helper_outputs:
             if out_var in conditional_outs and out_var not in inputs:

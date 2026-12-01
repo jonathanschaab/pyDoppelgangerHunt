@@ -627,7 +627,12 @@ def test_async_generator_try_without_yield_not_flagged_as_hazard() -> None:
     assert has_async_generator_delegation_hazard(scope_hazard) is True
 
 def test_resolve_clone_pair_outputs_forwards_source_text_and_tree() -> None:
-    """Verifies resolve_clone_pair_outputs passes source_text and tree to is_subroutine_unit."""
+    """Verifies resolve_clone_pair_outputs forwards source_text/tree to is_subroutine_unit and uses tree-only downstream reads."""
+    from unittest import mock  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer._df_cache import (  # pylint: disable=import-outside-toplevel
+        get_active_analysis_session,
+    )
+
     src1 = (
         "def outer1():\n"
         "    x = 1\n"
@@ -640,23 +645,62 @@ def test_resolve_clone_pair_outputs_forwards_source_text_and_tree() -> None:
         "    y = 2\n"
         "    return x + y\n"
     )
-    u1 = {"file": "mod1.py", "start": 2, "end": 3}
-    u2 = {"file": "mod2.py", "start": 2, "end": 3}
+    u1 = {"file": "virtual_mod1.py", "start": 2, "end": 3}
+    u2 = {"file": "virtual_mod2.py", "start": 2, "end": 3}
     s1 = {"stores": ["x", "y"], "inputs": []}
     s2 = {"stores": ["x", "y"], "inputs": []}
     t1 = ast.parse(src1)
     t2 = ast.parse(src2)
-    res = resolve_clone_pair_outputs(
-        u1,
-        u2,
-        s1,
-        s2,
-        source_text1=src1,
-        source_text2=src2,
-        tree1=t1,
-        tree2=t2,
+    seen_calls: list[tuple[Any, Any, bool]] = []
+    from pydoppelgangerhunt.fixer._df_pairing import (  # pylint: disable=import-outside-toplevel
+        is_subroutine_unit as _real_is_sub,
     )
-    assert res is not None
+
+    def _spy_is_sub(
+        unit: Any, *, source_text: Any = None, tree: Any = None, **kwargs: Any
+    ) -> bool:
+        seen_calls.append((source_text, tree, get_active_analysis_session() is not None))
+        return _real_is_sub(unit, source_text=source_text, tree=tree, **kwargs)
+
+    with mock.patch("pydoppelgangerhunt.fixer._df_pairing.is_subroutine_unit", side_effect=_spy_is_sub):
+        res = resolve_clone_pair_outputs(
+            u1,
+            u2,
+            s1,
+            s2,
+            source_text1=src1,
+            source_text2=src2,
+            tree1=t1,
+            tree2=t2,
+        )
+    assert res == (["x", "y"], ["x", "y"])
+    assert seen_calls == [(src1, t1, True), (src2, t2, True)]
+
+    # Generator subroutine output resolution inspects downstream reads when only tree1/tree2 are provided
+    gen_src = (
+        "def gen():\n"
+        "    x = 1\n"
+        "    y = 2\n"
+        "    yield x\n"
+        "    return y\n"
+    )
+    gen_tree = ast.parse(gen_src)
+    ug1 = {"file": "missing_gen1.py", "start": 2, "end": 4, "outputs": ["x", "y"]}
+    ug2 = {"file": "missing_gen2.py", "start": 2, "end": 4, "outputs": ["x", "y"]}
+    sg = {
+        "scope_schema_version": 2,
+        "closure_strictness": "strict",
+        "definite_stores": ["x", "y"],
+        "inputs": [],
+        "outputs": ["x", "y"],
+        "conditional_outputs": [],
+        "deleted_names": [],
+        "control_flow_hazards": [],
+    }
+    gen_res = resolve_clone_generator_subroutine_outputs(
+        ug1, ug2, sg, sg, tree1=gen_tree, tree2=gen_tree
+    )
+    assert gen_res == (["y"], ["y"])
 
 def test_resolve_clone_generator_subroutine_outputs_unflagged_sliced_lines() -> None:
     """Verifies that unflagged sliced source_lines fails closed when resolving

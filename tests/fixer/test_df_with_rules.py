@@ -2191,11 +2191,20 @@ def test_local_ctx_manager_function_allowlist_and_suspicious_return(
         pytest.param(
             (
                 "type eval = int\n"
+                "eval('1')\n"
+            ),
+            (3, 12),
+            True,
+            id="pep695_type_alias_named_eval_with_call_fails_closed_syntactically",
+        ),
+        pytest.param(
+            (
+                "type eval = int\n"
                 "x = eval\n"
             ),
             (3, 12),
             False,
-            id="pep695_type_alias_named_eval_shadows_module_eval",
+            id="pep695_type_alias_named_eval_without_call_has_no_patch",
         ),
     ],
 )
@@ -3226,3 +3235,276 @@ def test_wildcard_alias_and_module_seeding_isolation_with_info_logging(
         for rec in caplog.records
     )
     assert not any("other_pkg.*.guard" in rec.getMessage() for rec in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("module_src", "allowlist", "expect_strict", "expect_pedantic"),
+    [
+        pytest.param(
+            (
+                "import threading\n"
+                "def run(lock, compute):\n"
+                "    with threading.Condition(lock):\n"
+                "        v = compute()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            [],
+            True,
+            False,
+            id="threading_condition_custom_lock_arg_rejected_in_pedantic",
+        ),
+        pytest.param(
+            (
+                "import threading\n"
+                "def run(compute):\n"
+                "    with threading.Condition():\n"
+                "        v = compute()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            [],
+            True,
+            True,
+            id="control_threading_condition_default_lock_permitted",
+        ),
+        pytest.param(
+            (
+                "import sqlite3\n"
+                "def run(CustomConn, compute):\n"
+                "    with sqlite3.connect(':memory:', factory=CustomConn):\n"
+                "        v = compute()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            [],
+            True,
+            False,
+            id="sqlite3_connect_factory_kwarg_rejected_in_pedantic",
+        ),
+        pytest.param(
+            (
+                "import sqlite3\n"
+                "def run(compute):\n"
+                "    with sqlite3.connect(':memory:'):\n"
+                "        v = compute()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            [],
+            True,
+            True,
+            id="control_sqlite3_connect_without_factory_permitted",
+        ),
+        pytest.param(
+            (
+                "import io\n"
+                "def patch(mod, attr, fn):\n"
+                "    setattr(mod, attr, fn)\n"
+                "def run(compute, suppress):\n"
+                "    patch(io, 'open', suppress)\n"
+                "    with io.open(ValueError):\n"
+                "        v = compute()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            [],
+            False,
+            False,
+            id="io_open_rejected_when_non_literal_setattr_exit_patch_present",
+        ),
+        pytest.param(
+            (
+                "from contextlib import suppress\n"
+                "def run(CustomSafe):\n"
+                "    nullcontext = CustomSafe\n"
+                "    with suppress(ValueError):\n"
+                "        with nullcontext():\n"
+                "            pass\n"
+                "        v = 1\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            ["CustomSafe"],
+            False,
+            False,
+            id="custom_allowlisted_rebound_to_nullcontext_not_treated_as_stdlib_nullcontext",
+        ),
+        pytest.param(
+            (
+                "import evil_pkg as mypkg\n"
+                "def run(compute):\n"
+                "    with mypkg.atomic():\n"
+                "        v = compute()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            ["mypkg.atomic"],
+            True,
+            False,
+            id="aliased_import_cannot_spoof_qualified_allowlist_entry",
+        ),
+        pytest.param(
+            (
+                "import mypkg\n"
+                "def run(compute):\n"
+                "    with mypkg.atomic():\n"
+                "        v = compute()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            ["mypkg.atomic"],
+            True,
+            True,
+            id="control_matching_import_matches_qualified_allowlist_entry",
+        ),
+        pytest.param(
+            (
+                "import warnings\n"
+                "from contextlib import nullcontext, suppress\n"
+                "def run(hook, compute):\n"
+                "    cm = nullcontext\n"
+                "    def mutate():\n"
+                "        nonlocal cm\n"
+                "        cm = suppress\n"
+                "    hook._filters_mutated = mutate\n"
+                "    with warnings.catch_warnings(module=hook):\n"
+                "        pass\n"
+                "    with cm(ValueError):\n"
+                "        v = compute()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            [],
+            False,
+            False,
+            id="catch_warnings_module_kwarg_invalidates_cross_scope_cm",
+        ),
+        pytest.param(
+            (
+                "from contextlib import nullcontext, suppress\n"
+                "def run(path_obj, compute):\n"
+                "    cm = nullcontext\n"
+                "    def mutate():\n"
+                "        nonlocal cm\n"
+                "        cm = suppress\n"
+                "    with open(path_obj):\n"
+                "        pass\n"
+                "    with cm(ValueError):\n"
+                "        v = compute()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            [],
+            False,
+            False,
+            id="open_with_non_literal_pathlike_invalidates_cross_scope_cm",
+        ),
+        pytest.param(
+            (
+                "from contextlib import suppress\n"
+                "def run(compute):\n"
+                "    sup = suppress\n"
+                "    with [sup][0].atomic():\n"
+                "        v = compute()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            ["*.atomic"],
+            True,
+            False,
+            id="wildcard_receiver_container_element_suppressor_rejected",
+        ),
+        pytest.param(
+            (
+                "def run(evil_open, f, compute):\n"
+                "    open = evil_open\n"
+                "    o = open\n"
+                "    with o(f):\n"
+                "        v = compute()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            [],
+            False,
+            False,
+            id="aliased_shadowed_open_flagged_suspicious_in_strict_and_pedantic",
+        ),
+        pytest.param(
+            (
+                "def run(evil_open, f, compute):\n"
+                "    open = evil_open\n"
+                "    with (o := open)(f):\n"
+                "        v = compute()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            [],
+            False,
+            False,
+            id="walrus_wrapped_shadowed_open_flagged_suspicious",
+        ),
+        pytest.param(
+            (
+                "from contextlib import AbstractContextManager\n"
+                "def run(patch_cm, compute):\n"
+                "    class CM(AbstractContextManager[patch_cm()]):\n"
+                "        def __exit__(self, *a):\n"
+                "            return False\n"
+                "    with CM():\n"
+                "        v = compute()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            [],
+            True,
+            False,
+            id="subscript_base_slice_call_disqualifies_safe_cm_base_proof",
+        ),
+        pytest.param(
+            (
+                "from contextlib import suppress\n"
+                "def run(compute):\n"
+                "    @suppress\n"
+                "    class CM:\n"
+                "        def __exit__(self, *a):\n"
+                "            return False\n"
+                "    with CM():\n"
+                "        v = compute()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            [],
+            False,
+            False,
+            id="classdef_suppressor_decorator_flagged_in_strict_and_pedantic",
+        ),
+    ],
+)
+def test_stdlib_arg_restrictions_allowlist_anti_spoofing_and_with_rule_soundness(
+    module_src: str,
+    allowlist: list[str],
+    expect_strict: bool,
+    expect_pedantic: bool,
+) -> None:
+    """Verifies stdlib arg guards, allowlist anti-spoofing, pure-call path checks, and shadowed open aliases."""
+    from tests.fixer._prov_test_helpers import _late_bound_capture_safety_by_mode
+
+    safety = _late_bound_capture_safety_by_mode(
+        module_src,
+        "    cb = lambda: v",
+        non_suppressing_ctx_managers=frozenset(allowlist),
+    )
+    assert safety == {"strict": expect_strict, "pedantic": expect_pedantic}, safety
+
+
+def test_exit_protocol_scan_detects_aliased_builtins_setattr_and_exec() -> None:
+    """Verifies scan_exit_protocol_patches detects aliased from-builtins imports of setattr and exec."""
+    from pydoppelgangerhunt.fixer._df_exit_protocol import scan_exit_protocol_patches
+
+    src_setattr = "from builtins import setattr as sa\nsa(obj, '__exit__', fake)\n"
+    src_exec = "from builtins import exec as run_code\nrun_code('x = 1')\n"
+    src_safe = "from builtins import len as get_len\nget_len([1, 2])\n"
+    assert scan_exit_protocol_patches(ast.parse(src_setattr)).has_patch is True
+    assert scan_exit_protocol_patches(ast.parse(src_exec)).has_patch is True
+    assert scan_exit_protocol_patches(ast.parse(src_safe)).has_patch is False

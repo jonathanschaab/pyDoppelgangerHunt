@@ -386,3 +386,234 @@ def test_block_unconditionally_terminates_rejects_conditional_loop_jump_before_r
         )
         is True
     )
+
+
+def test_shallow_exits_loop_orelse_break_targets_enclosing_loop() -> None:
+    """Verifies break/continue in inner loop orelse targets the enclosing loop rather than the inner loop."""
+    from pydoppelgangerhunt.fixer._df_block_flow import (  # pylint: disable=import-outside-toplevel,protected-access
+        _analyze_block_assignment,
+    )
+    from pydoppelgangerhunt.fixer._df_cfg import (  # pylint: disable=import-outside-toplevel,protected-access
+        _scan_stmts_shallow_exits,
+    )
+
+    inner_orelse_brk = ast.parse("for _ in ():\n    pass\nelse:\n    break\n").body
+    exits = _scan_stmts_shallow_exits(inner_orelse_brk)
+    assert exits.has_break is True
+
+    outer_loop = ast.parse(
+        "for _ in items:\n"
+        "    try:\n"
+        "        pass\n"
+        "    finally:\n"
+        "        for _ in ():\n"
+        "            pass\n"
+        "        else:\n"
+        "            break\n"
+        "else:\n"
+        "    x = 1\n"
+    ).body
+    definite, conditional = _analyze_block_assignment(outer_loop)
+    assert "x" not in definite
+    assert "x" in conditional
+
+
+def test_try_finally_abrupt_jump_and_class_body_nonlocal_and_match_partial_binds() -> None:
+    """Verifies abrupt try/finally jumps, ClassDef body nonlocal deletions, and refutable match partial binds."""
+    from pydoppelgangerhunt.fixer._df_block_flow import (  # pylint: disable=import-outside-toplevel,protected-access
+        _analyze_block_assignment,
+        _analyze_block_assignment_impl,
+    )
+
+    # 1. Normal-entry finally termination must not suppress abrupt break propagation
+    abrupt_loop = ast.parse(
+        "from contextlib import suppress\n"
+        "for _ in items:\n"
+        "    try:\n"
+        "        if cond:\n"
+        "            break\n"
+        "        x = 1\n"
+        "    finally:\n"
+        "        with suppress(UnboundLocalError):\n"
+        "            _ = x\n"
+        "            return 0\n"
+        "else:\n"
+        "    res = 42\n"
+    ).body
+    def_abrupt, cond_abrupt = _analyze_block_assignment(abrupt_loop)
+    assert "res" not in def_abrupt
+    assert "res" in cond_abrupt
+
+    # 2. Abrupt-only deletion inside finally propagates into live_in_deleted
+    abrupt_del_stmts = ast.parse(
+        "from contextlib import suppress\n"
+        "try:\n"
+        "    if flag:\n"
+        "        raise ValueError()\n"
+        "    x = 1\n"
+        "finally:\n"
+        "    with suppress(UnboundLocalError):\n"
+        "        _ = x\n"
+        "        return 0\n"
+        "    del y\n"
+    ).body
+    live_del: set[str] = set()
+    _analyze_block_assignment_impl(abrupt_del_stmts, live_in_deleted=live_del)
+    assert "y" in live_del
+
+    # 3. ClassDef body executes immediately and propagates nonlocal deletions
+    cls_del_fn = ast.parse(
+        "def outer():\n"
+        "    x = 1\n"
+        "    class C:\n"
+        "        nonlocal x\n"
+        "        del x\n"
+        "    yield 1\n"
+    ).body[0]
+    assert isinstance(cls_del_fn, ast.FunctionDef)
+    cls_may_del: set[str] = set()
+    cls_res = _analyze_block_assignment_impl(cls_del_fn.body, may_deleted=cls_may_del)
+    assert "x" not in cls_res.definite
+    assert "x" in cls_may_del
+
+    # 4. Guardless refutable match case records partial pattern captures as conditional
+    if sys.version_info >= (3, 10):
+        match_stmts = ast.parse(
+            "match seq:\n"
+            "    case [x, 99]:\n"
+            "        return 0\n"
+        ).body
+        m_def, m_cond = _analyze_block_assignment(match_stmts)
+        assert "x" not in m_def
+        assert "x" in m_cond
+
+
+def test_downstream_visitors_hazards_and_scope_ctx_soundness() -> None:
+    """Verifies callable header units, AugAssign/with closures, live-in call chains, dynamic reads, class with/walrus, and Dict receivers."""
+    from pydoppelgangerhunt.fixer._df_hazards import (  # pylint: disable=import-outside-toplevel,protected-access
+        _enclosing_try_reads_outputs,
+        collect_downstream_read_names,
+    )
+    from pydoppelgangerhunt.fixer._df_scope_ctx import (  # pylint: disable=import-outside-toplevel,protected-access
+        _collect_target_names,
+    )
+    from pydoppelgangerhunt.fixer._df_visitors import (  # pylint: disable=import-outside-toplevel,protected-access
+        _extract_nested_scope_free_reads,
+        _extract_unit_live_in_names,
+    )
+
+    # 1. Whole callable unit with annotations/defaults does not misresolve to outer scope
+    whole_fn_src = (
+        "def outer():\n"
+        "    def inner(a: int = 1) -> int:\n"
+        "        return a + 1\n"
+        "    return inner()\n"
+    )
+    assert (
+        collect_downstream_read_names(
+            whole_fn_src,
+            {"start": 2, "end": 3, "kind": "function"},
+            candidates={"inner"},
+        )
+        == set()
+    )
+    # Distinct cache entry for kind="statement" on identical span returns {"inner"}
+    assert (
+        collect_downstream_read_names(
+            whole_fn_src,
+            {"start": 2, "end": 3, "kind": "statement"},
+            candidates={"inner"},
+        )
+        == {"inner"}
+    )
+
+    # 2. Decorator unit sees downstream reads in def defaults
+    dec_src = (
+        "def outer():\n"
+        "    @dec(x := compute())\n"
+        "    def inner(a=x):\n"
+        "        return a\n"
+    )
+    assert (
+        collect_downstream_read_names(
+            dec_src,
+            {"start": 2, "end": 2, "start_col": 9, "end_col": 23, "kind": "complex_expr"},
+            candidates={"x"},
+        )
+        == {"x"}
+    )
+
+    # 3. AugAssign in finally and pre-unit closure in enclosing with header are detected
+    aug_fn = ast.parse(
+        "def f():\n"
+        "    try:\n"
+        "        x = 1\n"
+        "        yield x\n"
+        "    finally:\n"
+        "        x += 10\n"
+    ).body[0]
+    assert _enclosing_try_reads_outputs(aug_fn, 3, 4, {"x"}) is True
+
+    with_closure_fn = ast.parse(
+        "def f():\n"
+        "    with make_cm(lambda: x):\n"
+        "        x = 1\n"
+        "        yield x\n"
+    ).body[0]
+    assert _enclosing_try_reads_outputs(with_closure_fn, 3, 4, {"x"}) is True
+
+    # 4. _UnitLiveInVisitor preserves multi-hop deferred call chains when candidates is provided
+    chain_fn = ast.parse(
+        "def outer():\n"
+        "    def b():\n"
+        "        return x\n"
+        "    def a():\n"
+        "        return b()\n"
+        "    a()\n"
+        "    x = 1\n"
+    ).body[0]
+    assert _extract_unit_live_in_names(chain_fn, 2, 7, candidates={"x"}) == {"x"}
+
+    # 5. Aliased dynamic read builtins and module-scope nested globals() fail closed
+    alias_src = (
+        "def f():\n"
+        "    fn = locals\n"
+        "    x = 1\n"
+        "    return fn()\n"
+    )
+    assert collect_downstream_read_names(alias_src, {"start": 3, "end": 3}, candidates={"x"}) == {"x"}
+
+    mod_dyn_src = (
+        "x = 1\n"
+        "def reader():\n"
+        "    return globals()['x']\n"
+    )
+    assert collect_downstream_read_names(mod_dyn_src, {"start": 1, "end": 1}, candidates={"x"}) == {"x"}
+
+    # 6. _ClassScopeVisitor.visit_With drops attributes deleted inside suppressing with
+    cls_with = ast.parse(
+        "class C:\n"
+        "    x = 1\n"
+        "    with suppress(Exception):\n"
+        "        del x\n"
+        "        risky()\n"
+        "        x = 30\n"
+        "    y = x\n"
+    ).body[0]
+    assert isinstance(cls_with, ast.ClassDef)
+    assert "x" in _extract_nested_scope_free_reads(cls_with)
+
+    # 7. Nested def/class/lambda header walrus binds in enclosing function/class scope
+    fn_hdr_walrus = ast.parse(
+        "def outer():\n"
+        "    def sub(a=(w := 1)):\n"
+        "        return w + a\n"
+        "    return sub()\n"
+    ).body[0]
+    assert isinstance(fn_hdr_walrus, ast.FunctionDef)
+    assert "w" not in _extract_nested_scope_free_reads(fn_hdr_walrus)
+
+    # 8. _collect_target_names receiver mode extracts Dict values
+    dict_call = ast.parse('{"cbs": lst}["cbs"].append(cb)').body[0]
+    assert isinstance(dict_call, ast.Expr) and isinstance(dict_call.value, ast.Call)
+    assert "lst" in _collect_target_names(dict_call.value.func, mode="receiver")

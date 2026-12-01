@@ -484,3 +484,61 @@ def test_complete_linkage_does_not_merge_absent_edges_at_zero_floor() -> None:
         min_similarity_floor=0.0,
     )
     assert all(fam["member_count"] <= 2 for fam in families)
+
+
+def test_clustering_nan_validation_self_pair_floor_cell_sort_and_unit_key_cols() -> None:
+    """Verifies finite parameter validation, deduped default floor, #cell_N sorting, and column keys."""
+    from pydoppelgangerhunt.clustering import (  # pylint: disable=import-outside-toplevel
+        cluster_clone_families,
+        unit_key,
+    )
+
+    u1 = {"file": "a.py", "start": 1, "end": 5, "name": "f1"}
+    u2 = {"file": "b.py", "start": 1, "end": 5, "name": "f2"}
+    u3 = {"file": "c.py", "start": 1, "end": 5, "name": "f3"}
+
+    with pytest.raises(ValueError):
+        cluster_clone_families([(0.9, u1, u2)], linkage="complete", min_similarity_floor=float("nan"))
+    with pytest.raises(ValueError):
+        cluster_clone_families([(0.9, u1, u2)], linkage="complete", linkage_tolerance=float("nan"))
+
+    # Ignored self-pair with low similarity must not pull down default floor for valid edges
+    fams_floor = cluster_clone_families(
+        [(0.1, u1, u1), (0.95, u1, u2), (0.80, u2, u3)],
+        linkage="average",
+    )
+    assert len(fams_floor) == 1
+    assert fams_floor[0]["member_count"] == 2
+
+    # Notebook #cell_N anchors are preserved in family sort tie-breaking
+    nb_a1 = {"file": "nb.ipynb#cell_1", "start": 1, "end": 5, "name": "f"}
+    nb_a2 = {"file": "nb.ipynb#cell_2", "start": 1, "end": 5, "name": "f"}
+    nb_b1 = {"file": "nb.ipynb#cell_3", "start": 1, "end": 5, "name": "f"}
+    nb_b2 = {"file": "nb.ipynb#cell_4", "start": 1, "end": 5, "name": "f"}
+    fams_nb = cluster_clone_families([(0.9, nb_b1, nb_b2), (0.9, nb_a1, nb_a2)])
+    assert fams_nb[0]["members"][0]["file"] == "nb.ipynb#cell_1"
+    assert fams_nb[1]["members"][0]["file"] == "nb.ipynb#cell_3"
+
+    # unit_key includes column bounds on any unit kind when present
+    s1 = {"file": "m.py", "start": 1, "end": 1, "start_col": 0, "end_col": 5, "kind": "statement", "name": "s"}
+    s2 = {"file": "m.py", "start": 1, "end": 1, "start_col": 7, "end_col": 12, "kind": "statement", "name": "s"}
+    assert unit_key(s1) != unit_key(s2)
+
+
+def test_metrics_canonicalizes_notebook_cell_aliases_in_dloc(tmp_path: Path) -> None:
+    """Verifies compute_repository_dry_stats deduplicates #cell1 and #cell_1 aliases in DLOC."""
+    nb = tmp_path / "work.ipynb"
+    nb.write_text(
+        json.dumps(
+            {
+                "cells": [
+                    {"cell_type": "code", "source": ["a = 1\n", "b = 2\n", "c = 3\n"]},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    u_a = {"file": "work.ipynb#cell1", "start": 1, "end": 3, "name": "c1"}
+    u_b = {"file": "work.ipynb#cell_1", "start": 1, "end": 3, "name": "c1"}
+    stats = compute_repository_dry_stats(tmp_path, [(1.0, u_a, u_b)], include_notebooks=True)
+    assert stats["dloc"] == 3

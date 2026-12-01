@@ -335,6 +335,38 @@ def _check_column_bounds_relationship(
     return True, strictly_smaller
 
 
+_NON_MERGEABLE_UNIT_KINDS = frozenset(
+    {"complex_expr", "comprehension", "class", "data_table"}
+)
+_NON_MERGEABLE_NAME_PREFIXES = ("expr:", "comp:", "class:", "data_table:")
+
+
+def _merge_owner_prefix(unit: Dict[str, Any]) -> Optional[str]:
+    """Returns the full enclosing owner prefix for adjacent clone merging, or None if non-mergeable."""
+    kind = str(unit.get("kind") or "")
+    name = str(unit.get("name") or "")
+    if (
+        not name
+        or kind in _NON_MERGEABLE_UNIT_KINDS
+        or name.startswith(_NON_MERGEABLE_NAME_PREFIXES)
+    ):
+        return None
+    if ":" in name:
+        return name.rsplit(":", 1)[0]
+    return name
+
+
+def _merge_overlapping_sequence(
+    first_seq: List[Any], second_seq: List[Any]
+) -> Tuple[List[Any], int]:
+    """Concatenates two ordered sequences from overlapping spans without duplicating suffix-prefix overlap."""
+    max_ov = min(len(first_seq), len(second_seq))
+    for ov in range(max_ov, 0, -1):
+        if first_seq[-ov:] == second_seq[:ov]:
+            return first_seq + second_seq[ov:], ov
+    return first_seq + second_seq, 0
+
+
 def _merge_unit_into(
     target_unit: Dict[str, Any],
     donor_unit: Dict[str, Any],
@@ -345,6 +377,50 @@ def _merge_unit_into(
     fn_prefix: str,
 ) -> None:
     """Merges donor unit boundaries, tokens, shingles, vectors, and hashes into target_unit in place."""
+    if (target_start, -target_end) <= (donor_start, -donor_end):
+        first_u, first_s, first_e = target_unit, target_start, target_end
+        second_u, second_s, second_e = donor_unit, donor_start, donor_end
+    else:
+        first_u, first_s, first_e = donor_unit, donor_start, donor_end
+        second_u, second_s, second_e = target_unit, target_start, target_end
+
+    first_tokens = list(first_u.get("tokens") or [])
+    second_tokens = list(second_u.get("tokens") or [])
+    first_calls = list(first_u.get("calls") or [])
+    second_calls = list(second_u.get("calls") or [])
+    v_a = first_u.get("vector") or {}
+    v_b = second_u.get("vector") or {}
+
+    contains_second = first_s <= second_s and second_e <= first_e
+    spans_overlap = second_s <= first_e
+
+    if contains_second:
+        merged_tokens = first_tokens if first_tokens else second_tokens
+        merged_calls = first_calls if first_calls else second_calls
+        merged_vec = dict(v_a) if v_a else dict(v_b)
+    elif spans_overlap:
+        merged_tokens, tok_ov = _merge_overlapping_sequence(first_tokens, second_tokens)
+        merged_calls, _ = _merge_overlapping_sequence(first_calls, second_calls)
+        if tok_ov > 0 and v_a and v_b:
+            ov_counts: Dict[Any, int] = {}
+            for tok in first_tokens[-tok_ov:]:
+                ov_counts[tok] = ov_counts.get(tok, 0) + 1
+            merged_vec = {}
+            for k in set(v_a).union(v_b):
+                val = v_a.get(k, 0) + v_b.get(k, 0) - ov_counts.get(k, 0)
+                if val > 0:
+                    merged_vec[k] = val
+        elif v_a and v_b:
+            merged_vec = {
+                k: max(v_a.get(k, 0), v_b.get(k, 0)) for k in set(v_a).union(v_b)
+            }
+        else:
+            merged_vec = dict(v_a) if v_a else dict(v_b)
+    else:
+        merged_tokens = first_tokens + second_tokens
+        merged_calls = first_calls + second_calls
+        merged_vec = {k: v_a.get(k, 0) + v_b.get(k, 0) for k in set(v_a).union(v_b)}
+
     _update_merged_unit_columns(
         target_unit, donor_unit, target_start, target_end, donor_start, donor_end
     )
@@ -354,31 +430,25 @@ def _merge_unit_into(
     target_unit["shingles"] = set(target_unit.get("shingles") or set()).union(
         donor_unit.get("shingles") or set()
     )
-    target_unit["tokens"] = list(target_unit.get("tokens") or []) + list(
-        donor_unit.get("tokens") or []
-    )
+    target_unit["tokens"] = merged_tokens
     target_unit["token_count"] = (
-        len(target_unit["tokens"])
-        if target_unit["tokens"]
+        len(merged_tokens)
+        if merged_tokens
         else max(
             int(target_unit.get("token_count") or 0),
             int(donor_unit.get("token_count") or 0),
         )
     )
-    if target_unit["tokens"]:
+    if merged_tokens:
         target_unit["structural_hash"] = hashlib.sha256(
-            " ".join(target_unit["tokens"]).encode("utf-8")
+            " ".join(merged_tokens).encode("utf-8")
         ).hexdigest()[:16]
     else:
         target_unit.pop("structural_hash", None)
     if "calls" in target_unit or "calls" in donor_unit:
-        target_unit["calls"] = list(target_unit.get("calls") or []) + list(
-            donor_unit.get("calls") or []
-        )
+        target_unit["calls"] = merged_calls
     target_unit["name"] = f"{fn_prefix}:merged_{target_unit['start']}-{target_unit['end']}"
-    v_a = target_unit.get("vector", {})
-    v_b = donor_unit.get("vector", {})
-    target_unit["vector"] = {k: v_a.get(k, 0) + v_b.get(k, 0) for k in set(v_a).union(v_b)}
+    target_unit["vector"] = merged_vec
 
 
 def _spans_overlap_2d(
@@ -401,23 +471,6 @@ def _spans_overlap_2d(
     if u2_end == u1_start and u2_ec is not None and u1_sc is not None and u2_ec <= u1_sc:
         return False
     return True
-
-
-def _span_contains_2d(
-    p_start: int,
-    p_end: int,
-    p_unit: Dict[str, Any],
-    c_start: int,
-    c_end: int,
-    c_unit: Dict[str, Any],
-) -> bool:
-    """Returns True when p_unit encloses c_unit in (line, col) coordinates."""
-    if not (p_start <= c_start and c_end <= p_end):
-        return False
-    enclosed, _ = _check_column_bounds_relationship(
-        p_start, p_end, c_start, c_end, p_unit, c_unit
-    )
-    return enclosed
 
 
 def merge_adjacent_clones(
@@ -473,11 +526,16 @@ def merge_adjacent_clones(
                 if f1_curr != f1_b or f2_curr != f2_b:
                     continue
 
-                fn1_a = str(current_u1.get("name") or "").split(":", maxsplit=1)[0]
-                fn1_b = str(u1_b.get("name") or "").split(":", maxsplit=1)[0]
-                fn2_a = str(current_u2.get("name") or "").split(":", maxsplit=1)[0]
-                fn2_b = str(u2_b.get("name") or "").split(":", maxsplit=1)[0]
-                if fn1_a != fn1_b or fn2_a != fn2_b:
+                fn1_a = _merge_owner_prefix(current_u1)
+                fn1_b = _merge_owner_prefix(u1_b)
+                fn2_a = _merge_owner_prefix(current_u2)
+                fn2_b = _merge_owner_prefix(u2_b)
+                if (
+                    fn1_a is None
+                    or fn2_a is None
+                    or fn1_a != fn1_b
+                    or fn2_a != fn2_b
+                ):
                     continue
 
                 u1_b_start, u1_b_end = resolve_unit_line_bounds(u1_b)
@@ -496,6 +554,42 @@ def merge_adjacent_clones(
                 if not (adj1 and adj2):
                     continue
 
+                if f1_curr == f2_curr and not _spans_overlap_2d(
+                    curr_u1_start,
+                    curr_u1_end,
+                    current_u1,
+                    curr_u2_start,
+                    curr_u2_end,
+                    current_u2,
+                ):
+                    cand_u1 = dict(current_u1)
+                    cand_u2 = dict(current_u2)
+                    _update_merged_unit_columns(
+                        cand_u1,
+                        u1_b,
+                        curr_u1_start,
+                        curr_u1_end,
+                        u1_b_start,
+                        u1_b_end,
+                    )
+                    _update_merged_unit_columns(
+                        cand_u2,
+                        u2_b,
+                        curr_u2_start,
+                        curr_u2_end,
+                        u2_b_start,
+                        u2_b_end,
+                    )
+                    if _spans_overlap_2d(
+                        min(curr_u1_start, u1_b_start),
+                        max(curr_u1_end, u1_b_end),
+                        cand_u1,
+                        min(curr_u2_start, u2_b_start),
+                        max(curr_u2_end, u2_b_end),
+                        cand_u2,
+                    ):
+                        continue
+
                 _merge_unit_into(
                     current_u1, u1_b, curr_u1_start, curr_u1_end, u1_b_start, u1_b_end, fn1_a
                 )
@@ -507,16 +601,17 @@ def merge_adjacent_clones(
                 changed = True
                 merged_with_any = True
 
-            combined_sim = compute_pair_similarity(
-                current_u1,
-                current_u2,
-                bag_of_tokens=bag_of_tokens,
-                tfidf=tfidf,
-                gapped_tolerance=gapped_tolerance,
-                call_sequences=call_sequences,
-                idf_weights=idf_weights,
-            )
-            if not merged_with_any:
+            if merged_with_any:
+                combined_sim = compute_pair_similarity(
+                    current_u1,
+                    current_u2,
+                    bag_of_tokens=bag_of_tokens,
+                    tfidf=tfidf,
+                    gapped_tolerance=gapped_tolerance,
+                    call_sequences=call_sequences,
+                    idf_weights=idf_weights,
+                )
+            else:
                 combined_sim = sim_a
             new_clones.append((combined_sim, current_u1, current_u2))
 
@@ -833,7 +928,8 @@ def _find_calibration_mode_mismatch(
 
     if min_corpus_size is not None:
         scan_mcs = _safe_min_corpus(min_corpus_size, filter_stop_shingles)
-        calib_mcs = _safe_min_corpus(calib.get("min_corpus_size"), filter_stop_shingles)
+        calib_filter_stops = _safe_bool(calib.get("filter_stop_shingles", False))
+        calib_mcs = _safe_min_corpus(calib.get("min_corpus_size"), calib_filter_stops)
         if scan_mcs != calib_mcs:
             return f"min_corpus_size (calibrated: {calib_mcs}, scan: {scan_mcs})"
 
@@ -1179,7 +1275,7 @@ def _collect_candidate_pairs_from_index(
         if calib_freqs_map is not None:
             raw_global = _lookup_calib_freq(calib_freqs_map, sh)
             df_global = 0
-            if raw_global is not None:
+            if raw_global is not None and not isinstance(raw_global, bool):
                 try:
                     val = int(raw_global)
                     if calib_units > 0 and val > 0:
@@ -1299,12 +1395,13 @@ def _compute_scan_idf_weights(
         valid_calib_df = 0
         if calib_units_tfidf > 0 and calib_freqs:
             calib_df = _lookup_calib_freq(calib_freqs, k)
-            try:
-                parsed_calib = int(calib_df or 0)
-                if parsed_calib > 0:
-                    valid_calib_df = min(calib_units_tfidf, parsed_calib)
-            except (ValueError, TypeError, OverflowError):
-                valid_calib_df = 0
+            if calib_df is not None and not isinstance(calib_df, bool):
+                try:
+                    parsed_calib = int(calib_df)
+                    if parsed_calib > 0:
+                        valid_calib_df = min(calib_units_tfidf, parsed_calib)
+                except (ValueError, TypeError, OverflowError):
+                    valid_calib_df = 0
         combined_df = max(df, valid_calib_df)
         try:
             weight = math.log((1.0 + corpus_size) / (1.0 + combined_df)) + 1.0
@@ -1351,7 +1448,7 @@ def _score_and_filter_candidate_pairs(
     units: Sequence[Dict[str, Any]],
     candidate_pairs: Set[Tuple[int, int]],
     *,
-    target_dir: Union[str, Path],
+    target_dir: Union[str, os.PathLike[str]],
     effective_repo_root: Path,
     exemptions: Optional[List[Tuple[str, str]]],
     audit_tests: bool,
@@ -1366,13 +1463,10 @@ def _score_and_filter_candidate_pairs(
     normalized_exemptions, basename_exemptions = _build_exemption_sets(
         exemptions, effective_repo_root
     )
-    target_norm = canonical_path_key(str(target_dir), strip_anchor=True).rstrip("/")
+    target_norm = canonical_path_key(
+        coerce_unit_file_str(target_dir), strip_anchor=True
+    ).rstrip("/")
     target_pfx = f"{target_norm}/" if target_norm and target_norm != "." else ""
-    target_prefixes = (
-        (target_pfx, "src/", "pydoppelgangerhunt/")
-        if target_pfx
-        else ("src/", "pydoppelgangerhunt/")
-    )
 
     clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]] = []
     # Sort (i, j) pairs explicitly for deterministic cross-platform ordering.
@@ -1386,16 +1480,9 @@ def _score_and_filter_candidate_pairs(
         f1 = _normalize_matcher_file(u1.get("file"))
         f2 = _normalize_matcher_file(u2.get("file"))
         if f1 == f2:
-            fn1 = u1["name"].split(":")[0]
-            fn2 = u2["name"].split(":")[0]
             u1_s, u1_e = resolve_unit_line_bounds(u1)
             u2_s, u2_e = resolve_unit_line_bounds(u2)
-            if fn1 == fn2:
-                if _spans_overlap_2d(u1_s, u1_e, u1, u2_s, u2_e, u2):
-                    continue
-            elif _span_contains_2d(u1_s, u1_e, u1, u2_s, u2_e, u2) or _span_contains_2d(
-                u2_s, u2_e, u2, u1_s, u1_e, u1
-            ):
+            if _spans_overlap_2d(u1_s, u1_e, u1, u2_s, u2_e, u2):
                 continue
 
         t_count1 = u1["token_count"]
@@ -1416,12 +1503,8 @@ def _score_and_filter_candidate_pairs(
                     if (min(s1_len, s2_len) / max(s1_len, s2_len)) < threshold:
                         continue
 
-        f1_pkg, f2_pkg = f1, f2
-        for pfx in target_prefixes:
-            if pfx and f1_pkg.startswith(pfx):
-                f1_pkg = f1_pkg[len(pfx):]
-            if pfx and f2_pkg.startswith(pfx):
-                f2_pkg = f2_pkg[len(pfx):]
+        f1_pkg = f1[len(target_pfx) :] if target_pfx and f1.startswith(target_pfx) else f1
+        f2_pkg = f2[len(target_pfx) :] if target_pfx and f2.startswith(target_pfx) else f2
 
         if (
             _sorted_pair(f"{f1}:{u1['name']}", f"{f2}:{u2['name']}") in normalized_exemptions

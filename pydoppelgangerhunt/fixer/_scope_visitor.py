@@ -133,6 +133,7 @@ class _ScopeVisitor(ast.NodeVisitor):
         source_lines: Optional[Sequence[str]] = None,
         is_subroutine: bool = False,
         receiver_names: Optional[Sequence[str]] = None,
+        is_closure: bool = False,
     ) -> None:
         self.loads: List[str] = []
         self.stores: List[str] = []
@@ -173,6 +174,7 @@ class _ScopeVisitor(ast.NodeVisitor):
         self.yield_expr_names: List[YieldExprEntry] = []
         self.is_async: bool = False
         self.is_subroutine: bool = is_subroutine
+        self.is_closure: bool = is_closure
         self._has_processed_top_func: bool = False
         self.source_lines: Optional[List[str]] = list(source_lines) if source_lines is not None else None
         self.receiver_names: Tuple[str, ...] = (
@@ -381,6 +383,23 @@ class _ScopeVisitor(ast.NodeVisitor):
                     ):
                         self.type_param_free_vars.append(name)
             self._process_args(node)
+            header_exprs: List[ast.expr] = [
+                *node.decorator_list,
+                *node.args.defaults,
+                *(d for d in node.args.kw_defaults if d is not None),
+            ]
+            if self.is_closure:
+                for hdr_expr in header_exprs:
+                    self.visit(hdr_expr)
+            elif header_exprs and not self.has_mangled_names and self.class_depth == 0:
+                for hdr_expr in header_exprs:
+                    for sub in ast.walk(hdr_expr):
+                        if isinstance(sub, ast.Name):
+                            self._check_mangled_ident(sub.id)
+                        elif isinstance(sub, ast.Attribute):
+                            self._check_mangled_ident(sub.attr)
+                        elif isinstance(sub, ast.keyword):
+                            self._check_mangled_ident(sub.arg)
         else:
             for dec in node.decorator_list:
                 self.visit(dec)
@@ -567,6 +586,7 @@ class _ScopeVisitor(ast.NodeVisitor):
                 and node.func.id == "super"
                 and "super" not in self.stores
                 and "super" not in self.params
+                and not self._is_inner_bound("super")
             ) or (
                 isinstance(node.func, ast.Attribute)
                 and node.func.attr == "super"
@@ -713,8 +733,14 @@ class _ScopeVisitor(ast.NodeVisitor):
                 self._record_store_name(node.target.id)
             else:
                 self.visit(node.target)
-        elif not isinstance(node.target, ast.Name):
-            self.visit(node.target)
+        elif isinstance(node.target, ast.Attribute):
+            # PEP 526 evaluates the attribute receiver at runtime without STORE_ATTR.
+            self._check_mangled_ident(node.target.attr)
+            self.visit(node.target.value)
+        elif isinstance(node.target, ast.Subscript):
+            # PEP 526 evaluates the container and slice at runtime without STORE_SUBSCR.
+            self.visit(node.target.value)
+            self.visit(node.target.slice)
 
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
         self.visit(node.value)

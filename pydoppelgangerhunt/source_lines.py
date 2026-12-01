@@ -677,6 +677,29 @@ def detect_line_ending(*sources: Union[Optional[str], Iterable[Optional[str]]]) 
     return "\r"
 
 
+def _is_symlink_or_junction(path: Path) -> bool:
+    """Returns True when path is a symbolic link or (on Windows) an NTFS directory junction."""
+    if path.is_symlink():
+        return True
+    if sys.platform == "win32":
+        is_junc = getattr(path, "is_junction", None)
+        if callable(is_junc):
+            try:
+                if bool(is_junc()):
+                    return True
+            except OSError:
+                return False
+        else:
+            try:
+                st = os.lstat(path)
+                # IO_REPARSE_TAG_MOUNT_POINT (0xA0000003) marks NTFS junctions.
+                if getattr(st, "st_reparse_tag", 0) == 0xA0000003:
+                    return True
+            except OSError:
+                return False
+    return False
+
+
 def resolve_safe_unit_file_path(
     unit: Dict[str, Any],
     repo_root: Optional[str] = None,
@@ -684,6 +707,8 @@ def resolve_safe_unit_file_path(
 ) -> Optional[Path]:
     """Safely resolves and validates a unit's file path on disk within repo_root or CWD."""
     raw_file = unit_file_str(unit)
+    if not raw_file or "\x00" in raw_file:
+        return None
     f_raw = normalize_path_string(raw_file, strip_anchor=True)
     if not f_raw:
         return None
@@ -695,27 +720,29 @@ def resolve_safe_unit_file_path(
     if file_path.suffix.lower() not in norm_suffixes:
         return None
 
-    if repo_root:
-        effective_root = Path(repo_root).resolve()
-        if effective_root.is_file():
-            effective_root = effective_root.parent
-        target_root = effective_root
-        if not file_path.is_absolute():
-            file_path = effective_root / file_path
-    else:
-        target_root = Path.cwd().resolve()
-        if not file_path.is_absolute():
-            file_path = target_root / file_path
-
     try:
+        if repo_root:
+            if "\x00" in str(repo_root):
+                return None
+            effective_root = Path(repo_root).resolve()
+            if effective_root.is_file():
+                effective_root = effective_root.parent
+            target_root = effective_root
+            if not file_path.is_absolute():
+                file_path = effective_root / file_path
+        else:
+            target_root = Path.cwd().resolve()
+            if not file_path.is_absolute():
+                file_path = target_root / file_path
+
         # Check that neither the file itself nor any unresolved parent directory below
-        # target_root is a symlink.
-        if file_path.is_symlink():
+        # target_root is a symlink or NTFS junction.
+        if _is_symlink_or_junction(file_path):
             return None
         for parent in file_path.parents:
             if parent == target_root:
                 break
-            if parent.is_symlink():
+            if _is_symlink_or_junction(parent):
                 resolved_parent_dir = parent.parent.resolve()
                 if (
                     resolved_parent_dir == target_root
@@ -1124,7 +1151,10 @@ def resolve_in_memory_unit_full_text(
 
 
 def extract_unit_source_lines_with_state(
-    unit: Dict[str, Any], repo_root: Optional[str] = None
+    unit: Dict[str, Any],
+    repo_root: Optional[str] = None,
+    *,
+    is_sliced_lines_fn: Optional[Callable[[Dict[str, Any], Sequence[str]], bool]] = None,
 ) -> Tuple[List[str], SourceLinesOrigin]:
     """Reads raw source code lines for a unit and returns ``(lines, origin)``.
 
@@ -1155,8 +1185,15 @@ def extract_unit_source_lines_with_state(
     s_d, e_d = resolve_unit_line_bounds(unit)
     n_d = str(unit.get("name") or "unit")
     placeholder = [f"# Source for {n_d} lines {s_d}-{e_d}\n"]
+    u_file = unit_file_str(unit)
+    norm_file = normalize_path_string(u_file, strip_anchor=False) if u_file else ""
+    norm_base = norm_file.rsplit("/", 1)[-1].lower() if norm_file else ""
+    is_nb_target = norm_base.endswith(".ipynb") or ".ipynb#" in norm_base
+    unavailable_placeholder: List[str] = [] if is_nb_target else placeholder
 
-    nb_state = resolve_in_memory_notebook_unit(unit)
+    nb_state = resolve_in_memory_notebook_unit(
+        unit, is_sliced_lines_fn=is_sliced_lines_fn
+    )
     if nb_state.is_invalid:
         return [], SourceLinesOrigin.PLACEHOLDER
 
@@ -1172,7 +1209,7 @@ def extract_unit_source_lines_with_state(
             "Rejecting non-sequence source_lines entry for unit %r",
             n_d,
         )
-        return placeholder, SourceLinesOrigin.PLACEHOLDER
+        return unavailable_placeholder, SourceLinesOrigin.PLACEHOLDER
 
     raw_src_text, nb_text_lines = _resolve_in_memory_text_fallback(unit, nb_state)
     from_nb_buffer = nb_state.source_key == "source_lines"
@@ -1188,13 +1225,13 @@ def extract_unit_source_lines_with_state(
 
     if source_lines is not None and is_non_string_sequence(source_lines):
         if not source_lines:
-            return placeholder, SourceLinesOrigin.PLACEHOLDER
+            return unavailable_placeholder, SourceLinesOrigin.PLACEHOLDER
         if not all(isinstance(ln, str) for ln in source_lines):
             logger.warning(
                 "Rejecting non-string source_lines entry for unit %r",
                 n_d,
             )
-            return placeholder, SourceLinesOrigin.PLACEHOLDER
+            return unavailable_placeholder, SourceLinesOrigin.PLACEHOLDER
         if not from_source_text and is_sliced_unit_source_lines(unit, source_lines):
             return (
                 [_ensure_trailing_lf(ln) for ln in source_lines],
@@ -1204,7 +1241,10 @@ def extract_unit_source_lines_with_state(
         end = min(len(source_lines), e_d)
         sliced_buf = [source_lines[idx] for idx in range(start - 1, end)] if start - 1 < end else []
         if not sliced_buf:
-            return ([] if from_nb_buffer else placeholder), SourceLinesOrigin.PLACEHOLDER
+            return (
+                ([] if (from_nb_buffer or is_nb_target) else placeholder),
+                SourceLinesOrigin.PLACEHOLDER,
+            )
         return (
             [_ensure_trailing_lf(ln) for ln in sliced_buf],
             SourceLinesOrigin.FULL_BUFFER,
@@ -1212,11 +1252,10 @@ def extract_unit_source_lines_with_state(
 
     resolved_file = resolve_safe_unit_file_path(unit, repo_root=repo_root)
     if resolved_file is None:
-        return placeholder, SourceLinesOrigin.PLACEHOLDER
+        return unavailable_placeholder, SourceLinesOrigin.PLACEHOLDER
 
     try:
         is_cell_anchor = False
-        u_file = unit_file_str(unit)
         if resolved_file.suffix.lower() == ".ipynb":
             parsed_nb = parse_notebook_cell_anchor(u_file) if "#" in u_file else None
             if parsed_nb is None:
@@ -1240,7 +1279,7 @@ def extract_unit_source_lines_with_state(
         )
     except OSError:
         return (
-            [f"# Unable to read {unit_file_str(unit)}\n"],
+            ([] if is_nb_target else [f"# Unable to read {u_file}\n"]),
             SourceLinesOrigin.PLACEHOLDER,
         )
 
@@ -1251,7 +1290,10 @@ def extract_unit_source_code(unit: Dict[str, Any], repo_root: Optional[str] = No
 
 
 def with_unit_source_text(
-    unit: Dict[str, Any], source_text: Optional[str]
+    unit: Dict[str, Any],
+    source_text: Optional[str],
+    *,
+    buffer_format: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Returns unit with ``source_text`` attached when neither non-whitespace ``source_text`` nor ``source_lines`` is set."""
     cur_text = unit.get("source_text")
@@ -1262,5 +1304,8 @@ def with_unit_source_text(
         and (not isinstance(cur_text, str) or not cur_text.strip())
         and not cur_lines
     ):
-        return {**unit, "source_text": source_text}
+        updated = {**unit, "source_text": source_text}
+        if buffer_format is not None:
+            updated["buffer_format"] = buffer_format
+        return updated
     return unit

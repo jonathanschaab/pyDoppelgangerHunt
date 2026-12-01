@@ -732,7 +732,7 @@ class ModuleDependencyGraph:
             resolved = file_path
         self.mod_to_file[canon] = resolved
         self.mod_to_file[mod_name] = resolved
-        self.file_to_mod[str(resolved).replace("\\", "/").lower()] = canon
+        self.file_to_mod[os.path.normcase(str(resolved)).replace("\\", "/")] = canon
 
         # In Python, importing a submodule first executes its ancestor package initializers
         parts = canon.split(".")
@@ -1052,6 +1052,9 @@ class ModuleDependencyGraph:
                 mod_name = derive_module_import_path(p_file, root)
                 alias_name = ""
 
+            if not mod_name and alias_name:
+                mod_name = alias_name
+                alias_name = ""
             if mod_name:
                 graph.add_module(mod_name, p_file)
                 if alias_name and alias_name != mod_name:

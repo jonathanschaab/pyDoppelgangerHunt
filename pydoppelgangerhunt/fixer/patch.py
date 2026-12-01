@@ -70,6 +70,7 @@ from pydoppelgangerhunt.fixer._patch_delegation import (  # pylint: disable=unus
     _module_imports_target,
     _outputs_compatible,
     _render_file_patch_plan,
+    _verify_file_plan_syntax,
     _wire_cross_module_host_delegation,
     check_units_overlap,
     filter_overlapping_clone_units,
@@ -133,6 +134,7 @@ from pydoppelgangerhunt.fixer.source import (  # pylint: disable=unused-import
 from pydoppelgangerhunt.fixer.synthesis import (
     _align_pair_expr_kinds,
     _compile_source_safely,
+    _has_incompatible_param_kinds,
     _prune_pair_lhs_and_augassign_scopes,
     _resolve_pair_input_mapping,
     synthesize_shared_helper_code,
@@ -482,6 +484,7 @@ def _unit_has_no_refactor_pragma(
             min(u_start, start_idx + 1),
             u_end,
             include_leading=False,
+            raise_on_error=True,
         )
         return any(bool(_NO_REFACTOR_RE.search(c["text"])) for c in comments)
     except (tokenize.TokenError, IndentationError, SyntaxError, ValueError) as exc:
@@ -1026,8 +1029,8 @@ def _check_pair_scope_hazards(
             batch.skip_reasons["missing source lines"] += 1
             return False
         if not (
-            _has_unconditional_terminal_return(loaded.u1, loaded.u1_lines)
-            and _has_unconditional_terminal_return(loaded.u2, loaded.u2_lines)
+            _has_unconditional_terminal_return(loaded.u1_eff, loaded.u1_lines)
+            and _has_unconditional_terminal_return(loaded.u2_eff, loaded.u2_lines)
         ):
             batch.skip_reasons["embedded return hazard"] += 1
             return False
@@ -1330,6 +1333,20 @@ def _inspect_and_validate_pair_scopes(
             loaded.u2.get("name"),
         )
         return None
+    if _has_incompatible_param_kinds(
+        inputs,
+        t_inputs2,
+        s1.get("param_details", ()),
+        s2.get("param_details", ()),
+        positional_target_map=pos_input_map,
+    ):
+        batch.skip_reasons["incompatible parameter kinds"] += 1
+        logger.debug(
+            "Skipping clone pair (%s, %s): incompatible vararg/kwarg parameter kinds",
+            loaded.u1.get("name"),
+            loaded.u2.get("name"),
+        )
+        return None
     return _ValidatedPairScopes(
         s1=s1,
         s2=s2,
@@ -1416,7 +1433,13 @@ def _prepare_pair_helper_and_target(
         if maybe_shared_p is None:
             batch.skip_reasons["shared module path unresolvable"] += 1
             return None
-        shared_p = maybe_shared_p
+        try:
+            if maybe_shared_p.is_symlink():
+                shared_p = maybe_shared_p.parent.resolve() / maybe_shared_p.name
+            else:
+                shared_p = maybe_shared_p.resolve()
+        except (OSError, RuntimeError, ValueError):
+            shared_p = maybe_shared_p
         if shared_p in initial_plan_keys and shared_p not in plans_snapshot:
             plans_snapshot[shared_p] = batch.file_plans[shared_p].snapshot()
         if _is_same_file_or_resolved(shared_p, loaded.f1_path):
@@ -1933,9 +1956,11 @@ def _apply_shared_module_pair_plan(
             c_plan.comments.append(cycle_msg)
             host_plan.comments.append(cycle_msg)
         else:
-            c_plan.missing_imports.append(f"from {mod_host} import {prep.helper_name}")
-            dg.add_dependency(mod_caller, mod_host)
             if batch.replace_clones:
+                c_plan.missing_imports.append(
+                    f"from {mod_host} import {prep.helper_name}"
+                )
+                dg.add_dependency(mod_caller, mod_host)
                 _delegate_unit_in_plan(
                     c_unit,
                     c_plan,
@@ -2214,12 +2239,6 @@ def _generate_refactoring_patch_impl(
             if loaded.is_same_file:
                 committed = _apply_same_file_pair_plan(batch, prep)
             elif loaded.f2_plan is not None and prep.cross_file_action in (
-                "skip",
-                "none",
-            ):
-                batch.skip_reasons["cross-file refactoring skipped"] += 1
-                committed = False
-            elif loaded.f2_plan is not None and prep.cross_file_action in (
                 "shared_module",
                 "shared",
             ):
@@ -2227,6 +2246,38 @@ def _generate_refactoring_patch_impl(
             else:
                 committed = _apply_host_module_pair_plan(batch, prep, loaded.f2_plan)
             if committed:
+                touched_plans: List[_FilePatchPlan] = []
+                seen_plan_ids: Set[int] = set()
+                candidate_plans: List[Optional[_FilePatchPlan]] = [
+                    loaded.f1_plan,
+                    loaded.f2_plan,
+                    batch.file_plans.get(prep.shared_p)
+                    if prep.shared_p is not None
+                    else None,
+                ]
+                for p_key in plans_snapshot:
+                    candidate_plans.append(batch.file_plans.get(p_key))
+                for p_key, p_val in batch.file_plans.items():
+                    if p_key not in initial_plan_keys:
+                        candidate_plans.append(p_val)
+                for c_plan in candidate_plans:
+                    if c_plan is not None and id(c_plan) not in seen_plan_ids:
+                        seen_plan_ids.add(id(c_plan))
+                        touched_plans.append(c_plan)
+                for t_plan in touched_plans:
+                    if (
+                        t_plan.replacements
+                        or t_plan.module_helpers
+                        or t_plan.method_helpers
+                        or t_plan.missing_imports
+                    ) and not _verify_file_plan_syntax(
+                        t_plan,
+                        replace_clones=batch.replace_clones,
+                        repo_root=str(batch.patch_root),
+                    ):
+                        raise SyntaxError(
+                            f"Patched output for {t_plan.rel_path} failed syntax verification"
+                        )
                 _record_committed_pair_ctx_managers(
                     prep.pair_heuristics, prep.pair_wildcards
                 )

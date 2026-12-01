@@ -8,6 +8,7 @@ from types import MappingProxyType
 from typing import (
     AbstractSet,
     Dict,
+    Iterator,
     List,
     Mapping,
     NamedTuple,
@@ -39,6 +40,7 @@ from pydoppelgangerhunt.fixer._df_closures import (
     _INNER_SCOPE_TYPES,
     _extract_single_node_local_names,
     _extract_strict_fn_local_names,
+    _iter_shallow_scope_nodes,
 )
 from pydoppelgangerhunt.fixer._df_scope_ctx import (
     _EnclosingFnCellInfo,
@@ -157,12 +159,96 @@ class _IntraUnitMutator(NamedTuple):
     node: Optional[ast.AST] = None
 
 
+def _iter_immediate_unit_exec_nodes(
+    stmts: Sequence[ast.AST],
+) -> Iterator[ast.AST]:
+    """Yields AST nodes executed immediately by stmts, visiting nested function/lambda headers without descending into deferred bodies."""
+    return _iter_shallow_scope_nodes(
+        stmts,
+        deferred_scope_types=(ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda),
+    )
+
+
+_STATIC_NON_DESCRIPTOR_VALUE_TYPES = (
+    ast.Constant,
+    ast.JoinedStr,
+    ast.Tuple,
+    ast.List,
+    ast.Set,
+    ast.Dict,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+    ast.Lambda,
+)
+
+
+def _node_contains_named_expr(node: ast.AST) -> bool:
+    """Returns True if node or any immediate sub-expression (excluding deferred scopes) contains a walrus operator."""
+    for sub in _iter_immediate_unit_exec_nodes((node,)):
+        if isinstance(sub, ast.NamedExpr):
+            return True
+    return False
+
+
+def _is_literal_str_slots_value(value: ast.AST) -> bool:
+    """Returns True only when a __slots__ value is a literal str or tuple/list of literal strs."""
+    if isinstance(value, ast.Constant):
+        return isinstance(value.value, str)
+    if isinstance(value, (ast.Tuple, ast.List)):
+        return all(
+            isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+            for elt in value.elts
+        )
+    return False
+
+
+def _is_safe_non_descriptor_class_body_stmt(stmt: ast.stmt) -> bool:
+    """Returns True when a class-body statement cannot bind a custom descriptor or non-literal __slots__."""
+    if isinstance(stmt, ast.Pass):
+        return True
+    if isinstance(stmt, ast.Expr):
+        return not _node_contains_named_expr(stmt.value)
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return not stmt.decorator_list and not _node_contains_named_expr(stmt)
+    if isinstance(stmt, ast.ClassDef):
+        return (
+            not stmt.decorator_list
+            and not stmt.bases
+            and not stmt.keywords
+            and "__set_name__" not in _extract_single_node_local_names(stmt)
+        )
+    if isinstance(stmt, ast.Assign):
+        if not all(isinstance(t, ast.Name) for t in stmt.targets):
+            return False
+        if any(isinstance(t, ast.Name) and t.id == "__slots__" for t in stmt.targets):
+            return _is_literal_str_slots_value(stmt.value)
+        return (
+            isinstance(stmt.value, _STATIC_NON_DESCRIPTOR_VALUE_TYPES)
+            and not _node_contains_named_expr(stmt.value)
+        )
+    if isinstance(stmt, ast.AnnAssign):
+        if not isinstance(stmt.target, ast.Name) or _node_contains_named_expr(stmt.annotation):
+            return False
+        if stmt.value is None:
+            return True
+        if stmt.target.id == "__slots__":
+            return _is_literal_str_slots_value(stmt.value)
+        return (
+            isinstance(stmt.value, _STATIC_NON_DESCRIPTOR_VALUE_TYPES)
+            and not _node_contains_named_expr(stmt.value)
+        )
+    return False
+
+
 def _is_self_escaping_def_node(
     d_node: Union[ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef],
     *,
     use_cache: bool = True,
 ) -> bool:
     """Checks whether a function or class definition escapes or mutates on definition."""
+    _ = use_cache
     if d_node.decorator_list:
         return True
     if isinstance(d_node, ast.ClassDef):
@@ -170,9 +256,9 @@ def _is_self_escaping_def_node(
             return True
         if _extract_direct_scope_nonlocal_mutations_and_deletions(d_node)[0]:
             return True
-        if _extract_direct_nonlocals(
-            d_node, is_global=True
-        ) & _extract_closure_nonlocal_mutations(d_node, use_cache=use_cache):
+        if _extract_direct_nonlocals(d_node, is_global=True):
+            return True
+        if not all(_is_safe_non_descriptor_class_body_stmt(s) for s in d_node.body):
             return True
     return False
 
@@ -994,6 +1080,20 @@ def _collect_escaped_and_executed_intra_unit_defs(
             class_local_defs[nid] = {
                 k: tuple(v) for k, v in c_defs.items()
             }
+            own_cls_globals = _extract_direct_nonlocals(d_node, is_global=True)
+            own_cls_nonlocals = _extract_direct_nonlocals(d_node, is_global=False)
+            for c_name, c_nodes in c_defs.items():
+                if c_name in own_cls_globals:
+                    scope_cell_defs.setdefault((nid, c_name), []).extend(c_nodes)
+                    for c_node in c_nodes:
+                        global_defs_by_fn.setdefault(nid, []).append((c_name, c_node))
+                elif c_name in own_cls_nonlocals:
+                    target_origin = parent_origins.get(c_name, -1)
+                    scope_cell_defs.setdefault((nid, c_name), []).extend(c_nodes)
+                    for c_node in c_nodes:
+                        nonlocal_defs_by_fn.setdefault(nid, []).append(
+                            (target_origin, c_name, c_node)
+                        )
             uncond_cls = _extract_class_body_unconditional_def_names(d_node)
             class_uncond_defs[nid] = uncond_cls
             shadowed_map[nid] = shadowed_from_root | uncond_cls
@@ -2079,7 +2179,7 @@ def _extract_fn_outer_carrier_info_uncached(
             )
             has_inline = bool(c_reads or c_muts)
             val_refs = c_loads | c_calls
-            local_val_refs = val_refs & strict_locals
+            local_val_refs = val_refs & (strict_locals | cur_cls_shadows)
             outer_val_refs = (
                 val_refs - strict_locals - cur_fn_g - cur_cls_g
             ) - active_non_closure_builtins

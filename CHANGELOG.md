@@ -34,25 +34,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bound to `contextvars` and garbage-collected automatically on session exit, while process-global
   caches hold only immutable SHA-256 source-text keys (`clear_dataflow_cache()` resets those
   immutable caches plus any active session).
-- **Closure Warning Cache Lifecycle**: Added `clear_closure_warning_cache` in `config.py`
-  (invoked by `clear_dataflow_cache`) for reset in long-running processes.
+- **Closure Warning Cache Reset**: Resetting closure warning deduplication state is included automatically when calling `clear_dataflow_cache()` in long-running processes.
 - **Subroutine Unit Classification**: Added `is_subroutine_unit` to detect compound blocks,
   sliding windows, and clause branches while excluding whole functions, methods, classes, and
   data tables.
 - **Pre-Unit Generator Expression Capture**: Extended closure detection to inspect
   `ast.GeneratorExp` within statements and class bodies alongside functions, classes, and lambdas.
-- **Form-Feed Preserving Dedent (`dedent_source_text`)**: Added `dedent_source_text` in
-  `fixer/source.py` ensuring leading form-feed characters (`\x0c`) are preserved without
-  distorting relative block indentation.
+- **Form-Feed Preserving Dedent**: Preserved leading and trailing form-feed characters (`\x0c`) during unit source dedentation without distorting relative block indentation.
 - **Finite Syntactic Runtime Exit-Protocol Guard**: A bounded single-pass syntactic guard detects direct runtime patching of `__exit__`/`__aexit__`/`__class__`/`__bases__` (attribute assignment/deletion and direct `setattr`/`delattr`/`__setattr__`/`__delattr__` targeting those attributes or a non-literal attribute name), direct `exec`/`eval` calls, and direct imported/stdlib module factory attribute rebinds (`contextlib.nullcontext = ...`, `builtins.open = ...`, `mylib.Guard = ...`), withdrawing local class-body and pure-Python stdlib non-suppression proofs while keeping unshadowed builtin `open(...)` and unpatched explicit `non_suppressing_ctx_managers` entries trusted. Indirect reflection (`f = setattr`, `sys.modules`/`importlib`/`vars()`/`globals()`/`dict` namespace mutation, metaclasses, and out-of-module monkey-patching) is explicitly documented outside the single-file static trust boundary; callers requiring fail-closed safety against untrusted context managers use `closure_strictness = "pedantic"`.
-- **Strict `UnitSchema` Field Validation**: `validate_unit_schema` requires ordered sequences (rejecting sets) for positionally consumed fields (`source_lines`, `inputs`, `outputs`, `precomputed_outputs`, `norm_tokens`, `calls`, list-valued `tokens`), rejects `0` for the 1-based `docstring_end` and `enclosing_class_start`, rejects disagreeing coordinate aliases (`start`/`lineno`, `end`/`end_lineno`, `start_col`/`col_offset`/`start_col_offset`, `end_col`/`end_col_offset`), accepts `str` or `os.PathLike` (backed by `str`, honored via `os.fspath()` across path normalization, source extraction, baseline, git diff, matching, clustering, coverage, metrics, patching, and reporting) for `"file"`, validates canonical `buffer_format` (`"python"` | `"nbformat"`), `closure_strictness` values, and `non_suppressing_ctx_managers` wildcard patterns, and runs automatically once per unique unit only at `generate_refactoring_patch`, `synthesize_shared_helper_code`, and `synthesize_refactoring_suggestion` entry (lower-level helpers require callers to invoke `validate_unit_schema` explicitly); `non_suppressing_ctx_managers` and `shingles` accept sequences or sets (with `UnitSchema` rejecting bare `str` for `non_suppressing_ctx_managers` on unit dicts, unlike `pyproject.toml` / `normalize_non_suppressing_ctx_managers`). TOML configuration loading treats stdlib `tomllib` / `tomli` as authoritative whenever importable (never falling through to the Python < 3.11 line scanner on absent sections or syntax errors) and enforces TOML 1.0 literal-string rules in the zero-dependency fallback.
 - **Notebook Cell Source & Anchor Validation**: Code-cell `source` fragments are concatenated per nbformat before physical line splitting (normalizing line endings to `\n`), and cells with a missing `source`, non-string fragments, or a non-`code` cell type are skipped during harvesting and DRY metrics and resolve to `SourceLinesOrigin.PLACEHOLDER` (failing closed) instead of being coerced into Python source. Malformed `.ipynb#<fragment>` anchors fail closed even with populated in-memory source fields (including `source_code`), and active in-memory buffers resolve under `source_lines > source_text > file_source` precedence with explicit `buffer_format` (`"python"` | `"nbformat"`) disambiguation (failing closed on out-of-range, non-code, or corrupt JSON when `buffer_format="nbformat"`, when `file_source` starts with `{`, or when `source_text`/`source_lines` decodes cleanly to a JSON dict with `"cells"` or `"nbformat"`), while authoritative full-cell plain-Python buffers in `source_lines` or `source_text` paired with syntactically valid `#cell_N` anchors act as unsaved cell buffers overriding lower-precedence `file_source` and disk `.ipynb` lookup.
 
 ### Changed
+- **Strict `UnitSchema` Field Validation & Authoritative TOML Config Loading**: `validate_unit_schema` now requires ordered sequences (rejecting sets) for positionally consumed fields (`source_lines`, `inputs`, `outputs`, `precomputed_outputs`, `norm_tokens`, `calls`, list-valued `tokens`), rejects `0` for the 1-based `docstring_end` and `enclosing_class_start`, rejects disagreeing coordinate aliases (`start`/`lineno`, `end`/`end_lineno`, `start_col`/`col_offset`/`start_col_offset`, `end_col`/`end_col_offset`), accepts `str` or `os.PathLike` (backed by `str`, honored via `os.fspath()` across path normalization, source extraction, baseline, git diff, matching, clustering, coverage, metrics, patching, and reporting) for `"file"`, validates canonical `buffer_format` (`"python"` | `"nbformat"`), `closure_strictness` values, and `non_suppressing_ctx_managers` wildcard patterns, and runs automatically once per unique unit at `generate_refactoring_patch`, `synthesize_shared_helper_code`, and `synthesize_refactoring_suggestion` entry (lower-level helpers require callers to invoke `validate_unit_schema` explicitly); `non_suppressing_ctx_managers` and `shingles` accept sequences or sets (with `UnitSchema` rejecting bare `str` for `non_suppressing_ctx_managers` on unit dicts, unlike `pyproject.toml`). TOML configuration loading treats stdlib `tomllib` / `tomli` as authoritative whenever importable (never falling through to the Python < 3.11 line scanner on absent sections or syntax errors) and enforces TOML 1.0 literal-string rules in the zero-dependency fallback. Migration note: pass lists/tuples rather than sets for positional `UnitSchema` fields, pass lists/tuples/sets (not a bare string) for `unit["non_suppressing_ctx_managers"]`, and fix any invalid TOML syntax in `pyproject.toml` rather than relying on fallback parsing.
 - **Explicit Notebook `buffer_format` Disambiguation**: Replaced heuristic substring/AST sniffing of corrupt in-memory notebook buffers with the explicit `buffer_format` (`"python"` | `"nbformat"`) field on `UnitSchema` and `NormalizedUnit`. Migration note: callers passing raw or potentially corrupt nbformat JSON in `source_text` or `source_lines` for an anchored `.ipynb#cell_N` unit should set `buffer_format="nbformat"` so malformed JSON fails closed, and callers passing extracted cell code starting with a Python dict literal can set `buffer_format="python"` explicitly.
 - **Syntactic Pedantic Global-Read Dunder Check**: Tightened `pedantic` global-reading unit checks to a closed single-pass syntactic proof over immutable literals, literal containers, identity comparisons (`is` / `is not`), and unshadowed C-level built-ins (`callable`, `id`, `ord`), failing closed on untyped local-variable operands instead of attempting local-variable type inference (`strict` mode continues to allow read-only expressions and primitive-initialized local accumulators).
 - **BREAKING** - **Default `strict` Mode Tightened, `pedantic` Default for `--patch`, & Single-Knob `closure_strictness` Precedence**:
-  Default `strict` mode now models `with`/`async with` exception suppression and rejects impure calls, `with` blocks, `import` statements, suspension points (including async comprehensions), and non-local mutations inside global-reading units; patch generation (`generate_refactoring_patch` and `--patch`, for both `replace_clones=False` and `replace_clones=True`) defaults to `pedantic` when no explicit `closure_strictness` is set in caller args, config files, or unit dicts. `closure_strictness` (`"lenient" | "strict" | "pedantic"`) is the single canonical strictness configuration knob across CLI, `pyproject.toml`, `UnitSchema`, and Python APIs. Invalid `closure_strictness` values in `pyproject.toml`, invalid per-unit `unit["closure_strictness"]` fields (via `validate_unit_schema`), or invalid CLI flags raise `ValueError` (exiting with CLI usage status `2`), while passing an unrecognized string via the `closure_strictness=` keyword parameter (`resolve_closure_strictness_mode()`, `generate_refactoring_patch()`, `synthesize_shared_helper_code()`, etc.) logs a deduplicated warning and falls back monotonically to `max(unit_mode, entrypoint_default)` (`config.combine_closure_strictness`).
+  Default `strict` mode now models `with`/`async with` exception suppression and rejects impure calls, `with` blocks, `import` statements, suspension points (including async comprehensions), and non-local mutations inside global-reading units; patch generation (`generate_refactoring_patch` and `--patch`, for both `replace_clones=False` and `replace_clones=True`) defaults to `pedantic` when no explicit `closure_strictness` is set in caller args, config files, or unit dicts. `closure_strictness` (`"lenient" | "strict" | "pedantic"`) is the single canonical strictness configuration knob across CLI, `pyproject.toml`, `UnitSchema`, and Python APIs. Invalid `closure_strictness` values in `pyproject.toml`, invalid per-unit `unit["closure_strictness"]` fields (via `validate_unit_schema`), or invalid CLI flags raise `ValueError` (exiting with CLI usage status `2`), while passing an unrecognized string via the `closure_strictness=` keyword parameter logs a deduplicated warning and falls back to the entrypoint default (`resolve_closure_strictness_mode()`) or monotonically to `max(unit_mode, entrypoint_default)` in unit-aware APIs (`generate_refactoring_patch()`, `synthesize_shared_helper_code()`, etc.).
 - **Monotone Pair Strictness Resolution & `closure_strictness` Defaults**:
   `closure_strictness` defaults to `None` across scope, pairing, synthesis, patch, and HTML report APIs so per-unit `UnitSchema` and `pyproject.toml` settings apply when not overridden, and pair resolution uses the stricter of the two units' resolved modes.
 - **BREAKING** - **Precomputed Scope Schema & Mode Compatibility Checking (`SCOPE_SCHEMA_VERSION == 2`) & Placeholder Safety**:
@@ -127,7 +124,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as the public line-splitting helpers in `source_lines`.
 
 ### Removed
-- **Legacy Scope Dispatcher (`dispatch_analyze_unit_variable_scope`) & Internal Package Re-Exports**: Removed legacy `dispatch_analyze_unit_variable_scope` dispatcher, removed private helper re-exports from `pydoppelgangerhunt.fixer` (keeping all public API exports including `is_subroutine_unit`), and removed `_PHYSICAL_LINE_RE` from `pydoppelgangerhunt.__all__` (preserved temporarily via module `__getattr__` with `DeprecationWarning`).
+- **Legacy Scope Dispatcher (`dispatch_analyze_unit_variable_scope`) & Internal Package Re-Exports**: Removed legacy `dispatch_analyze_unit_variable_scope` dispatcher and removed private helper re-exports from `pydoppelgangerhunt.fixer` and top-level package exports (keeping all public API exports including `is_subroutine_unit`).
 
 ### Fixed
 - **Concurrent Heuristic Session Isolation, Context-Manager Rebinding Invalidation, & Closure-Carrier Alias Propagation**:
@@ -142,25 +139,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Removed library-level `warnings` mutation during AST parsing, symbol-table parsing, and programmatic `cli.main()` calls so library callers preserve standard Python `SyntaxWarning` diagnostics without process-global `warnings.filters` mutation, confining `SyntaxWarning` and invalid-escape `DeprecationWarning` suppression strictly to the console-script entrypoint `console_main()`. Guarded notebook `.ipynb` JSON loading against `RecursionError` with bounded caching and skipped JSON parsing for non-anchor `.ipynb` paths.
 - **In-Memory Prioritized Unit Source Loading and Excerpt Slicing**: Prioritized in-memory unit
   source buffers (`source_text`, `file_source`, and non-sliced `source_lines`) before falling
-  back to disk in `fixer/source.py`, and ensured line-1 excerpts are identified as sliced excerpts
+  back to disk during unit source loading, and ensured line-1 excerpts are identified as sliced excerpts
   rather than full-file text.
-- **End Column Key Precedence Alignment**: Aligned coordinate key lookup in `fixer/dataflow.py`
-  to `("end_col", "end_col_offset")`, matching `start_col` and `fixer/source.py`.
-- **Duplicate Skip Comment Prevention on Same-File Plans**: Prevented redundant skip comments in
-  `fixer/patch.py` when clone pairs share the same file plan.
+- **End Column Key Precedence Alignment**: Aligned coordinate key lookup across dataflow analysis and source extraction
+  to `("end_col", "end_col_offset")`, matching `start_col`.
+- **Duplicate Skip Comment Prevention on Same-File Plans**: Prevented redundant skip comments during
+  refactoring patch generation when clone pairs share the same file plan.
 - **Defensive Type and Attribute Handling in Line Bound Resolution**: Added non-dict type guards
-  and `AttributeError` handling in `resolve_unit_line_bounds` (`source_lines.py`), ensuring
+  and `AttributeError` handling during unit line-bound resolution, ensuring
   malformed unit inputs default safely to `(1, 1)`.
 - **Renamed Input and Output Propagation in Clone Delegation**: Forwarded resolved secondary
-  clone outputs across same-file and host-module delegations in `patch.py`, preventing clone 2
+  clone outputs across same-file and host-module delegations during patch generation, preventing clone 2
   from synthesizing delegation statements with clone 1's variable bindings.
 - **Inclusive Column Boundary for End-of-Unit Closures**: Classified same-line closures beginning
   at the exclusive end column offset (`col_offset >= end_col`) as post-unit rather than intra-unit.
 - **Enclosing With Block Downstream Read Analysis**: Evaluated enclosing `with` and `async with`
   block safety fail-closed against reads occurring downstream of the compound block where
   exception-handling context managers resume.
-- **Single-Line Unit Whole-Line Containment Fallback**: Fell back to whole-line containment in
-  `dataflow.py` when the end column offset cannot be resolved, ensuring single-line units without
+- **Single-Line Unit Whole-Line Containment Fallback**: Fell back to whole-line containment during
+  downstream read analysis when the end column offset cannot be resolved, ensuring single-line units without
   precomputed inputs discover live-ins and loop-carried dependencies.
 - **Sound Loop-Carried Kill Analysis**: Snapshotted pre-unit killed bindings (with branch merging
   across `if`/`try`/`with` blocks) upon first reaching the unit during downstream read analysis,
@@ -169,14 +166,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Parse Cache Key Content Isolation**: Keyed the AST parse cache on `(content_hash, len(source_text))`
   and dropped unit-dict digest fallbacks, preventing AST cache collisions from unit-level snippets.
 - **Indented Method Helper Compilation**: Replaced `textwrap.dedent` during helper compilation
-  validation (`patch.py` and `synthesis.py`) by wrapping indented method
+  validation during helper synthesis and patch generation by wrapping indented method
   definitions in `if 1:\n`, preventing spurious `IndentationError` when helpers contain column-0
   triple-quoted strings.
-- **AST-Based Subroutine Async Detection**: Replaced raw source text regex scanning in `binding.py`
+- **AST-Based Subroutine Async Detection**: Replaced raw source text regex scanning during receiver/async metadata resolution
   with AST node traversal within unit bounds, and recognized async comprehensions at arbitrary
   nesting depths while honoring `unit["is_async"]`.
 - **Pragma Refactoring Suppression**: Moved `# pragma: no-refactor` from harvesting suppression
-  to refactoring patch generation (`patch.py`), keeping units visible in clone detection and
+  to refactoring patch generation, keeping units visible in clone detection and
   reporting while skipping them during automated patch synthesis with a diagnostic comment.
 - **Eager Generator Expression Slot Validation**: Validated exact argument positions and arities
   for built-in consumers (`min`, `max`, `dict`, `sum`, `list`, `set`, `tuple`, `frozenset`, `any`,
@@ -192,12 +189,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Sub-Line Slicing & Unmapped Statement Validation in `complex_expr` Units**: Guarded whole-line
   target pruning against sub-line units and failed closed on multi-statement semicolon lines and
   unmapped statement kinds (`ast.Assert`, bare `ast.AnnAssign`) in whole-line `complex_expr` units.
-- **Cached AST Propagation & Closure Traversal Optimization**: Reused parsed ASTs across `patch.py`,
-  `synthesis.py`, and `binding.py`, pre-checked `# pragma: no-refactor` on unit slices before
+- **Cached AST Propagation & Closure Traversal Optimization**: Reused parsed ASTs across helper synthesis,
+  receiver binding, and patch generation, pre-checked `# pragma: no-refactor` on unit slices before
   full-file tokenization, deduplicated `ClassDef` body traversal, and isolated PEP 695 `TypeAlias`
   and `ClassDef` type parameters as well as `match`/`case` pattern bindings during closure analysis.
 - **Whole-Line Comprehension Assignment Target & Indentation Preservation**: Unified whole-line
-  `comprehension` and `complex_expr` delegation in `patch.py` so whole-line comprehension units
+  `comprehension` and `complex_expr` delegation during patch generation so whole-line comprehension units
   retain their assignment target, leading indentation, trailing newline, and boundary pragmas.
 - **Innermost Scope Selection & Subroutine Coinciding Bounds**: Tie-broke same-span inner definitions
   by column offset and excluded nested `def`/`class` nodes coinciding with subroutine bounds so
@@ -215,7 +212,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `synthesize_shared_helper_code` so virtual units without disk files receive accurate async and
   receiver metadata.
 - **Strict Coordinate Parameter in Module Replacements**: Added `strict: bool = True` to
-  `validate_module_unit_replacements` (`patch.py`), forwarding to `refactor_module_units`.
+  `validate_module_unit_replacements`, forwarding to `refactor_module_units`.
 - **Missing `end` Single-Line Fallback**: Documented `extract_unit_source_code` returning a single
   line when `end` coordinate is omitted.
 - **Downstream Cache Key Unit Inputs Normalization**: Normalized `unit["inputs"]` before building
@@ -223,38 +220,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   against malformed or unhashable input elements in `collect_downstream_read_names`.
 - **Re-entrant Synchronization for Downstream Caching**: Used a re-entrant lock for dataflow cache
   synchronization to guarantee deadlock-free nested cache lookups.
-- **Alternative Column Offset Validation**: Extended `is_valid_unit_coordinates` in `source.py`
+- **Alternative Column Offset Validation**: Extended `is_valid_unit_coordinates`
   to validate both canonical (`start_col`, `end_col`) and offset alias keys (`start_col_offset`,
   `end_col_offset`), rejecting negative or inverted column bounds across all aliases.
 - **Sliced Excerpt Guard in File Loading**: Rejected unflagged partial file fragments during unit
   file text loading when line counts are shorter than `end` or `start > 1`.
 - **Strict Assignment Operator Regex in Synthesis**: Prevented equality and relational comparisons
-  (`==`, `!=`, `<=`, `>=`) from matching assignment target stripping in `synthesis.py`.
+  (`==`, `!=`, `<=`, `>=`) from matching assignment target stripping during helper synthesis.
 - **Word-Boundary Async and Yield Classification**: Used word-boundary matching for `yield`,
-  `yield from`, `await`, `async for`, and `async with` in `binding.py` to avoid false positives on
+  `yield from`, `await`, `async for`, and `async with` during receiver metadata analysis to avoid false positives on
   identifiers such as `await_timeout` or `yield_step`.
-- **Column-Aware Semicolon Statement Boundaries**: Extended downstream read checks in `dataflow.py`
+- **Column-Aware Semicolon Statement Boundaries**: Extended downstream read checks
   with column offset bounds to detect same-line downstream reads in compound or semicolon-separated
   statements.
 - **Lambda Body Scope Traversal**: Handled expression-bodied scopes (`ast.Lambda`) cleanly during
   local-name extraction without leaking inner comprehension targets or nested lambda bindings.
 - **Normalized Path Cross-Checking in Patch Plans**: Canonicalized file paths via
-  `normalize_path_string` when rendering file patch plans in `patch.py`.
+  `normalize_path_string` when rendering file patch plans.
 - **Scope Shadowing for Eager Built-ins**: Checked whether eager built-in consumers (`sum`, `min`,
   `max`, `any`, etc.) are shadowed by parameters or local bindings in the enclosing scope.
 - **Multi-Type Union & Quoted Forward Reference Normalization**: Normalized multi-type PEP 604
   unions containing `None` (`int | str | None` -> `Optional[Union[int, str]]`), unions of quoted
   forward references (`'"NodeA" | "NodeB"'` -> `'Union["NodeA", "NodeB"]'`), and qualified
-  `typing.Optional` / `typing_extensions.Optional` prefixes in `synthesis.py`.
+  `typing.Optional` / `typing_extensions.Optional` prefixes during helper synthesis.
 - **Parser Unit Async Status (`is_async`)**: Populated `is_async` during AST harvesting for units
   containing asynchronous constructs, including top-level async comprehensions and sub-line column
   bounds while isolating nested synchronous scopes (`ClassDef` and `Lambda`).
 - **Bracket-Stack Type Parsing**: Validated balanced bracket pairs when splitting delimited type
-  annotation strings in `synthesis.py`.
+  annotation strings during helper synthesis.
 - **Priority Score on Inverted Coordinates**: Restored `compute_priority_score` to return `0.0`
   when unit coordinates are inverted or non-positive.
 - **Symlinked and Aliased Root Safe Path Resolution**: Permitted parent directories whose canonical
-  paths match or are ancestors of `target_root` in `resolve_safe_unit_file_path`.
+  paths match or are ancestors of `target_root` during safe unit file path resolution.
 - **Type Annotation, Bare Target, and PEP 695 `TypeAlias` Live-In Analysis**: Visited
   `AnnAssign.annotation`, bare subscript/attribute targets (`arr[idx]: int`), and PEP 695
   `TypeAlias` statements (including type parameter bounds and defaults) while isolating lexical
@@ -267,8 +264,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whole-line expression units, and failed closed when pruned RHS input arities differ.
 - **Sync vs. Async Iterator Return Annotation Cross-Check**: Preserved synchronous vs. asynchronous
   iterator return annotations (`Iterator`, `Generator`, `Iterable`, `AsyncIterator`, `AsyncGenerator`,
-  including `typing.` / `collections.abc.` prefixes) according to helper async state in
-  `synthesis.py`.
+  including `typing.` / `collections.abc.` prefixes) according to helper async state during
+  helper synthesis.
 - **Expression Unit Kind Parity & `Return` Target Stripping**: Aligned `comprehension`/`complex_expr`
   kinds across kind-less twins while rejecting conflicting explicit kinds, unwrapped `ast.Return`
   alongside assignment statements, and cleared outputs on pruned expression scopes.
@@ -278,14 +275,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bindings across comprehensions, `BoolOp`, and `IfExp`, and tightened sub-expression column end
   resolution on multi-statement lines.
 - **PEP 695 Generic Function & Class `type_params` Handling**: Preserved top-level generic function
-  `type_params` onto synthesized helper headers in `synthesis.py` (pruning unreferenced non-common
+  `type_params` onto synthesized helper headers during helper synthesis (pruning unreferenced non-common
   type parameters), evaluated decorators and parameter defaults outside `type_params` scope,
   prevented recursive `TypeAlias` names from leaking into outer loads, and failed closed with
   `type_param_closure_capture` when hoisting local or class-scoped type parameter bounds to module
   scope.
 - **Multiline String & PEP 701 F-String Continuation Preservation**: Preserved continuation lines
   inside multiline string and f-string literals (including multi-line `{...}` interpolations and
-  lone-`\r` buffers) without zeroing `dedent_source_text` block margins or injecting indentation
+  lone-`\r` buffers) without zeroing block margins or injecting indentation
   prefixes during helper synthesis.
 
 ## [1.0.0] - 2026-09-20

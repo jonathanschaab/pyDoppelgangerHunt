@@ -61,7 +61,7 @@ def _safe_bool(val: Any) -> bool:
     if isinstance(val, bool):
         return val
     if isinstance(val, (int, float)):
-        return bool(val != 0)
+        return bool(math.isfinite(val) and val != 0)
     if isinstance(val, str):
         return val.strip().lower() in ("true", "1", "yes")
     return False
@@ -339,12 +339,18 @@ def normalize_calibration_max_index_frequency(source: Dict[str, Any]) -> Optiona
     if "max_index_frequency" not in source:
         return 0.25
     raw_mif = source.get("max_index_frequency")
-    if raw_mif is None or (
-        isinstance(raw_mif, (int, float))
-        and not isinstance(raw_mif, bool)
-        and raw_mif == 0
-    ):
+    if raw_mif is None:
         return None
+    if isinstance(raw_mif, (int, float)) and not isinstance(raw_mif, bool):
+        if math.isfinite(raw_mif) and raw_mif == 0:
+            return None
+    elif isinstance(raw_mif, str):
+        try:
+            fval = float(raw_mif.strip())
+            if math.isfinite(fval) and fval == 0.0:
+                return None
+        except ValueError:
+            pass
     parsed_mif = _safe_index_frequency(raw_mif)
     return parsed_mif if parsed_mif is not None else 0.25
 

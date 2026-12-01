@@ -287,7 +287,7 @@ def test_differential_global_and_nonlocal_declarations_before_inside_after() -> 
         expect_permitted=False,
     )
 
-    # Outer global `G` read inside unit alongside a call that mutates `G` -> rejected ("global_escape")
+    # Implicit outer global `G` read inside unit alongside a call that mutates `G` -> rejected ("global_escape")
     src_global_before_call_mutates_g = (
         "G = 10\n"
         "def mutate_g():\n"
@@ -295,20 +295,18 @@ def test_differential_global_and_nonlocal_declarations_before_inside_after() -> 
         "    G = 99\n"
         "    return 1\n"
         "def f1(n):\n"
-        "    global G\n"
         "    a = mutate_g() + n\n"
         "    b = G + a\n"
         "    return b\n"
         "def f2(n):\n"
-        "    global G\n"
         "    a = mutate_g() + n\n"
         "    b = G + a\n"
         "    return b\n"
     )
     _run_differential_case(
         src_global_before_call_mutates_g,
-        (8, 9),
-        (13, 14),
+        (7, 8),
+        (11, 12),
         "(f1(3), f2(4), G)",
         expect_permitted=False,
         expected_hazard_reason="global_escape",
@@ -1891,3 +1889,139 @@ def test_differential_extended_runtime_semantics_equivalence(tmp_path: Path) -> 
         assert cancel_log_o == cancel_log_r == ["cleaned"]
 
     asyncio.run(_verify_async_parity())
+
+
+def test_differential_closure_units_generators_nested_classes_and_four_level_chains(
+    tmp_path: Path,
+) -> None:
+    """Differential checks for closure units, generator conditional stores, nested classes, and 4-level chains."""
+    # 1. Closure unit reading a global mutated by an intra-unit call -> rejected
+    closure_global_src = (
+        "G = 10\n"
+        "def bump_g():\n"
+        "    global G\n"
+        "    G += 5\n"
+        "def make_a():\n"
+        "    def inner(n):\n"
+        "        bump_g()\n"
+        "        return G + n\n"
+        "    return inner\n"
+        "def make_b():\n"
+        "    def inner(n):\n"
+        "        bump_g()\n"
+        "        return G + n\n"
+        "    return inner\n"
+    )
+    lines_cg = closure_global_src.splitlines()
+    c1_s = next(i for i, ln in enumerate(lines_cg, 1) if "def inner(n):" in ln)
+    c1_e = next(
+        i for i, ln in enumerate(lines_cg[c1_s - 1 :], c1_s) if "return G + n" in ln
+    )
+    sc_cg = inspect_single_unit_scope(
+        {
+            "name": "make_a.inner",
+            "kind": "closure",
+            "start": c1_s,
+            "end": c1_e,
+            "source_text": closure_global_src,
+            "closure_strictness": "pedantic",
+        },
+        tree=ast.parse(closure_global_src),
+    )
+    assert sc_cg["is_control_flow_safe"] is False
+    assert "global_escape" in sc_cg["closure_hazard_reasons"]
+
+    # 2. Generator subroutine with unseeded conditional store -> rejected
+    gen_cond_src = (
+        "def entry(flag: bool) -> tuple[list[int], int]:\n"
+        "    def gen(b: bool):\n"
+        "        x = 10\n"
+        "        if b:\n"
+        "            x = 20\n"
+        "        yield 1\n"
+        "        return x\n"
+        "    g = gen(flag)\n"
+        "    vals = [next(g)]\n"
+        "    try:\n"
+        "        next(g)\n"
+        "    except StopIteration as exc:\n"
+        "        return vals, exc.value\n"
+        "    return vals, -1\n"
+    )
+    lines_gen = gen_cond_src.splitlines()
+    g_s = next(i for i, ln in enumerate(lines_gen, 1) if "if b:" in ln)
+    g_e = next(i for i, ln in enumerate(lines_gen[g_s - 1 :], g_s) if "yield 1" in ln)
+    _run_differential_refactoring_case(
+        tmp_path,
+        "generator_unseeded_conditional_store",
+        gen_cond_src,
+        u1_bounds=(g_s, g_e),
+        expect_patch=False,
+        call_args_list=[(False,), (True,)],
+    )
+
+    # 3. Nested class Outer.Inner() receiver closure propagation -> rejected
+    nested_cls_src = (
+        "def entry(items: list[int]) -> int:\n"
+        "    acc = 0\n"
+        "    def bump() -> None:\n"
+        "        nonlocal acc\n"
+        "        acc += 1\n"
+        "    class Outer:\n"
+        "        class Inner:\n"
+        "            def work(self) -> int:\n"
+        "                total = 0\n"
+        "                for x in items:\n"
+        "                    self.bump()\n"
+        "                    total += acc + x\n"
+        "                return total\n"
+        "    inst = Outer.Inner()\n"
+        "    inst.bump = bump\n"
+        "    return inst.work()\n"
+    )
+    lines_nc = nested_cls_src.splitlines()
+    nc_s = next(i for i, ln in enumerate(lines_nc, 1) if "for x in items:" in ln)
+    nc_e = next(
+        i for i, ln in enumerate(lines_nc[nc_s - 1 :], nc_s) if "total += acc + x" in ln
+    )
+    _run_differential_refactoring_case(
+        tmp_path,
+        "nested_class_qualified_ctor_receiver",
+        nested_cls_src,
+        u1_bounds=(nc_s, nc_e),
+        expect_patch=False,
+        call_args_list=[([1, 2, 3],)],
+    )
+
+    # 4. Four-level forwarding chain outer -> mid1 -> mid2 -> work -> rejected
+    four_lvl_src = (
+        "def entry(items: list[int]) -> int:\n"
+        "    acc = 0\n"
+        "    def bump() -> None:\n"
+        "        nonlocal acc\n"
+        "        acc += 1\n"
+        "    def mid1(cb1):\n"
+        "        def mid2(cb2):\n"
+        "            def work(cb3) -> int:\n"
+        "                total = 0\n"
+        "                for x in items:\n"
+        "                    cb3()\n"
+        "                    total += acc + x\n"
+        "                return total\n"
+        "            return work(cb2)\n"
+        "        return mid2(cb1)\n"
+        "    return mid1(bump)\n"
+    )
+    lines_4 = four_lvl_src.splitlines()
+    f4_s = next(i for i, ln in enumerate(lines_4, 1) if "for x in items:" in ln)
+    f4_e = next(
+        i for i, ln in enumerate(lines_4[f4_s - 1 :], f4_s) if "total += acc + x" in ln
+    )
+    _run_differential_refactoring_case(
+        tmp_path,
+        "four_level_forwarded_closure_chain",
+        four_lvl_src,
+        u1_bounds=(f4_s, f4_e),
+        expect_patch=False,
+        call_args_list=[([1, 2, 3],)],
+    )

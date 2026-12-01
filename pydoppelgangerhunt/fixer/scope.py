@@ -788,38 +788,84 @@ def _analyze_subroutine_conditional_live_ins(
             u_start_col=u_start_col,
             u_end_col=u_end_col,
         )
-        if enclosing_chain:
-            innermost_stmt_fn, enc_nonlocals, enc_outer_globals = (
-                _extract_chain_nonlocals_and_outer_globals(
-                    enclosing_chain,
-                    u_start,
-                    u_end,
-                    u_start_col=u_start_col,
-                    u_end_col=u_end_col,
-                )
-            )
-            imm_scope = _resolve_immediate_scope_in_fn(
-                innermost_stmt_fn,
-                u_start,
-                u_end,
-                u_start_col=u_start_col,
-                u_end_col=u_end_col,
-            )
-            in_enclosing_class_body = isinstance(imm_scope, ast.ClassDef)
-            enc_escaping = enc_nonlocals | enc_outer_globals
-            with _capture_unit_ctx_managers(unit_heuristic_mgrs, unit_wildcard_mgrs):
-                def_pre_bound = set(
-                    _find_enclosing_chain_definite_pre_bound(
+        if enclosing_chain or isinstance(mod_tree, ast.Module):
+            if enclosing_chain:
+                innermost_stmt_fn, enc_nonlocals, enc_outer_globals = (
+                    _extract_chain_nonlocals_and_outer_globals(
                         enclosing_chain,
                         u_start,
                         u_end,
                         u_start_col=u_start_col,
                         u_end_col=u_end_col,
-                        mod_tree=mod_tree,
-                        strict_with_suppression=strict_with_flag,
-                        extra_non_suppressing_ctx_managers=extra_non_sup,
                     )
                 )
+                imm_scope = _resolve_immediate_scope_in_fn(
+                    innermost_stmt_fn,
+                    u_start,
+                    u_end,
+                    u_start_col=u_start_col,
+                    u_end_col=u_end_col,
+                )
+            else:
+                enc_nonlocals = set()
+                enc_outer_globals = set()
+                imm_scope = _resolve_immediate_scope_in_fn(
+                    mod_tree,
+                    u_start,
+                    u_end,
+                    u_start_col=u_start_col,
+                    u_end_col=u_end_col,
+                )
+            in_enclosing_class_body = isinstance(imm_scope, ast.ClassDef)
+            enc_escaping = enc_nonlocals | enc_outer_globals
+            with _capture_unit_ctx_managers(unit_heuristic_mgrs, unit_wildcard_mgrs):
+                if enclosing_chain:
+                    def_pre_bound = set(
+                        _find_enclosing_chain_definite_pre_bound(
+                            enclosing_chain,
+                            u_start,
+                            u_end,
+                            u_start_col=u_start_col,
+                            u_end_col=u_end_col,
+                            mod_tree=mod_tree,
+                            strict_with_suppression=strict_with_flag,
+                            extra_non_suppressing_ctx_managers=extra_non_sup,
+                        )
+                    )
+                else:
+                    mod_body = (
+                        mod_tree.body if isinstance(mod_tree, ast.Module) else ()
+                    )
+                    prior_mod_stmts = [
+                        stmt
+                        for stmt in mod_body
+                        if int(
+                            getattr(stmt, "end_lineno", None)
+                            or getattr(stmt, "lineno", 0)
+                            or 0
+                        )
+                        < u_start
+                    ]
+                    if prior_mod_stmts:
+                        mod_sup_prov = _apply_exit_protocol_patch_scan(
+                            _seed_scope_suppress_aliases(
+                                mod_tree,
+                                mod_tree=mod_tree,
+                                u_start=1,
+                                extra_non_suppressing_ctx_managers=extra_non_sup,
+                                strict_with_suppression=strict_with_flag,
+                            ),
+                            scan_exit_protocol_patches(mod_tree),
+                        )
+                        mod_def_assigned, _ = _analyze_block_assignment(
+                            prior_mod_stmts,
+                            suppress_aliases=mod_sup_prov,
+                            strict_with_suppression=strict_with_flag,
+                            extra_non_suppressing_ctx_managers=extra_non_sup,
+                        )
+                        def_pre_bound = set(mod_def_assigned)
+                    else:
+                        def_pre_bound = set()
                 if isinstance(imm_scope, ast.ClassDef):
                     prior_cls_stmts = [
                         stmt
@@ -832,8 +878,15 @@ def _analyze_subroutine_conditional_live_ins(
                         < u_start
                     ]
                     if prior_cls_stmts:
+                        cls_sup_prov = _seed_scope_suppress_aliases(
+                            imm_scope,
+                            mod_tree=mod_tree,
+                            extra_non_suppressing_ctx_managers=extra_non_sup,
+                            strict_with_suppression=strict_with_flag,
+                        )
                         cls_def_assigned, _ = _analyze_block_assignment(
                             prior_cls_stmts,
+                            suppress_aliases=cls_sup_prov,
                             strict_with_suppression=strict_with_flag,
                             extra_non_suppressing_ctx_managers=extra_non_sup,
                         )
@@ -923,10 +976,19 @@ def _analyze_subroutine_conditional_live_ins(
                 elif in_enclosing_class_body or v not in def_pre_bound:
                     rejected_escaping_vars.add(v)
             enclosing_chain_locals: Set[str] = set()
-            for _cs, _ce, c_node in enclosing_chain:
-                if isinstance(c_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    enclosing_chain_locals.update(_extract_strict_fn_local_names(c_node))
-                    enclosing_chain_locals.update(_extract_arg_names_tuple(c_node.args))
+            if enclosing_chain:
+                for _cs, _ce, c_node in enclosing_chain:
+                    if isinstance(c_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        enclosing_chain_locals.update(
+                            _extract_strict_fn_local_names(c_node)
+                        )
+                        enclosing_chain_locals.update(
+                            _extract_arg_names_tuple(c_node.args)
+                        )
+            elif isinstance(mod_tree, ast.Module):
+                enclosing_chain_locals.update(
+                    _collect_scope_direct_bindings(mod_tree.body).locals
+                )
             if isinstance(imm_scope, ast.ClassDef):
                 enclosing_chain_locals.update(
                     _collect_scope_direct_bindings(imm_scope.body).locals
@@ -1112,10 +1174,23 @@ def _evaluate_unit_closure_and_lexical_hazards(
         return
     if u_start > 0 and mod_tree is not None:
         if "severed_closure_cell" not in hazards:
+            hazard_cand_stmts: Sequence[ast.stmt] = (
+                tree.body
+                if (
+                    not is_subroutine
+                    and unit.get("kind") == "closure"
+                    and isinstance(tree, ast.Module)
+                    and len(tree.body) == 1
+                    and isinstance(
+                        tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)
+                    )
+                )
+                else candidate_stmts
+            )
             with collect_heuristic_ctx_managers() as cell_heur_mgrs, collect_wildcard_ctx_managers() as cell_wc_mgrs:
                 hazard_res = _evaluate_severed_closure_cell_hazard(
                     _UnitClosureHazardContext(
-                        candidate_stmts=candidate_stmts,
+                        candidate_stmts=hazard_cand_stmts,
                         mod_tree=mod_tree,
                         u_start=u_start,
                         u_end=u_end,
@@ -1295,10 +1370,15 @@ def _collect_enclosing_locals_and_shadowed_builtins(
     enc: _UnitEnclosingContext,
     *,
     is_subroutine: bool = False,
+    unit_kind: str = "",
 ) -> Tuple[Set[str], Set[str]]:
     """Collects enclosing function locals and builtin names shadowed in active lexical scopes."""
     enclosing_fn_locals: Set[str] = set()
     imm_cls_locals: Set[str] = set()
+    executes_in_class_body = is_subroutine or unit_kind in (
+        "comprehension",
+        "complex_expr",
+    )
     if enc.enclosing_chain:
         for _cs, _ce, c_node in enc.enclosing_chain:
             if isinstance(c_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1310,37 +1390,32 @@ def _collect_enclosing_locals_and_shadowed_builtins(
             elif isinstance(c_node, _COMPREHENSION_TYPES):
                 for gen in c_node.generators:
                     enclosing_fn_locals.update(_extract_target_bound_names(gen.target))
-        innermost_fn = enc.enclosing_chain[-1][2]
-        imm_scope = _resolve_immediate_scope_in_fn(
-            innermost_fn,
-            enc.u_start,
-            enc.u_end,
-            u_start_col=enc.resolved_s_col,
-            u_end_col=enc.resolved_e_col,
-        )
-        if isinstance(imm_scope, ast.ClassDef):
-            imm_cls_locals.update(_collect_scope_direct_bindings(imm_scope.body).locals)
-            imm_cls_locals.update(_extract_node_type_param_names(imm_scope))
+        imm_root: Optional[ast.AST] = enc.enclosing_chain[-1][2]
     elif isinstance(enc.mod_tree, ast.Module) and enc.u_start > 0:
+        imm_root = enc.mod_tree
+    else:
+        imm_root = None
+    if imm_root is not None:
         imm_scope = _resolve_immediate_scope_in_fn(
-            enc.mod_tree,
+            imm_root,
             enc.u_start,
             enc.u_end,
             u_start_col=enc.resolved_s_col,
             u_end_col=enc.resolved_e_col,
         )
         if isinstance(imm_scope, ast.ClassDef):
-            imm_cls_locals.update(_collect_scope_direct_bindings(imm_scope.body).locals)
+            if executes_in_class_body:
+                imm_cls_locals.update(
+                    _collect_scope_direct_bindings(imm_scope.body).locals
+                )
             imm_cls_locals.update(_extract_node_type_param_names(imm_scope))
     mod_locals: Set[str] = (
         set(
-            _collect_scope_direct_bindings(
-                enc.mod_tree.body, include_imports=False
-            ).locals
+            _extract_single_node_local_names(
+                enc.mod_tree, ignore_stdlib_builtin_imports=True
+            )
         )
-        if is_subroutine
-        and not enc.enclosing_chain
-        and isinstance(enc.mod_tree, ast.Module)
+        if isinstance(enc.mod_tree, ast.Module)
         else set()
     )
     shadowed = (
@@ -1366,6 +1441,8 @@ def _compute_unit_inputs_and_receivers(
     all_receivers: Set[str],
     enclosing_fn_locals: AbstractSet[str] = frozenset(),
     shadowed_builtins: AbstractSet[str] = frozenset(),
+    has_explicit_no_receiver: bool = False,
+    is_subroutine: bool = False,
 ) -> _UnitInputsAndReceivers:
     """Computes ordered helper inputs, free variables, and instance/class receiver bindings."""
     is_class_rec = rec_kind == "class"
@@ -1390,12 +1467,35 @@ def _compute_unit_inputs_and_receivers(
     param_map = {
         p["name"].lstrip("*"): p.get("kind", "pos") for p in visitor.param_details
     }
+    all_attrs = visitor.attrs_read + visitor.attrs_written
+    if has_explicit_no_receiver:
+        inputs.sort(key=lambda v: _rank_param_kind(v, param_map, receiver_names=()))
+        return _UnitInputsAndReceivers(
+            free_vars=free_vars,
+            inputs=inputs,
+            all_attrs=all_attrs,
+            has_instance_binding=False,
+            has_class_binding=False,
+            binding_kind=None,
+            has_receiver_access=False,
+        )
+
+    if rec_param:
+        rank_receivers: Tuple[str, ...] = (rec_param,)
+    elif rec_kind == "class":
+        rank_receivers = ("cls", "klass")
+    elif rec_kind == "instance":
+        rank_receivers = ("self", "this")
+    elif not is_subroutine and visitor.params:
+        first_param = visitor.params[0]
+        rank_receivers = (first_param,) if first_param in all_receivers else ()
+    else:
+        rank_receivers = tuple(all_receivers)
     inputs.sort(
         key=lambda v: _rank_param_kind(
-            v, param_map, receiver_names=tuple(all_receivers)
+            v, param_map, receiver_names=rank_receivers
         )
     )
-    all_attrs = visitor.attrs_read + visitor.attrs_written
     has_instance_binding = any(
         r in visitor.loads
         or r in visitor.params
@@ -1416,13 +1516,8 @@ def _compute_unit_inputs_and_receivers(
     )
     binding_kind = _determine_binding_kind(has_instance_binding, has_class_binding)
     primary_rec = rec_param or ("cls" if is_class_rec else None)
-    _normalize_receiver_order(
-        inputs,
-        has_instance_binding,
-        has_class_binding,
-        primary_receiver=primary_rec,
-        param_map=param_map,
-    )
+    if rank_receivers:
+        _normalize_receiver_order(inputs, has_instance_binding, has_class_binding, primary_receiver=primary_rec, param_map=param_map)
     has_receiver_access = bool(
         any(
             r in visitor.loads or any(a.startswith(f"{r}.") for a in all_attrs)
@@ -1531,6 +1626,7 @@ class _UnitVisitorSetup(NamedTuple):
     all_receivers: Set[str]
     hazards: List[str]
     has_class_scoped_type_params: bool
+    has_explicit_no_receiver: bool = False
 
 
 def _resolve_unit_is_subroutine(
@@ -1564,6 +1660,11 @@ def _run_unit_visitor_and_initial_hazards(
     """Runs _ScopeVisitor on the parsed unit AST and collects baseline control-flow hazards."""
     rec_param = unit.get("receiver_param")
     rec_kind = unit.get("receiver_kind")
+    has_explicit_no_receiver = bool(
+        rec_kind in ("static", "none")
+        or unit.get("is_static")
+        or ("receiver_kind" in unit and unit.get("receiver_kind") is None)
+    )
     inst_receivers: Set[str] = {"self", "this"}
     class_receivers: Set[str] = {"cls", "klass"}
     if rec_param:
@@ -1575,6 +1676,7 @@ def _run_unit_visitor_and_initial_hazards(
         source_lines=split_source_lines(parsed.cand_text),
         is_subroutine=is_subroutine,
         receiver_names=tuple(all_receivers),
+        is_closure=not is_subroutine and unit.get("kind") == "closure",
     )
     visitor.visit(parsed.tree)
 
@@ -1611,6 +1713,7 @@ def _run_unit_visitor_and_initial_hazards(
         all_receivers=all_receivers,
         hazards=hazards,
         has_class_scoped_type_params=has_class_scoped_type_params,
+        has_explicit_no_receiver=has_explicit_no_receiver,
     )
 
 
@@ -1756,7 +1859,10 @@ def _inspect_unit_scope_impl(
         )
         enclosing_fn_locals, shadowed_builtins = (
             _collect_enclosing_locals_and_shadowed_builtins(
-                visitor, enc, is_subroutine=is_subroutine
+                visitor,
+                enc,
+                is_subroutine=is_subroutine,
+                unit_kind=str(unit.get("kind") or ""),
             )
         )
 
@@ -1793,6 +1899,8 @@ def _inspect_unit_scope_impl(
             all_receivers=setup.all_receivers,
             enclosing_fn_locals=enclosing_fn_locals,
             shadowed_builtins=shadowed_builtins,
+            has_explicit_no_receiver=setup.has_explicit_no_receiver,
+            is_subroutine=is_subroutine,
         )
 
         all_deleted = _extract_deleted_names(candidate_stmts) | visitor.deleted_names
@@ -2032,10 +2140,20 @@ def ensure_unit_scope_closure_mode(
         non_suppressing_ctx_managers,
         unit.get("non_suppressing_ctx_managers"),
     )
+    raw_unit_scope = unit.get("scope")
     eff_scope: Optional[Dict[str, Any]] = (
-        scope
-        if scope is not None
-        else (unit.get("scope") if isinstance(unit.get("scope"), dict) else None)
+        dict(scope)
+        if isinstance(scope, Mapping) and not isinstance(scope, dict)
+        else scope
+        if isinstance(scope, dict)
+        else (
+            dict(raw_unit_scope)
+            if isinstance(raw_unit_scope, Mapping)
+            and not isinstance(raw_unit_scope, dict)
+            else raw_unit_scope
+            if isinstance(raw_unit_scope, dict)
+            else None
+        )
     )
     if eff_scope is not None and (
         scope_matches_closure_mode(
@@ -2271,7 +2389,14 @@ def _combine_unit_scope_dicts(
         "local_imports": _merge_list("local_imports"),
         "local_imports_by_unit": local_imports_by_unit,
         "yield_expr_names": yield_expr_names,
-        "is_async": _or_bool("is_async"),
+        "is_async": (
+            None
+            if (
+                info1.get("is_async") is None
+                or (info2 is not None and info2.get("is_async") is None)
+            )
+            else _or_bool("is_async")
+        ),
         "conditional_outputs": _merge_list("conditional_outputs"),
         "definite_stores": definite_stores,
         "has_instance_binding": has_instance_binding,

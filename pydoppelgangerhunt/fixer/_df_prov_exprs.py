@@ -38,6 +38,7 @@ from pydoppelgangerhunt.fixer._df_with_rules import (
     _is_pathlib_path_expr,
     _is_proven_non_suppressing_call,
     _is_proven_non_suppressing_target_expr,
+    _is_pure_literal_iter_expr,
     _is_pure_non_mutating_ctx_call,
     _is_suppress_alias_target_expr,
     _iter_comp_target_eval_exprs,
@@ -46,7 +47,94 @@ from pydoppelgangerhunt.fixer._df_with_rules import (
     _resolve_tracked_factory_qualname,
     _unpack_fallback_rhs_is_suspicious,
 )
-from pydoppelgangerhunt.parser import iter_nested_scope_header_nodes
+from pydoppelgangerhunt.parser import (
+    iter_nested_scope_header_nodes,
+    iter_shallow_scope_nodes,
+)
+
+
+def _comp_body_has_named_expr(
+    comp: Union[ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp],
+) -> bool:
+    """Returns True when a comprehension contains any NamedExpr outside generators[0].iter."""
+    roots: List[ast.AST] = (
+        [comp.key, comp.value] if isinstance(comp, ast.DictComp) else [comp.elt]
+    )
+    for idx, gen in enumerate(comp.generators):
+        if idx > 0:
+            roots.append(gen.iter)
+        roots.extend(_iter_comp_target_eval_exprs(gen.target))
+        roots.extend(gen.ifs)
+    return any(isinstance(curr, ast.NamedExpr) for curr in iter_shallow_scope_nodes(roots))
+
+
+def _collect_comp_walrus_targets(
+    comp: Union[ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp],
+) -> List[str]:
+    """Collects all NamedExpr target variable names inside comp (outside inner def/class/lambda)."""
+    names: List[str] = []
+    stack: List[ast.AST] = [comp]
+    while stack:
+        curr = stack.pop()
+        if isinstance(curr, ast.NamedExpr) and isinstance(curr.target, ast.Name):
+            names.append(curr.target.id)
+        if curr is not comp and isinstance(curr, _INNER_SCOPE_TYPES):
+            stack.extend(iter_nested_scope_header_nodes(curr))
+            continue
+        stack.extend(ast.iter_child_nodes(curr))
+    return names
+
+
+def _eval_comp_body_pass(
+    comp: Union[ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp],
+    prov: _SuppressProvenance,
+    *,
+    extra_non_suppressing_ctx_managers: AbstractSet[str],
+    _comp_depth: int,
+) -> _SuppressProvenance:
+    """Evaluates one conservative iteration of comprehension clauses after generators[0].iter."""
+    cur = prov
+    is_genexp = isinstance(comp, ast.GeneratorExp)
+    for idx, gen in enumerate(comp.generators):
+        if idx > 0:
+            cur = _update_suppress_provenance_from_expr_walrus(
+                (gen.iter,),
+                cur,
+                allow_positive=False,
+                extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+                _comp_depth=_comp_depth + 1,
+            )
+            if not is_genexp and cur.cross_scope_mutated and (
+                gen.is_async or not _is_pure_literal_iter_expr(gen.iter)
+            ):
+                cur = cur.apply_cross_scope_invalidation()
+        tgt_exprs = tuple(_iter_comp_target_eval_exprs(gen.target))
+        if tgt_exprs:
+            cur = _update_suppress_provenance_from_expr_walrus(
+                tgt_exprs,
+                cur,
+                allow_positive=False,
+                extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+                _comp_depth=_comp_depth + 1,
+            )
+        if gen.ifs:
+            cur = _update_suppress_provenance_from_expr_walrus(
+                gen.ifs,
+                cur,
+                allow_positive=False,
+                extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+                _comp_depth=_comp_depth + 1,
+            )
+    elt_exprs: Tuple[ast.AST, ...] = (
+        (comp.key, comp.value) if isinstance(comp, ast.DictComp) else (comp.elt,)
+    )
+    return _update_suppress_provenance_from_expr_walrus(
+        elt_exprs,
+        cur,
+        allow_positive=False,
+        extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+        _comp_depth=_comp_depth + 1,
+    )
 
 
 def _update_suppress_provenance_from_expr_walrus(
@@ -55,6 +143,7 @@ def _update_suppress_provenance_from_expr_walrus(
     *,
     allow_positive: bool = True,
     extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
+    _comp_depth: int = 0,
 ) -> _SuppressProvenance:
     """Updates provenance from walrus bindings and cross-scope calls/suspensions in evaluation order."""
     # Phase codes:
@@ -62,7 +151,7 @@ def _update_suppress_provenance_from_expr_walrus(
     # 1 = bind NamedExpr target
     # 2 = snapshot Call callee provenance
     # 3 = post-Call cross-scope invalidation (using pre-arg callee provenance)
-    # 4 = post-Await/Yield/YieldFrom cross-scope invalidation
+    # 4 = post-Await/Yield/YieldFrom/comprehension-iter cross-scope invalidation
     w_stack: List[Tuple[ast.AST, bool, int]] = [
         (root, allow_positive, 0) for root in reversed(tuple(expr_roots))
     ]
@@ -106,6 +195,42 @@ def _update_suppress_provenance_from_expr_walrus(
                 )
             continue
         if isinstance(w_curr, _COMPREHENSION_TYPES):
+            is_genexp = isinstance(w_curr, ast.GeneratorExp)
+            if _comp_body_has_named_expr(w_curr) and _comp_depth < 6:
+                if w_curr.generators:
+                    g0 = w_curr.generators[0]
+                    prov = _update_suppress_provenance_from_expr_walrus(
+                        (g0.iter,),
+                        prov,
+                        allow_positive=cur_allow_pos,
+                        extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+                        _comp_depth=_comp_depth + 1,
+                    )
+                    if prov.cross_scope_mutated and (
+                        g0.is_async or not _is_pure_literal_iter_expr(g0.iter)
+                    ):
+                        prov = prov.apply_cross_scope_invalidation()
+                comp_entry = prov
+                converged = False
+                for _ in range(8):
+                    iter_prov = _eval_comp_body_pass(
+                        w_curr,
+                        comp_entry,
+                        extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+                        _comp_depth=_comp_depth,
+                    )
+                    back_edge = comp_entry.merge_branch_conservative(iter_prov)
+                    if back_edge == comp_entry:
+                        converged = True
+                        break
+                    comp_entry = back_edge
+                if not converged:
+                    if comp_entry.cross_scope_mutated:
+                        comp_entry = comp_entry.apply_cross_scope_invalidation()
+                    for t_name in _collect_comp_walrus_targets(w_curr):
+                        comp_entry = comp_entry.with_suspicious_alias(t_name)
+                prov = comp_entry
+                continue
             if isinstance(w_curr, ast.DictComp):
                 w_stack.append((w_curr.value, False, 0))
                 w_stack.append((w_curr.key, False, 0))
@@ -120,6 +245,11 @@ def _update_suppress_provenance_from_expr_walrus(
                         tuple(_iter_comp_target_eval_exprs(gen.target))
                     ):
                         w_stack.append((tgt_sub, False, 0))
+                    if (
+                        (idx == 0 or not is_genexp)
+                        and (gen.is_async or not _is_pure_literal_iter_expr(gen.iter))
+                    ):
+                        w_stack.append((gen.iter, False, 4))
                     w_stack.append((gen.iter, cur_allow_pos and idx == 0, 0))
             continue
         if isinstance(w_curr, _INNER_SCOPE_TYPES):

@@ -50,10 +50,12 @@ from pydoppelgangerhunt.fixer._df_closures import (
 from pydoppelgangerhunt.fixer._df_non_raising import (
     _apply_non_raising_expr_walrus_updates,
     _apply_non_raising_stmt_safe_updates,
+    _apply_target_unpack_safe_updates,
     _check_and_advance_non_raising_seq,
     _is_non_raising_expr,
     _is_valid_suppress_or_null_call_signature,
     _non_raising_stmt_terminates,
+    _snapshot_non_raising_rhs_states,
 )
 from pydoppelgangerhunt.fixer._df_prov_exprs import (
     _advance_clause_entry_prov,
@@ -115,6 +117,7 @@ from pydoppelgangerhunt.fixer._df_with_rules import (
 from pydoppelgangerhunt.parser import (
     iter_func_def_annotation_nodes,
     iter_nested_scope_header_nodes,
+    iter_shallow_scope_nodes,
 )
 
 
@@ -171,15 +174,11 @@ def _classify_func_def_ctx_manager_kind(
         if isinstance(curr, (ast.Yield, ast.YieldFrom)) and in_try_or_with:
             return _FuncDefCtxKind.SUPPRESSOR
         if isinstance(curr, ast.Return) and curr.value is not None:
-            val_stack: List[ast.AST] = [curr.value]
-            while val_stack:
-                v_curr = val_stack.pop()
-                if _is_suppress_alias_target_expr(v_curr, fn_prov):
-                    return _FuncDefCtxKind.SUPPRESSOR
-                if isinstance(v_curr, _INNER_SCOPE_TYPES):
-                    val_stack.extend(iter_nested_scope_header_nodes(v_curr))
-                    continue
-                val_stack.extend(ast.iter_child_nodes(v_curr))
+            if any(
+                _is_suppress_alias_target_expr(v_curr, fn_prov)
+                for v_curr in iter_shallow_scope_nodes((curr.value,))
+            ):
+                return _FuncDefCtxKind.SUPPRESSOR
             if (
                 not found_suspicious
                 and not _is_proven_non_suppressing_call(
@@ -771,6 +770,41 @@ def _has_unsafe_cross_scope_decorators(
     )
 
 
+def _class_def_has_external_header_effects(
+    cls_stmt: ast.ClassDef, prov: _SuppressProvenance
+) -> bool:
+    """Returns True when cls_stmt decorators, keywords, or non-object bases can trigger cross-scope code."""
+    return (
+        bool(cls_stmt.decorator_list)
+        or bool(cls_stmt.keywords)
+        or any(
+            not (
+                isinstance(b, ast.Name)
+                and _is_unshadowed_builtin_symbol(b.id, frozenset({"object"}), prov)
+            )
+            for b in cls_stmt.bases
+        )
+    )
+
+
+def _merge_conservative_expr_prov(
+    exprs: Sequence[ast.AST],
+    prov: _SuppressProvenance,
+    *,
+    extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
+) -> _SuppressProvenance:
+    """Conservatively merges non-positive provenance updates from exprs into prov."""
+    if not exprs:
+        return prov
+    expr_prov = _advance_prov_through_exprs(
+        exprs,
+        prov,
+        allow_positive=False,
+        extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+    )
+    return prov.merge_branch_conservative(expr_prov)
+
+
 def _apply_class_def_external_effects(
     cls_stmt: ast.ClassDef,
     prov: _SuppressProvenance,
@@ -786,17 +820,7 @@ def _apply_class_def_external_effects(
         extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
     )
     prov = _apply_nested_cross_scope_effects(cls_stmt, prov, ctx)
-    if prov.cross_scope_mutated and (
-        bool(cls_stmt.decorator_list)
-        or bool(cls_stmt.keywords)
-        or any(
-            not (
-                isinstance(b, ast.Name)
-                and _is_unshadowed_builtin_symbol(b.id, frozenset({"object"}), prov)
-            )
-            for b in cls_stmt.bases
-        )
-    ):
+    if prov.cross_scope_mutated and _class_def_has_external_header_effects(cls_stmt, prov):
         prov = prov.apply_cross_scope_invalidation()
     return prov
 
@@ -822,15 +846,11 @@ def _update_scope_def_stmt_provenance(
             allow_positive=allow_pos,
             extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
         )
-        ann_nodes = tuple(iter_func_def_annotation_nodes(stmt))
-        if ann_nodes:
-            ann_prov = _advance_prov_through_exprs(
-                ann_nodes,
-                prov,
-                allow_positive=False,
-                extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
-            )
-            prov = prov.merge_branch_conservative(ann_prov)
+        prov = _merge_conservative_expr_prov(
+            tuple(iter_func_def_annotation_nodes(stmt)),
+            prov,
+            extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
+        )
         prov = _apply_nested_cross_scope_effects(stmt, prov, ctx)
         if prov.cross_scope_mutated and _has_unsafe_cross_scope_decorators(
             stmt.decorator_list, prov
@@ -880,10 +900,11 @@ def _run_loop_body_prov_fixpoint(
     *,
     recheck_test: Optional[ast.AST] = None,
 ) -> Tuple[_SuppressProvenance, _ProvWalkResult]:
-    """Iterates loop-body provenance to a bounded fixed point so loop-carried rebinds propagate across back-edges."""
+    """Iterates loop-body provenance to a bounded fixed point, failing closed if non-convergent."""
     loop_entry = entry_prov
-    max_iters = 8 if ctx.depth < 3 else (2 if ctx.depth < 6 else 1)
+    max_iters = 8 if ctx.depth < 8 else (4 if ctx.depth < 16 else 2)
     b_res = _ProvWalkResult(loop_entry, loop_entry, False)
+    converged = False
     for _ in range(max_iters):
         b_res = _walk_child_stmts_prov(body_stmts, loop_entry, ctx, in_branch=True)
         back_edge = (
@@ -899,8 +920,19 @@ def _run_loop_body_prov_fixpoint(
             )
             back_edge = back_edge.merge_branch_conservative(retested)
         if back_edge == loop_entry:
+            converged = True
             break
         loop_entry = back_edge
+    if not converged:
+        fallback_nodes: Tuple[ast.AST, ...] = (
+            (*body_stmts, recheck_test)
+            if isinstance(recheck_test, ast.AST)
+            else tuple(body_stmts)
+        )
+        loop_entry = _conservatively_update_prov_at_depth_limit(
+            fallback_nodes, loop_entry
+        )
+        b_res = _ProvWalkResult(loop_entry, loop_entry, False)
     return loop_entry, b_res
 
 
@@ -967,7 +999,12 @@ def _update_loop_or_if_stmt_provenance(
         allow_positive=allow_pos,
         extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
     )
-    loop_fixed, b_res = _run_loop_body_prov_fixpoint(stmt.body, iter_prov, ctx)
+    loop_fixed, b_res = _run_loop_body_prov_fixpoint(
+        stmt.body,
+        iter_prov,
+        ctx,
+        recheck_test=None if isinstance(stmt.target, ast.Name) else stmt.target,
+    )
     o_base = prov.merge_branch_conservative(loop_fixed)
     o_res = (
         _walk_child_stmts_prov(stmt.orelse, o_base, ctx, in_branch=True)
@@ -1638,24 +1675,49 @@ def _stmt_cannot_raise_in_suppress(
             and all(_is_non_raising_store_target(t, stmt.value) for t in stmt.targets)
         )
     if isinstance(stmt, ast.AnnAssign):
-        if not _is_non_raising_expr(
-            stmt.annotation,
-            safe_names,
-            safe_bool_names,
-            strict_names=strict_names,
-            _depth=_depth + 1,
-        ):
-            return False
-        return (stmt.value is None and isinstance(stmt.target, ast.Name)) or (
-            stmt.value is not None
-            and _is_non_raising_expr(
+        if stmt.value is None:
+            if not isinstance(stmt.target, ast.Name):
+                return False
+            ann_safe: AbstractSet[str] = safe_names
+            ann_bool: AbstractSet[str] = safe_bool_names
+        else:
+            if not (
+                _is_non_raising_expr(
+                    stmt.value,
+                    safe_names,
+                    safe_bool_names,
+                    strict_names=strict_names,
+                    _depth=_depth + 1,
+                )
+                and _is_non_raising_store_target(stmt.target, stmt.value)
+            ):
+                return False
+            post_safe = set(safe_names)
+            post_bool = set(safe_bool_names)
+            rhs_snaps = _snapshot_non_raising_rhs_states(
                 stmt.value,
-                safe_names,
-                safe_bool_names,
+                post_safe,
+                post_bool,
                 strict_names=strict_names,
                 _depth=_depth + 1,
             )
-            and _is_non_raising_store_target(stmt.target, stmt.value)
+            _apply_target_unpack_safe_updates(
+                stmt.target,
+                stmt.value,
+                post_safe,
+                post_bool,
+                strict_names=strict_names,
+                rhs_snapshots=rhs_snaps,
+                _depth=_depth + 1,
+            )
+            ann_safe = post_safe
+            ann_bool = post_bool
+        return _is_non_raising_expr(
+            stmt.annotation,
+            ann_safe,
+            ann_bool,
+            strict_names=strict_names,
+            _depth=_depth + 1,
         )
     if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
         if stmt.decorator_list:
@@ -1670,16 +1732,17 @@ def _stmt_cannot_raise_in_suppress(
         if eager_sets is None:
             return False
         eager_safe, eager_bool = eager_sets
-        return all(
+        ann_nodes = tuple(iter_func_def_annotation_nodes(stmt))
+        return (
             _check_and_advance_non_raising_seq(
-                (ann,),
+                ann_nodes,
                 eager_safe,
                 eager_bool,
                 strict_names=strict_names,
+                conditional_from_idx=0,
                 _depth=_depth + 1,
             )
             is not None
-            for ann in iter_func_def_annotation_nodes(stmt)
         )
     if isinstance(stmt, ast.If):
         test_sets = _check_and_advance_non_raising_seq(

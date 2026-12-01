@@ -2067,11 +2067,8 @@ def test_scope_visitor_pep695_type_params_and_type_alias(tmp_path: Path) -> None
     assert "V" in scope_def["inputs"]
 
 
-def test_subroutine_local_import_skips_downstream_read_scan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Verifies that subroutines with only local imports do not invoke collect_downstream_read_names."""
-    import pydoppelgangerhunt.fixer.scope as scope_mod
+def test_merge_type_params_variants() -> None:
+    """Verifies _merge_type_params merges matching/conflicting bounds, defaults, and parameter kinds."""
     from pydoppelgangerhunt.fixer.scope import _merge_type_params
 
     assert _merge_type_params(["T: int"], ["T: int"]) == ["T: int"]
@@ -2083,7 +2080,14 @@ def test_subroutine_local_import_skips_downstream_read_scan(
     assert _merge_type_params(["T"], []) == ["T"]
     assert _merge_type_params([], ["U"]) == ["U"]
 
-    calls: list[ set[str] ] = []
+
+def test_subroutine_local_import_pruned_via_downstream_read_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies subroutines with local imports query downstream reads and prune unread import bindings."""
+    import pydoppelgangerhunt.fixer.scope as scope_mod
+
+    calls: list[set[str]] = []
 
     def _spy_downstream(*args: Any, **kwargs: Any) -> set[str]:
         calls.append(set(kwargs.get("candidates") or ()))
@@ -2459,3 +2463,201 @@ def test_async_genexp_implicit_classmethods_and_inline_suite_body_slicing() -> N
     assert _extract_unit_body_lines(
         {"name": "outer:inner", "start": 1, "end": 2}, src_colon.splitlines(keepends=True)
     ) == ["def inner():\n", "    return 1\n"]
+
+
+def test_subroutine_legacy_kinds_single_line_def_cols_and_scope_invariants() -> None:
+    """Verifies legacy subroutine classification, PEP 227 class builtins, module cond live-ins, and closure headers."""
+    from types import MappingProxyType
+    from pydoppelgangerhunt.fixer.scope import (
+        SCOPE_SCHEMA_VERSION,
+        _combine_unit_scope_dicts,
+        ensure_unit_scope_closure_mode,
+        inspect_single_unit_scope,
+    )
+    from pydoppelgangerhunt.fixer.source import is_subroutine_unit
+
+    # Legacy subroutine kind snippet-only fails closed on embedded_return / missing enclosing context
+    sc_legacy = inspect_single_unit_scope(
+        {"kind": "basic_block", "source_code": "if flag:\n    return 1\nx = 2\n"}
+    )
+    assert sc_legacy["is_control_flow_safe"] is False
+    assert "embedded_return" in sc_legacy["control_flow_hazards"]
+
+    # Sub-line unit inside single-line def is classified as subroutine, not whole function
+    one_line_def = "def f(a): x = 1; cb = lambda: x; x = a + 1; res = cb(); return res\n"
+    stmt_s = one_line_def.index("x = a + 1")
+    stmt_e = one_line_def.index("; return")
+    u_sub_one = {
+        "start": 1,
+        "end": 1,
+        "start_col": stmt_s,
+        "end_col": stmt_e,
+        "source_text": one_line_def,
+    }
+    assert is_subroutine_unit(u_sub_one, source_text=one_line_def) is True
+    sc_sub_one = inspect_single_unit_scope(u_sub_one, tree=ast.parse(one_line_def))
+    assert sc_sub_one["is_control_flow_safe"] is False
+    assert "severed_closure_cell" in sc_sub_one["control_flow_hazards"]
+
+    # PEP 227: class attributes/methods named after builtins do NOT shadow builtins inside methods
+    cls_pep227 = (
+        "class Dataset:\n"
+        "    id: int = 0\n"
+        "    def filter(self, pred):\n"
+        "        return pred\n"
+        "    def clean_a(self, items):\n"
+        "        return list(filter(None, items)), id(self)\n"
+    )
+    lines_227 = cls_pep227.splitlines()
+    m_start = next(i for i, ln in enumerate(lines_227, 1) if "def clean_a" in ln)
+    m_end = len(lines_227)
+    sc_method = inspect_single_unit_scope(
+        {
+            "name": "Dataset.clean_a",
+            "kind": "method",
+            "start": m_start,
+            "end": m_end,
+            "source_text": cls_pep227,
+        },
+        tree=ast.parse(cls_pep227),
+    )
+    assert "filter" not in sc_method["free_vars"]
+    assert "id" not in sc_method["free_vars"]
+    assert sc_method["inputs"] == ["self", "items"]
+
+    # Module-level conditional live-in (NameError) rejected when enclosing_chain is empty
+    mod_cond_src = "if flag:\n    x = 10\nif flag:\n    y = x + 1\n"
+    sc_mod_cond = inspect_single_unit_scope(
+        {
+            "name": "mod_cond",
+            "kind": "compound_block",
+            "start": 3,
+            "end": 4,
+            "source_text": mod_cond_src,
+        },
+        tree=ast.parse(mod_cond_src),
+    )
+    assert sc_mod_cond["is_control_flow_safe"] is False
+    assert "conditional_live_in" in sc_mod_cond["closure_hazard_reasons"]
+
+    # Top-level ClassDef header walrus rebind + suppressing with rejected
+    top_cls_src = (
+        "from contextlib import nullcontext, suppress\n"
+        "cm = nullcontext\n"
+        "class Box(object, _=(cm := suppress)):\n"
+        "    with cm(ValueError):\n"
+        "        v = compute()\n"
+        "    cb = lambda: v\n"
+    )
+    cb_ln = next(i for i, ln in enumerate(top_cls_src.splitlines(), 1) if "cb = lambda: v" in ln)
+    sc_top_cls = inspect_single_unit_scope(
+        {
+            "name": "top_cls_cb",
+            "kind": "basic_block",
+            "start": cb_ln,
+            "end": cb_ln,
+            "source_text": top_cls_src,
+            "closure_strictness": "pedantic",
+        },
+        tree=ast.parse(top_cls_src),
+    )
+    assert sc_top_cls["is_control_flow_safe"] is False
+
+    # Module-level imported builtin shadow behaves symmetrically with assignment shadow
+    mod_imp_shadow = "from mylib import id\ndef f(x):\n    return id(x)\n"
+    sc_imp_shadow = inspect_single_unit_scope(
+        {"name": "f", "kind": "function", "start": 2, "end": 3, "source_text": mod_imp_shadow},
+        tree=ast.parse(mod_imp_shadow),
+    )
+    assert "id" in sc_imp_shadow["free_vars"]
+
+    # Nested def closure header defaults capture enclosing local as free_var/input
+    clos_def_src = (
+        "def outer(scale):\n"
+        "    def inner(x=scale):\n"
+        "        return x + 1\n"
+        "    return inner\n"
+    )
+    sc_clos = inspect_single_unit_scope(
+        {"name": "outer.inner", "kind": "closure", "start": 2, "end": 3, "source_text": clos_def_src},
+        tree=ast.parse(clos_def_src),
+    )
+    assert "scale" in sc_clos["free_vars"]
+    assert "scale" in sc_clos["inputs"]
+
+    # Bare non-Name AnnAssign evaluates receiver/container without attribute/subscript store (PEP 526)
+    ann_src = "def f(obj):\n    obj.attr: int\n    return 1\n"
+    sc_ann = inspect_single_unit_scope(
+        {"name": "f", "kind": "function", "start": 1, "end": 3, "source_text": ann_src},
+        tree=ast.parse(ann_src),
+    )
+    assert sc_ann["attrs_read"] == []
+    assert sc_ann["attrs_written"] == []
+    ann_block = "obj.attr: int\n"
+    sc_ann_blk = inspect_single_unit_scope(
+        {"name": "blk", "kind": "compound_block", "start": 1, "end": 1, "source_text": ann_block},
+        tree=ast.parse(ann_block),
+    )
+    assert sc_ann_blk["inputs"] == ["obj"]
+    assert sc_ann_blk["attrs_written"] == []
+    assert sc_ann_blk["outputs"] == []
+
+    # Nested parameter named super does not set has_super on outer unit
+    sup_shadow_src = "def outer():\n    def inner(super):\n        return super()\n    return inner\n"
+    sc_sup = inspect_single_unit_scope(
+        {"name": "outer", "kind": "function", "start": 1, "end": 4, "source_text": sup_shadow_src},
+        tree=ast.parse(sup_shadow_src),
+    )
+    assert sc_sup["has_super"] is False
+
+    # Tri-state is_async=None preserved in _combine_unit_scope_dicts
+    base_info: dict[str, Any] = {
+        "inputs": [], "outputs": [], "stores": [], "free_vars": [], "nonlocals": [],
+        "globals": [], "nested_globals": [], "attrs_read": [], "attrs_written": [],
+        "param_details": [], "return_type": None, "control_flow_hazards": [],
+        "is_control_flow_safe": True, "has_yield": True, "has_return": False,
+        "local_imports": [], "yield_expr_names": [], "is_async": None,
+        "scope_schema_version": SCOPE_SCHEMA_VERSION, "closure_strictness": "strict",
+        "non_suppressing_ctx_managers": [],
+    }
+    combined_tri = _combine_unit_scope_dicts(base_info, None, {}, None)
+    assert combined_tri["is_async"] is None
+
+    # Non-dict Mapping unit["scope"] is honored by ensure_unit_scope_closure_mode
+    ro_scope = MappingProxyType(dict(base_info, is_async=False, has_yield=False))
+    resolved_ro = ensure_unit_scope_closure_mode({"scope": ro_scope}, None, "strict")
+    assert resolved_ro["scope_schema_version"] == SCOPE_SCHEMA_VERSION
+
+    # Non-semicolon single-line suite and clause/decorated column validation
+    suite_src = "def f(a, flag):\n    if flag: b = a + 1\n    return b\n"
+    suite_ln = suite_src.splitlines()[1]
+    b_col = suite_ln.index("b = a + 1")
+    sc_suite = inspect_single_unit_scope(
+        {
+            "name": "suite_stmt",
+            "kind": "basic_block",
+            "start": 2,
+            "end": 2,
+            "start_col": b_col,
+            "end_col": b_col + len("b = a + 1"),
+            "source_text": suite_src,
+        },
+        tree=ast.parse(suite_src),
+    )
+    assert sc_suite["inputs"] == ["a"]
+    assert sc_suite["outputs"] == ["b"]
+
+    # Tree-only column validation rejects out-of-bounds start_col on clause header and decorated def
+    clause_tree_src = "def f(flag):\n    if flag:\n        x = 1\n    else:\n        x = 2\n    return x\n"
+    sc_bad_clause = inspect_single_unit_scope(
+        {
+            "name": "bad_else_col",
+            "kind": "clause_branch",
+            "start": 4,
+            "end": 5,
+            "start_col": 999,
+            "source_code": "else:\n    x = 2\n",
+        },
+        tree=ast.parse(clause_tree_src),
+    )
+    assert "invalid_unit_columns" in sc_bad_clause["control_flow_hazards"]

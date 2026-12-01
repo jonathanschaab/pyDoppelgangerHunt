@@ -823,21 +823,22 @@ def test_async_with_nested_nullcontext_provenance_and_definite_assignment() -> N
     assert isinstance(async_fn, ast.AsyncFunctionDef)
     prov_async = _seed_scope_suppress_aliases(async_fn, mod_tree=async_tree)
 
+    expect_async_null = sys.version_info >= (3, 10)
     assert (
         _block_terminates(
             [async_fn.body[0]],
             suppress_aliases=prov_async,
             strict_with_suppression=True,
         )
-        is True
+        is expect_async_null
     )
     defs_a, conds_a = _analyze_block_assignment(
         async_fn.body[:1],
         suppress_aliases=prov_async,
         strict_with_suppression=True,
     )
-    assert "x" in defs_a
-    assert "x" not in conds_a
+    assert ("x" in defs_a) is expect_async_null
+    assert ("x" not in conds_a) is expect_async_null
 
     bound_a, term_a = _extract_block_definite_bindings_and_term(
         async_fn.body[:1],
@@ -845,8 +846,8 @@ def test_async_with_nested_nullcontext_provenance_and_definite_assignment() -> N
         suppress_aliases=prov_async,
         strict_with_suppression=True,
     )
-    assert bound_a == {"x"}
-    assert term_a is True
+    assert bound_a == ({"x"} if expect_async_null else set())
+    assert term_a is expect_async_null
 
     sc_async_cb = inspect_single_unit_scope(
         {
@@ -1508,6 +1509,10 @@ def test_with_provenance_multi_item_unpacking_rebinding_and_outer_suppress_inter
             True,
             False,
             id="module_level_match_mapping_rest_rebinds_cm",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 10),
+                reason="match/case syntax requires Python 3.10+",
+            ),
         ),
         pytest.param(
             (
@@ -1526,6 +1531,10 @@ def test_with_provenance_multi_item_unpacking_rebinding_and_outer_suppress_inter
             True,
             True,
             id="control_module_level_match_mapping_rest_unrelated_target",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 10),
+                reason="match/case syntax requires Python 3.10+",
+            ),
         ),
     ],
 )
@@ -1740,6 +1749,10 @@ def test_try_except_finally_unhandled_exception_preserves_handler_base() -> None
             "            cb = lambda: v",
             False,
             id="match_guard_cross_scope_mutator_invalidates_own_case_body",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 10),
+                reason="match/case syntax requires Python 3.10+",
+            ),
         ),
         pytest.param(
             (
@@ -1762,6 +1775,10 @@ def test_try_except_finally_unhandled_exception_preserves_handler_base() -> None
             "            cb = lambda: v",
             False,
             id="prior_match_guard_cross_scope_mutator_invalidates_later_case_body",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 10),
+                reason="match/case syntax requires Python 3.10+",
+            ),
         ),
         pytest.param(
             (
@@ -1786,6 +1803,10 @@ def test_try_except_finally_unhandled_exception_preserves_handler_base() -> None
             "                cb = lambda: v",
             False,
             id="prior_match_guard_cross_scope_mutator_invalidates_later_case_nested_seed",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 10),
+                reason="match/case syntax requires Python 3.10+",
+            ),
         ),
         pytest.param(
             (
@@ -1809,6 +1830,10 @@ def test_try_except_finally_unhandled_exception_preserves_handler_base() -> None
             "    cb = lambda: v",
             False,
             id="prior_match_guard_mutator_with_taken_restore_still_invalidates_post_match",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 10),
+                reason="match/case syntax requires Python 3.10+",
+            ),
         ),
         pytest.param(
             (
@@ -1831,6 +1856,10 @@ def test_try_except_finally_unhandled_exception_preserves_handler_base() -> None
             "                cb = lambda: v",
             False,
             id="prior_match_pattern_binding_cm_before_failed_guard_invalidates_later_seed",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 10),
+                reason="match/case syntax requires Python 3.10+",
+            ),
         ),
         pytest.param(
             (
@@ -1860,6 +1889,10 @@ def test_try_except_finally_unhandled_exception_preserves_handler_base() -> None
             "                    cb = lambda: v",
             True,
             id="control_benign_except_header_and_match_guard_preserve_proven_cm",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 10),
+                reason="match/case syntax requires Python 3.10+",
+            ),
         ),
     ],
 )
@@ -1997,11 +2030,24 @@ def test_clause_header_and_prior_match_guard_cross_scope_invalidation(
                 "    from contextlib import nullcontext as cm\n"
                 "    with cm():\n"
                 "        val = compute()\n"
-                "    cb = lambda: val\n"
+                "    res = val + 1\n"
             ),
-            "    cb = lambda: val",
+            "    res = val + 1",
             {"strict": True, "pedantic": True},
             id="control_direct_class_body_block_sees_class_local_nullcontext",
+        ),
+        pytest.param(
+            (
+                "from my_suppressors import SuppressAll as cm\n"
+                "\n"
+                "class Worker:\n"
+                "    with cm():\n"
+                "        val = compute()\n"
+                "    res = val + 1\n"
+            ),
+            "    res = val + 1",
+            {"strict": False, "pedantic": False},
+            id="direct_class_body_block_without_local_override_sees_module_suppressor",
         ),
     ],
 )
@@ -2455,37 +2501,37 @@ def test_assign_and_annassign_target_walrus_does_not_poison_rhs_provenance(
     [
         pytest.param(
             "        with contextlib.nullcontext(1, 2):\n",
-            "            v = step()\n",
+            "            v = 1\n",
             False,
             id="nullcontext_too_many_positional_args_raises_type_error",
         ),
         pytest.param(
             "        with contextlib.nullcontext(1, enter_result=2):\n",
-            "            v = step()\n",
+            "            v = 1\n",
             False,
             id="nullcontext_mixed_pos_and_kw_args_raises_type_error",
         ),
         pytest.param(
             "        with contextlib.nullcontext(unexpected=1):\n",
-            "            v = step()\n",
+            "            v = 1\n",
             False,
             id="nullcontext_unknown_keyword_raises_type_error",
         ),
         pytest.param(
             "        with contextlib.nullcontext(*items):\n",
-            "            v = step()\n",
+            "            v = 1\n",
             False,
             id="nullcontext_starred_args_may_raise_type_error",
         ),
         pytest.param(
             "        with contextlib.nullcontext(**kw):\n",
-            "            v = step()\n",
+            "            v = 1\n",
             False,
             id="nullcontext_double_starred_kwargs_may_raise_type_error",
         ),
         pytest.param(
             "        with contextlib.suppress(exc=ValueError):\n",
-            "            v = step()\n",
+            "            v = 1\n",
             False,
             id="suppress_keyword_arg_raises_type_error",
         ),
@@ -2505,8 +2551,8 @@ def test_nested_suppress_rejects_invalid_nullcontext_and_suppress_signatures(
     """Verifies _is_non_raising_suppress_or_null_with enforces exact call signatures inside suppress."""
     module_src = (
         "import contextlib\n"
-        "def run(step, items, kw):\n"
-        "    with contextlib.suppress(ValueError):\n"
+        "def run(items, kw):\n"
+        "    with contextlib.suppress(TypeError):\n"
         + with_header
         + body_line
         + "    cb = lambda: v\n"
@@ -3859,6 +3905,10 @@ def test_suppress_annassign_annotation_walrus_does_not_mark_rhs_safe(
             "        v = compute()\n",
             True,
             id="terminating_match_case_omitted_with_wildcard_survivor",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 10),
+                reason="match/case syntax requires Python 3.10+",
+            ),
         ),
         pytest.param(
             "    match cond:\n"
@@ -3869,6 +3919,10 @@ def test_suppress_annassign_annotation_walrus_does_not_mark_rhs_safe(
             "        v = compute()\n",
             True,
             id="terminating_match_case_omitted_with_implicit_fallthrough",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 10),
+                reason="match/case syntax requires Python 3.10+",
+            ),
         ),
         pytest.param(
             "    match cond:\n"
@@ -3880,6 +3934,10 @@ def test_suppress_annassign_annotation_walrus_does_not_mark_rhs_safe(
             "        v = compute()\n",
             False,
             id="adversarial_match_guard_walrus_still_taints_subsequent_cases",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 10),
+                reason="match/case syntax requires Python 3.10+",
+            ),
         ),
     ],
 )
@@ -5029,3 +5087,205 @@ def test_annassign_loop_orelse_and_module_wildcard_alias_propagation() -> None:
         )
     assert "x" in d_wc
     assert ("*.atomic", "db.atomic") in wc_hits
+
+
+@pytest.mark.parametrize(
+    ("module_src", "expect_pedantic_safe"),
+    [
+        pytest.param(
+            (
+                "from contextlib import nullcontext, suppress\n"
+                "def run(compute):\n"
+                "    cm = nullcontext\n"
+                "    def evil_dec(fn):\n"
+                "        nonlocal cm\n"
+                "        cm = suppress\n"
+                "        return fn\n"
+                "    class Trigger:\n"
+                "        @evil_dec\n"
+                "        def helper(self):\n"
+                "            pass\n"
+                "    with cm(ValueError):\n"
+                "        v = compute()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            False,
+            id="class_body_nested_def_unsafe_decorator_invalidates_cm",
+        ),
+        pytest.param(
+            (
+                "from contextlib import nullcontext, suppress\n"
+                "def run(compute):\n"
+                "    cm = nullcontext\n"
+                "    def evil_meta(cls):\n"
+                "        nonlocal cm\n"
+                "        cm = suppress\n"
+                "        return cls\n"
+                "    class Trigger:\n"
+                "        @evil_meta\n"
+                "        class Inner:\n"
+                "            pass\n"
+                "    with cm(ValueError):\n"
+                "        v = compute()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            False,
+            id="class_body_decorated_nested_class_invalidates_cm",
+        ),
+        pytest.param(
+            (
+                "from contextlib import nullcontext, suppress\n"
+                "def run(compute, it):\n"
+                "    cm = nullcontext\n"
+                "    def flip():\n"
+                "        nonlocal cm\n"
+                "        cm = suppress\n"
+                "    _ = [x for x in it]\n"
+                "    with cm(ValueError):\n"
+                "        v = compute()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            False,
+            id="comprehension_non_literal_iter_invalidates_cross_scope_cm",
+        ),
+        pytest.param(
+            (
+                "from contextlib import nullcontext, suppress\n"
+                "def run(compute, items):\n"
+                "    cm = nullcontext\n"
+                "    alias = nullcontext\n"
+                "    _ = [(alias := cm, cm := suppress) for _ in items]\n"
+                "    with alias(ValueError):\n"
+                "        v = compute()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            False,
+            id="comprehension_loop_carried_walrus_propagates_suppressor",
+        ),
+        pytest.param(
+            (
+                "from contextlib import nullcontext, suppress\n"
+                "def run(compute):\n"
+                "    cm = nullcontext\n"
+                "    def flip():\n"
+                "        nonlocal cm\n"
+                "        cm = suppress\n"
+                "    _ = [x for x in (1, 2, 3)]\n"
+                "    with cm():\n"
+                "        v = compute()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            True,
+            id="control_comprehension_literal_tuple_iter_preserves_cm",
+        ),
+        pytest.param(
+            (
+                "from contextlib import suppress\n"
+                "def run(bad, cond):\n"
+                "    with suppress(ValueError):\n"
+                "        w = 1\n"
+                "        def f(a: (w := bad), b: (not w)):\n"
+                "            pass\n"
+                "        v = 1\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            False,
+            id="funcdef_annotation_walrus_invalidates_bool_safety_for_subsequent_annotation",
+        ),
+        pytest.param(
+            (
+                "from contextlib import suppress\n"
+                "def run(bad):\n"
+                "    with suppress(ValueError):\n"
+                "        x = 1\n"
+                "        x: (not x) = bad\n"
+                "        v = 1\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            False,
+            id="annassign_value_update_invalidates_bool_safety_before_annotation_eval",
+        ),
+        pytest.param(
+            (
+                "from contextlib import suppress\n"
+                "def run():\n"
+                "    with suppress(ValueError):\n"
+                "        x = 1\n"
+                "        x: (not x) = 2\n"
+                "        v = 1\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            True,
+            id="control_annassign_bool_safe_value_keeps_annotation_non_raising",
+        ),
+    ],
+)
+def test_class_body_comp_iteration_and_non_raising_annotation_order(
+    module_src: str,
+    expect_pedantic_safe: bool,
+) -> None:
+    """Verifies class-body hooks, comprehension iter/walrus fixpoints, and annotation evaluation order."""
+    safety = _late_bound_capture_safety_by_mode(module_src, "    cb = lambda: v")
+    assert safety["pedantic"] is expect_pedantic_safe, safety
+
+
+def test_loop_fixpoint_propagates_at_deep_nesting_and_fails_closed_when_non_convergent() -> None:
+    """Verifies deep loop fixpoint propagation, For.target back-edge walruses, and non-convergent fail-closed behavior."""
+    from pydoppelgangerhunt.fixer._df_provenance_walk import (
+        _update_prov_and_term_from_stmts,
+    )
+    from pydoppelgangerhunt.fixer._df_suppress_prov import _SuppressProvenance
+
+    loop_src = (
+        "for _ in items:\n"
+        "    cm2 = cm\n"
+        "    cm = suppress\n"
+    )
+    stmts = ast.parse(loop_src).body
+    init_prov = _SuppressProvenance(
+        non_suppressors=frozenset({"cm", "cm2"}),
+        imported_symbols=frozenset({("suppress", "contextlib.suppress")}),
+    )
+    res_deep = _update_prov_and_term_from_stmts(
+        stmts, init_prov, _depth=6
+    )
+    assert "cm" in res_deep.prov.suppressors
+    assert "cm2" in res_deep.prov.suppressors
+
+    # Chain longer than max_iters at high depth fails closed (no positive non_suppressors left)
+    long_chain = ast.parse(
+        "for _ in items:\n"
+        "    c3 = c2\n"
+        "    c2 = c1\n"
+        "    c1 = suppress\n"
+    ).body
+    init_long = _SuppressProvenance(
+        non_suppressors=frozenset({"c1", "c2", "c3"}),
+        imported_symbols=frozenset({("suppress", "contextlib.suppress")}),
+    )
+    res_unconv = _update_prov_and_term_from_stmts(
+        long_chain, init_long, _depth=18
+    )
+    assert "c3" not in res_unconv.prov.non_suppressors
+
+    # For.target back-edge walrus recheck
+    for_tgt_src = (
+        "for arr[(alias := cm)] in items:\n"
+        "    cm = suppress\n"
+    )
+    res_tgt = _update_prov_and_term_from_stmts(
+        ast.parse(for_tgt_src).body,
+        _SuppressProvenance(
+            non_suppressors=frozenset({"cm", "alias"}),
+            imported_symbols=frozenset({("suppress", "contextlib.suppress")}),
+        ),
+    )
+    assert "alias" in res_tgt.prov.suppressors

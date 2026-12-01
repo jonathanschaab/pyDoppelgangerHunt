@@ -105,7 +105,7 @@ class UnitSchema(TypedDict, total=False):
             precedence over ``outputs``.
         scope: Precomputed scope analysis dictionary from ``inspect_single_unit_scope``.
         receiver_param: Receiver parameter name (e.g., ``"self"`` or ``"cls"``).
-        receiver_kind: Receiver binding kind (``"instance"``, ``"class"``, or ``"module"``).
+        receiver_kind: Receiver binding kind (``"instance"``, ``"class"``, ``"static"``, or ``"none"``).
         self_param: Instance receiver parameter name (legacy alias for ``receiver_param``
             on instance methods).
         cls_param: Class receiver parameter name (legacy alias for ``receiver_param``

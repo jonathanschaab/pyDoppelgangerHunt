@@ -36,6 +36,7 @@ from pydoppelgangerhunt.fixer._df_scope_ctx import _can_bind_in_fn_scope
 from pydoppelgangerhunt.fixer._df_cfg import (
     _CompoundClause,
     _apply_with_exit_invalidation,
+    _extract_pattern_bound_names,
     _extract_type_alias_name,
     _iter_target_leaves,
     _lower_compound_clauses,
@@ -46,6 +47,7 @@ from pydoppelgangerhunt.fixer._df_cfg import (
     _scan_stmts_shallow_exits,
     _summarize_with_header_steps,
 )
+from pydoppelgangerhunt.fixer._df_closures import _is_irrefutable_pattern
 from pydoppelgangerhunt.fixer._df_prov_exprs import (
     _advance_clause_entry_prov,
     _advance_prov_through_for_header,
@@ -135,12 +137,57 @@ def _filter_scope_names(
     return {n for n in names if _can_bind_in_fn_scope(n, active_nonlocals, fn_globals)}
 
 
+def _collect_direct_class_nonlocals(
+    stmts: Sequence[ast.AST],
+) -> Tuple[Set[str], bool]:
+    """Collects names declared nonlocal directly in a class body and whether a nested ClassDef exists."""
+    nonlocals: Set[str] = set()
+    has_nested_class = False
+    stack: List[ast.AST] = list(stmts)
+    while stack:
+        curr = stack.pop()
+        if isinstance(curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            continue
+        if isinstance(curr, ast.ClassDef):
+            has_nested_class = True
+            continue
+        if isinstance(curr, ast.Nonlocal):
+            nonlocals.update(curr.names)
+            continue
+        stack.extend(ast.iter_child_nodes(curr))
+    return nonlocals, has_nested_class
+
+
+def _extract_class_body_nonlocal_deletions(stmts: Sequence[ast.AST]) -> Set[str]:
+    """Collects nonlocal deletions executed immediately inside ClassDef bodies within stmts."""
+    deleted: Set[str] = set()
+    stack: List[ast.AST] = list(stmts)
+    while stack:
+        curr = stack.pop()
+        if isinstance(curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            continue
+        if isinstance(curr, ast.ClassDef):
+            cls_nonlocals, has_nested_cls = _collect_direct_class_nonlocals(curr.body)
+            if cls_nonlocals:
+                raw_dels = _extract_deleted_names(curr.body) | set().union(
+                    *(_extract_shallow_deleted_names(s) for s in curr.body)
+                )
+                deleted.update(raw_dels & cls_nonlocals)
+            if has_nested_cls:
+                deleted.update(_extract_class_body_nonlocal_deletions(curr.body))
+            continue
+        stack.extend(ast.iter_child_nodes(curr))
+    return deleted
+
+
 def _extract_block_combined_deletions(stmts: Sequence[ast.AST]) -> Set[str]:
     """Returns combined deep and shallow deleted/unbound variable names for stmts."""
     if not stmts:
         return set()
-    return _extract_deleted_names(stmts) | set().union(
-        *(_extract_shallow_deleted_names(s) for s in stmts)
+    return (
+        _extract_deleted_names(stmts)
+        | set().union(*(_extract_shallow_deleted_names(s) for s in stmts))
+        | _extract_class_body_nonlocal_deletions(stmts)
     )
 
 
@@ -1089,7 +1136,7 @@ def _analyze_try_finally_clause(
         ctx.active_nonlocals,
         ctx.fn_globals,
     )
-    if f_raw_dels & (entry_def - abrupt_entry.definite):
+    if f_raw_dels and (entry_def - abrupt_entry.definite):
         if ctx.depth < 8:
             abrupt_live: Set[str] = set()
             _run_finally(
@@ -1133,10 +1180,7 @@ def _analyze_try_finally_clause(
                 ctx.loop_jumps.may_deleted.update(
                     abrupt_entry.may_del | may_del | f_raw_dels
                 )
-        if inner_jumps is not None and inner_jumps.has_jump and not f_term:
-            ctx.loop_jumps.has_jump = True
-            if inner_jumps.has_break:
-                ctx.loop_jumps.has_break = True
+        if inner_jumps is not None and inner_jumps.has_jump:
             if ctx.depth < 8:
                 f_standalone_may: Set[str] = set()
                 f_standalone_must: Set[str] = set()
@@ -1148,15 +1192,23 @@ def _analyze_try_finally_clause(
                     isolate_telemetry=True,
                     safe_names=frozenset(),
                 )
-                ctx.loop_jumps.may_bound.update(
-                    (inner_jumps.may_bound - f_standalone_must)
-                    | f_sa_res.definite
-                    | f_sa_res.conditional
-                )
-                ctx.loop_jumps.may_deleted.update(
-                    (inner_jumps.may_deleted - f_sa_res.definite) | f_standalone_may
-                )
+                if not f_sa_res.terminated:
+                    ctx.loop_jumps.has_jump = True
+                    if inner_jumps.has_break:
+                        ctx.loop_jumps.has_break = True
+                    ctx.loop_jumps.may_bound.update(
+                        (inner_jumps.may_bound - f_standalone_must)
+                        | f_sa_res.definite
+                        | f_sa_res.conditional
+                    )
+                    ctx.loop_jumps.may_deleted.update(
+                        (inner_jumps.may_deleted - f_sa_res.definite)
+                        | f_standalone_may
+                    )
             else:
+                ctx.loop_jumps.has_jump = True
+                if inner_jumps.has_break:
+                    ctx.loop_jumps.has_break = True
                 ctx.loop_jumps.may_bound.update(
                     inner_jumps.may_bound | definite | conditional | f_ever
                 )
@@ -1356,6 +1408,50 @@ def _analyze_try_stmt_assignment(
     )
 
 
+def _extract_partial_match_leaked_names(pattern: Optional[ast.AST]) -> Set[str]:
+    """Returns pattern-bound names that can remain bound if a refutable match pattern fails mid-match."""
+    if pattern is None or _is_irrefutable_pattern(pattern):
+        return set()
+    p_name = type(pattern).__name__
+    if p_name == "MatchAs":
+        sub = getattr(pattern, "pattern", None)
+        return (
+            _extract_partial_match_leaked_names(sub)
+            if isinstance(sub, ast.AST)
+            else set()
+        )
+    if p_name == "MatchOr":
+        leaked: Set[str] = set()
+        for alt in getattr(pattern, "patterns", ()):
+            if isinstance(alt, ast.AST):
+                leaked.update(_extract_partial_match_leaked_names(alt))
+        return leaked
+    sub_pats: List[ast.AST] = []
+    if p_name in ("MatchSequence", "MatchMapping"):
+        sub_pats = [
+            p for p in getattr(pattern, "patterns", ()) if isinstance(p, ast.AST)
+        ]
+    elif p_name == "MatchClass":
+        sub_pats = [
+            p
+            for p in (
+                *getattr(pattern, "patterns", ()),
+                *getattr(pattern, "kwd_patterns", ()),
+            )
+            if isinstance(p, ast.AST)
+        ]
+    if not sub_pats:
+        return set()
+    leaked_seq: Set[str] = set()
+    bound_so_far: Set[str] = set()
+    for sub in sub_pats:
+        leaked_seq.update(_extract_partial_match_leaked_names(sub))
+        if not _is_irrefutable_pattern(sub):
+            leaked_seq.update(bound_so_far)
+        bound_so_far.update(_extract_pattern_bound_names(sub))
+    return leaked_seq
+
+
 def _analyze_match_stmt_assignment(
     stmt: ast.AST,
     definite: Set[str],
@@ -1387,12 +1483,16 @@ def _analyze_match_stmt_assignment(
     prior_guard_cond: Set[str] = set()
     merged_match_prov = local_prov
     match_mid_prov = local_prov
+    raw_cases: List[ast.AST] = list(getattr(stmt, "cases", ()))
+    case_idx = 0
 
     def _eval_case(
         clause: _CompoundClause,
         scan_prov: _SuppressProvenance,
     ) -> Tuple[Tuple[_BranchFlowState, _SuppressProvenance, Set[str]], bool]:
-        nonlocal merged_match_prov, match_mid_prov
+        nonlocal merged_match_prov, match_mid_prov, case_idx
+        cur_case = raw_cases[case_idx] if case_idx < len(raw_cases) else None
+        case_idx += 1
         raw_pattern_stores: Set[str] = set(clause.bound_names)
         pattern_stores = _filter_scope_names(
             raw_pattern_stores, ctx.active_nonlocals, ctx.fn_globals
@@ -1436,9 +1536,17 @@ def _analyze_match_stmt_assignment(
         ).merge_branch_conservative(c_res.prov)
         live_in_del.update((c_live - case_init_def) - d_in)
         c_state = _BranchFlowState(c_res.definite, c_res.conditional, c_may, c_must)
-        guard_cond_delta = (case_init_def | c_g) if guard is not None else set()
-        if guard_cond_delta:
-            prior_guard_cond.update(guard_cond_delta)
+        if guard is not None:
+            prior_guard_cond.update(case_init_def | c_g)
+        elif not clause.is_irrefutable and pattern_stores and cur_case is not None:
+            leaked = _filter_scope_names(
+                _extract_partial_match_leaked_names(
+                    getattr(cur_case, "pattern", None)
+                ),
+                ctx.active_nonlocals,
+                ctx.fn_globals,
+            )
+            prior_guard_cond.update(leaked)
         return (c_state, c_res.prov, raw_pattern_stores), c_res.terminated
 
     cfg_res = _run_match_cfg(
@@ -1698,6 +1806,33 @@ def _analyze_simple_non_terminating_stmt(
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for ann in iter_func_def_annotation_nodes(stmt):
                 apply_expr_effects(ann, is_cond=True)
+        else:
+            cls_nonlocals, has_nested_cls = _collect_direct_class_nonlocals(stmt.body)
+            if cls_nonlocals or has_nested_cls:
+                eff_nonlocals = cls_nonlocals - ctx.fn_globals
+                cls_res = _analyze_block_assignment_impl(
+                    stmt.body,
+                    definite=definite,
+                    conditional=conditional,
+                    may_deleted=may_del,
+                    must_deleted=must_del,
+                    live_in_deleted=live_in_del,
+                    suppress_aliases=next_prov,
+                    active_nonlocals=eff_nonlocals,
+                    fn_globals=ctx.fn_globals,
+                    loop_control_terminates=False,
+                    loop_jumps=None,
+                    ever_bound=ctx.ever_bound,
+                    known_safe_names=(set(ctx.known_safe_names) - may_del) | definite,
+                    strict_names=ctx.strict_names,
+                    extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
+                    strict_with_suppression=ctx.strict_with_suppression,
+                    _depth=ctx.depth + 1,
+                )
+                definite.clear()
+                definite.update(cls_res.definite)
+                conditional.clear()
+                conditional.update(cls_res.conditional)
         bind_def_cond((stmt.name,), ())
     elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
         imp_names: Set[str] = set()

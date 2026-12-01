@@ -50,7 +50,10 @@ from pydoppelgangerhunt.fixer._df_visitors import (
     _is_ast_node_within_unit_bounds,
     _record_import_names,
 )
-from pydoppelgangerhunt.parser import iter_nested_scope_header_nodes
+from pydoppelgangerhunt.parser import (
+    iter_nested_scope_header_nodes,
+    iter_shallow_scope_nodes,
+)
 
 _BUILTIN_NAMES: Set[str] = set(dir(builtins))
 
@@ -290,19 +293,13 @@ def _extract_comprehension_walrus_names(
         )
         else None
     )
-    node_stack = list(ast.iter_child_nodes(comp_node))
-    while node_stack:
-        curr = node_stack.pop()
-        if curr is first_iter:
-            continue
-        if isinstance(
-            curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-        ):
-            node_stack.extend(iter_nested_scope_header_nodes(curr))
-            continue
-        if isinstance(curr, ast.NamedExpr) and isinstance(curr.target, ast.Name):
-            walrus_names.add(curr.target.id)
-        node_stack.extend(ast.iter_child_nodes(curr))
+    walrus_names.update(
+        curr.target.id
+        for curr in iter_shallow_scope_nodes(
+            ast.iter_child_nodes(comp_node), skip_node=first_iter
+        )
+        if isinstance(curr, ast.NamedExpr) and isinstance(curr.target, ast.Name)
+    )
     return walrus_names
 
 
@@ -703,6 +700,8 @@ def _extract_scope_local_names(
         for enc in reversed(enclosing_scopes):
             if include_classes or not isinstance(enc, ast.ClassDef) or first_enc:
                 names.update(_get_cached_single_node_local_names(enc))
+            elif isinstance(enc, ast.ClassDef):
+                names.update(_extract_type_param_names(enc))
             if isinstance(enc, _ALL_LEXICAL_SCOPE_TYPES):
                 first_enc = False
     allowed_types = (
@@ -721,9 +720,12 @@ def _extract_scope_local_names(
         curr: Optional[ast.AST] = parent_map.get(scope_node)
         if curr is None and not enclosing_scopes:
             for enc in _resolve_enclosing_scopes_by_coords(
-                scope_node, module_tree, include_classes=include_classes
+                scope_node, module_tree, include_classes=True
             ):
-                names.update(_get_cached_single_node_local_names(enc))
+                if include_classes or not isinstance(enc, ast.ClassDef):
+                    names.update(_get_cached_single_node_local_names(enc))
+                else:
+                    names.update(_extract_type_param_names(enc))
             return names
         visited_module_tree = False
         first_anc = not _is_function_like_scope_node(scope_node)
@@ -734,6 +736,8 @@ def _extract_scope_local_names(
                 first_anc and isinstance(curr, ast.ClassDef)
             ):
                 names.update(_get_cached_single_node_local_names(curr))
+            elif isinstance(curr, ast.ClassDef):
+                names.update(_extract_type_param_names(curr))
             if isinstance(curr, _ALL_LEXICAL_SCOPE_TYPES):
                 first_anc = False
             curr = parent_map.get(curr)
@@ -742,6 +746,8 @@ def _extract_scope_local_names(
             or (first_anc and isinstance(module_tree, ast.ClassDef))
         ):
             names.update(_get_cached_single_node_local_names(module_tree))
+        elif not visited_module_tree and isinstance(module_tree, ast.ClassDef):
+            names.update(_extract_type_param_names(module_tree))
     return names
 
 
@@ -1531,6 +1537,79 @@ def _extract_direct_scope_globals(scope_node: ast.AST) -> Set[str]:
     return _extract_direct_scope_decls(scope_node, is_global=True)
 
 
+def _collect_module_global_bindings(
+    mod_tree: Optional[ast.AST],
+    *,
+    include_module_assignments: bool = False,
+    u_start: int = 0,
+    u_end: int = 0,
+    u_start_col: Optional[int] = None,
+    u_end_col: Optional[int] = None,
+) -> Set[str]:
+    """Collects names declared `global` outside the unit span and, when requested, module-level assigned vars."""
+    if not isinstance(mod_tree, ast.Module):
+        return set()
+    globals_found: Set[str] = set()
+    has_unit_span = 0 < u_start <= u_end
+    for node in ast.walk(mod_tree):
+        if isinstance(node, ast.Global):
+            if has_unit_span and _is_ast_node_within_unit_bounds(
+                node,
+                u_start,
+                u_end,
+                u_start_col=u_start_col,
+                u_end_col=u_end_col,
+            ):
+                continue
+            globals_found.update(node.names)
+    if include_module_assignments:
+        stack: List[ast.AST] = list(mod_tree.body)
+        while stack:
+            curr = stack.pop()
+            if isinstance(
+                curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+            ):
+                for hdr in iter_nested_scope_header_nodes(curr):
+                    stack.append(hdr)
+                continue
+            if isinstance(curr, (ast.Import, ast.ImportFrom)):
+                continue
+            if isinstance(curr, ast.Assign):
+                for tgt in curr.targets:
+                    globals_found.update(_extract_target_bound_names(tgt))
+                stack.append(curr.value)
+                continue
+            if isinstance(curr, ast.AnnAssign):
+                if curr.value is not None:
+                    globals_found.update(_extract_target_bound_names(curr.target))
+                    stack.append(curr.value)
+                stack.append(curr.annotation)
+                continue
+            if isinstance(curr, ast.AugAssign):
+                globals_found.update(_extract_target_bound_names(curr.target))
+                stack.append(curr.value)
+                continue
+            if isinstance(curr, ast.NamedExpr) and isinstance(curr.target, ast.Name):
+                globals_found.add(curr.target.id)
+                stack.append(curr.value)
+                continue
+            if isinstance(curr, (ast.For, ast.AsyncFor)):
+                globals_found.update(_extract_target_bound_names(curr.target))
+            elif isinstance(curr, (ast.With, ast.AsyncWith)):
+                for item in curr.items:
+                    if item.optional_vars is not None:
+                        globals_found.update(
+                            _extract_target_bound_names(item.optional_vars)
+                        )
+            elif isinstance(curr, ast.Delete):
+                for tgt in curr.targets:
+                    globals_found.update(_extract_target_bound_names(tgt))
+            elif isinstance(curr, ast.ExceptHandler) and curr.name:
+                globals_found.add(curr.name)
+            stack.extend(ast.iter_child_nodes(curr))
+    return globals_found
+
+
 def _extract_chain_nonlocals_and_outer_globals(
     enclosing_chain: Sequence[Tuple[int, int, ast.AST]],
     u_start: int,
@@ -1538,6 +1617,8 @@ def _extract_chain_nonlocals_and_outer_globals(
     *,
     u_start_col: Optional[int] = None,
     u_end_col: Optional[int] = None,
+    mod_tree: Optional[ast.AST] = None,
+    is_pedantic: bool = False,
 ) -> Tuple[ast.AST, Set[str], Set[str]]:
     """Resolves innermost statement function and (nonlocals, outer_globals) across enclosing_chain."""
     innermost_stmt_fn: ast.AST = next(
@@ -1568,6 +1649,20 @@ def _extract_chain_nonlocals_and_outer_globals(
                 for inner_fn in fn_scopes_in_chain[idx_fn + 1 :]:
                     inner_locals.update(_extract_strict_fn_local_names(inner_fn))
                 enc_outer_globals.update((outer_og - inner_locals) - enc_nonlocals)
+    if isinstance(mod_tree, ast.Module):
+        mod_globals = _collect_module_global_bindings(
+            mod_tree,
+            include_module_assignments=is_pedantic,
+            u_start=u_start,
+            u_end=u_end,
+            u_start_col=u_start_col,
+            u_end_col=u_end_col,
+        )
+        if mod_globals:
+            chain_locals: Set[str] = set()
+            for fn_n in fn_scopes_in_chain:
+                chain_locals.update(_extract_strict_fn_local_names(fn_n))
+            enc_outer_globals.update((mod_globals - chain_locals) - enc_nonlocals)
     return innermost_stmt_fn, enc_nonlocals, enc_outer_globals
 
 

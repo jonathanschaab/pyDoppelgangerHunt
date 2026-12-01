@@ -24,6 +24,7 @@ from pydoppelgangerhunt.fixer._df_cfg import (
     _finally_may_suppress_active_exception,
 )
 from pydoppelgangerhunt.fixer._df_cache import (
+    _CALLABLE_UNIT_KINDS,
     _MAX_DOWNSTREAM_CACHE_SIZE,
     _SessionBucket,
     _build_downstream_cache_key,
@@ -127,19 +128,21 @@ def _resolve_downstream_scope_node(
             continue
         def_lineno = getattr(node, "lineno", n_start) or n_start
         node_col = getattr(node, "col_offset", 0) or 0
-        if (
-            unit.get("kind")
-            not in ("function", "method", "async_function", "async_method", "closure")
-            and u_start in (n_start, def_lineno)
+        matches_whole_callable = (
+            u_start in (n_start, def_lineno)
             and u_end == n_end
             and (
                 def_lineno < n_end
                 or u_start_col is None
                 or u_start_col <= node_col
             )
-        ):
+        )
+        is_callable_unit = unit.get("kind") in _CALLABLE_UNIT_KINDS
+        if matches_whole_callable and not is_callable_unit:
             continue
-        if _unit_lies_in_callable_header_expr(
+        if not (
+            matches_whole_callable and is_callable_unit
+        ) and _unit_lies_in_callable_header_expr(
             node, u_start, u_end, u_start_col, u_end_col
         ):
             continue
@@ -226,24 +229,58 @@ def _nodes_load_any_name(
     is_module_scope: bool = False,
     pre_unit_captured: AbstractSet[str] = frozenset(),
 ) -> bool:
-    """Checks whether any AST node observes names via load, deletion, dynamic reflection, or pre-unit closure call."""
+    """Checks whether any AST node observes names via load, deletion, aug-assign, reflection, or pre-unit closure."""
     has_captured_output = bool(pre_unit_captured and not names.isdisjoint(pre_unit_captured))
     dynamic_funcs = _DownstreamReadVisitor._DYNAMIC_READ_FUNCS  # pylint: disable=protected-access
+    frame_attrs = _DownstreamReadVisitor._FRAME_INSPECT_ATTRS  # pylint: disable=protected-access
     for node in nodes:
         for sub in ast.walk(node):
-            if isinstance(sub, ast.Name) and sub.id in names and isinstance(sub.ctx, (ast.Load, ast.Del)):
-                return True
-            if isinstance(sub, ast.ImportFrom) and any(
-                alias.name == "*" for alias in sub.names
+            if isinstance(sub, ast.Name):
+                if sub.id in names and isinstance(sub.ctx, (ast.Load, ast.Del)):
+                    return True
+                if (
+                    isinstance(sub.ctx, ast.Load)
+                    and sub.id in dynamic_funcs
+                    and (sub.id != "globals" or is_module_scope)
+                ):
+                    return True
+            elif (
+                isinstance(sub, ast.AugAssign)
+                and isinstance(sub.target, ast.Name)
+                and sub.target.id in names
             ):
                 return True
-            if isinstance(sub, ast.Call):
+            elif isinstance(sub, ast.ImportFrom):
+                if any(alias.name == "*" for alias in sub.names):
+                    return True
+                if sub.module in ("builtins", "__builtins__") and any(
+                    a.name in dynamic_funcs and (a.name != "globals" or is_module_scope)
+                    for a in sub.names
+                ):
+                    return True
+                if (sub.module == "sys" and any(a.name == "_getframe" for a in sub.names)) or (
+                    sub.module == "inspect" and any(a.name == "currentframe" for a in sub.names)
+                ):
+                    return True
+            elif isinstance(sub, ast.Call):
                 if has_captured_output:
                     return True
                 func_name = _extract_direct_or_builtin_callee_name(sub.func)
                 if func_name in dynamic_funcs and (
                     func_name != "globals" or is_module_scope
                 ):
+                    return True
+            elif isinstance(sub, ast.Attribute):
+                if sub.attr in frame_attrs:
+                    return True
+                if (
+                    isinstance(sub.value, ast.Name)
+                    and sub.value.id in ("builtins", "__builtins__")
+                    and sub.attr in dynamic_funcs
+                    and (sub.attr != "globals" or is_module_scope)
+                ):
+                    return True
+                if has_captured_output:
                     return True
             elif has_captured_output and isinstance(
                 sub,
@@ -253,7 +290,6 @@ def _nodes_load_any_name(
                     ast.AsyncWith,
                     ast.For,
                     ast.AsyncFor,
-                    ast.Attribute,
                     ast.Subscript,
                 ),
             ):
@@ -478,6 +514,8 @@ def _enclosing_try_reads_outputs(
             if isinstance(node, (ast.With, ast.AsyncWith)):
                 with_body = getattr(node, "body", [])
                 if _stmts_enclose_unit(with_body, u_start, u_end):
+                    if pre_unit_captured and not outputs.isdisjoint(pre_unit_captured):
+                        return True
                     # Check if outputs are read downstream of the with block
                     # (where an exception-swallowing context manager resumes)
                     if _compound_stmt_reads_outputs_after(

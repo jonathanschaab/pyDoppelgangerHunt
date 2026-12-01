@@ -751,6 +751,10 @@ class _EnclosingFnCellInfo(NamedTuple):
         frozenset(),
         frozenset(),
     )
+    receiver_carrier_targets: frozenset[str] = frozenset()
+    external_alias_edges: Tuple[Tuple[str, frozenset[str]], ...] = ()
+    external_mutation_edges: Tuple[Tuple[str, frozenset[str]], ...] = ()
+    direct_post_reads: frozenset[str] = frozenset()
 
 
 def _is_pos_before_span(
@@ -887,6 +891,8 @@ def _collect_target_names(target: ast.AST, *, mode: str) -> Set[str]:
                 stack.append((curr.func, True))
                 stack.extend((arg, True) for arg in curr.args)
                 stack.extend((kw.value, True) for kw in curr.keywords)
+            elif isinstance(curr, ast.Dict):
+                stack.extend((v, True) for v in curr.values)
     return names
 
 

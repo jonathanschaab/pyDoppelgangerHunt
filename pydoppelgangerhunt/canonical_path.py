@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 import posixpath
 import sys
-from typing import AbstractSet, Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import AbstractSet, Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple, Union, cast
 import unicodedata
 
 
@@ -20,7 +20,11 @@ def _coerce_fspath_str(path_val: Any) -> str:
     """Coerces str, CanonicalPath, or str-backed os.PathLike to a stripped-EOL string."""
     if path_val is None:
         return ""
-    raw_val: object = getattr(path_val, "raw", path_val)
+    raw_val: object = (
+        path_val
+        if isinstance(path_val, os.PathLike)
+        else getattr(path_val, "raw", path_val)
+    )
     if isinstance(raw_val, os.PathLike):
         try:
             fsp = os.fspath(raw_val)
@@ -109,7 +113,7 @@ def normalize_lexical_posix(
         norm = unicodedata.normalize("NFC", norm)
 
     # Normalize Windows drive letters (e.g. c:/ -> C:/)
-    if len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha():
+    if len(norm) >= 2 and norm[1] == ":" and norm[0].isascii() and norm[0].isalpha():
         norm = norm[0].upper() + norm[1:]
 
     return norm
@@ -178,8 +182,6 @@ def lexical_relative_to(
             return None
         if not p_clean:
             return ""
-        if len(p_clean) >= 2 and p_clean[1] == ":":
-            return None
         return _resolve_relative_segments(p_clean.lstrip("/"))
 
     if not b_clean:
@@ -204,6 +206,46 @@ def lexical_relative_to(
     if len(p_segs) == len(b_segs):
         return ""
     return _resolve_relative_segments("/".join(p_segs[len(b_segs) :]))
+
+
+def _strip_nb_anchor_str(val: Optional[str]) -> Optional[str]:
+    """Strips a documented notebook cell anchor from an optional path string."""
+    if not val or "#" not in val:
+        return val
+    parsed = parse_notebook_cell_anchor(val)
+    return parsed[0] if parsed is not None else val
+
+
+def _normalize_joined_lexical_path(base: str, rel: str) -> str:
+    """Joins base and rel and collapses '.' / '..' segments without duplicating slashes."""
+    joined = _join_lexical_posix(base, rel)
+    if not joined:
+        return ""
+    if len(joined) >= 2 and joined[1] == ":" and joined[0].isascii() and joined[0].isalpha():
+        drive = joined[:2]
+        rest = joined[2:] or "/"
+        norm_rest = posixpath.normpath(rest)
+        if norm_rest.startswith("//") and not rest.startswith("//"):
+            norm_rest = "/" + norm_rest.lstrip("/")
+        if not norm_rest.startswith("/"):
+            norm_rest = "/" + norm_rest
+        return drive + norm_rest
+    if _is_unc_prefix(joined):
+        parts = [p for p in joined[2:].split("/") if p]
+        if len(parts) >= 2:
+            prefix = "//" + parts[0] + "/" + parts[1]
+            tail = "/".join(parts[2:])
+            norm_tail = posixpath.normpath("/" + tail) if tail else ""
+            if norm_tail.startswith("//"):
+                norm_tail = "/" + norm_tail.lstrip("/")
+            return prefix + ("" if norm_tail in ("", "/") else norm_tail)
+        return joined
+    if joined.startswith("/"):
+        norm_abs = posixpath.normpath(joined)
+        if norm_abs.startswith("//"):
+            norm_abs = "/" + norm_abs.lstrip("/")
+        return norm_abs
+    return posixpath.normpath(joined)
 
 
 def _join_lexical_posix(base: str, rel: str) -> str:
@@ -450,8 +492,15 @@ class CanonicalPathResolver:
         if path is None:
             return CanonicalPath(raw="", repo_relative="", target_relative="", absolute_lexical="")
         if isinstance(path, CanonicalPath):
-            if basis == "auto" and (not strip_anchor or not (path.raw and "#" in path.raw)):
-                return path
+            if basis == "auto":
+                if not strip_anchor or not (path.raw and "#" in path.raw):
+                    return path
+                return CanonicalPath(
+                    raw=path.raw,
+                    repo_relative=_strip_nb_anchor_str(path.repo_relative),
+                    target_relative=_strip_nb_anchor_str(path.target_relative),
+                    absolute_lexical=_strip_nb_anchor_str(path.absolute_lexical) or "",
+                )
             path = path.raw
 
         raw_str = _coerce_fspath_str(path)
@@ -513,28 +562,9 @@ class CanonicalPathResolver:
             self._cache_set(cache_key, res)
             return res
 
-        # Handle relative path
-        if basis in ("repo", "repo_relative"):
-            repo_rel = norm
-            if self.target_in_repo is not None:
-                if self.target_in_repo:
-                    target_rel = lexical_relative_to(
-                        norm, self.target_in_repo, case_fold=self.case_fold
-                    )
-                else:
-                    target_rel = norm
-            else:
-                target_rel = None
-            abs_lex = _join_lexical_posix(self.repo_lexical, norm)
-        elif basis in ("target", "target_relative"):
-            target_rel = norm
-            if self.target_in_repo is not None:
-                repo_rel = f"{self.target_in_repo}/{norm}" if self.target_in_repo else norm
-            else:
-                repo_rel = None
-            abs_lex = _join_lexical_posix(self.target_lexical, norm)
-        else:
-            # "auto" basis
+        # Handle relative path (collapsing '.' and '..' segments lexically)
+        eff_basis = basis
+        if eff_basis not in ("repo", "repo_relative", "target", "target_relative"):
             target_in_repo = self.target_in_repo
             if target_in_repo is not None:
                 norm_cmp = norm.lower() if self.case_fold else norm
@@ -543,21 +573,56 @@ class CanonicalPathResolver:
                     norm_cmp == target_in_repo_cmp
                     or norm_cmp.startswith(target_in_repo_cmp + "/")
                 ):
-                    # Path includes target_in_repo prefix; treat as repo-relative
-                    repo_rel = norm
-                    target_rel = lexical_relative_to(
-                        norm, target_in_repo, case_fold=self.case_fold
-                    )
-                    abs_lex = _join_lexical_posix(self.repo_lexical, norm)
+                    eff_basis = "repo"
                 else:
-                    # Default relative path from scanner/units is target-relative
-                    target_rel = norm
-                    repo_rel = f"{target_in_repo}/{norm}" if target_in_repo else norm
-                    abs_lex = _join_lexical_posix(self.target_lexical, norm)
+                    eff_basis = "target"
             else:
-                target_rel = norm
+                eff_basis = "target"
+
+        resolved_rel = _resolve_relative_segments(norm)
+        if eff_basis in ("repo", "repo_relative"):
+            abs_lex = (
+                _normalize_joined_lexical_path(self.repo_lexical, norm)
+                if resolved_rel != norm
+                else _join_lexical_posix(self.repo_lexical, norm)
+            )
+            repo_rel = resolved_rel
+            if resolved_rel is None:
+                target_rel = (
+                    lexical_relative_to(abs_lex, self.target_lexical, case_fold=self.case_fold)
+                    if abs_lex and self.target_lexical
+                    else None
+                )
+            elif self.target_in_repo is not None:
+                if self.target_in_repo:
+                    target_rel = lexical_relative_to(
+                        resolved_rel, self.target_in_repo, case_fold=self.case_fold
+                    )
+                else:
+                    target_rel = resolved_rel
+            else:
+                target_rel = None
+        else:
+            abs_lex = (
+                _normalize_joined_lexical_path(self.target_lexical, norm)
+                if resolved_rel != norm
+                else _join_lexical_posix(self.target_lexical, norm)
+            )
+            target_rel = resolved_rel
+            if resolved_rel is None:
+                repo_rel = (
+                    lexical_relative_to(abs_lex, self.repo_lexical, case_fold=self.case_fold)
+                    if abs_lex and self.repo_lexical
+                    else None
+                )
+            elif self.target_in_repo is not None:
+                repo_rel = (
+                    f"{self.target_in_repo}/{resolved_rel}"
+                    if self.target_in_repo and resolved_rel
+                    else (self.target_in_repo if self.target_in_repo else resolved_rel)
+                )
+            else:
                 repo_rel = None
-                abs_lex = _join_lexical_posix(self.target_lexical, norm)
 
         res = CanonicalPath(
             raw=raw_str,
@@ -721,6 +786,9 @@ class CanonicalPathResolver:
             self.diff_repo_keys = {k[5:] for k in diff_keys if k.startswith("repo:")}
 
         self._bound_diff_id = id(diff_keys)
+        if isinstance(diff_keys, DiffPathKeySet):
+            self._tagged_keys_cache = None
+            return
         sample_key = next(iter(diff_keys), None) if diff_keys else None
         has_tagged = any(k.startswith(("repo:", "target:")) for k in diff_keys)
         snapshot = diff_keys if isinstance(diff_keys, frozenset) else frozenset(diff_keys)
@@ -845,6 +913,8 @@ class CanonicalPathResolver:
         dt_keys, dr_keys = self._resolve_coordinate_diff_keys(
             diff_keys, diff_target_keys, diff_repo_keys
         )
+        if has_tagged is None and isinstance(diff_keys, DiffPathKeySet):
+            has_tagged = diff_keys.has_tagged
 
         if has_tagged is None or dt_keys is None or dr_keys is None:
             cached = self._tagged_keys_cache
@@ -853,13 +923,14 @@ class CanonicalPathResolver:
             cache_valid = False
             if (
                 cached is not None
+                and len(cached) >= 7
                 and cached[0] == diff_id
                 and cached[1] == diff_len
                 and (cached[2] is None or cached[2] in diff_keys)
             ):
                 if isinstance(diff_keys, frozenset):
                     cache_valid = True
-                elif len(cached) > 6 and cached[6] is not None:
+                elif cached[6] is not None:
                     cache_valid = diff_keys == cached[6]
                 else:
                     cache_valid = True
@@ -941,6 +1012,7 @@ class DiffPathKeySet(set[str]):
 
     diff_target_keys: Set[str]
     diff_repo_keys: Set[str]
+    _tagged_count: int
 
     def __init__(
         self,
@@ -963,24 +1035,42 @@ class DiffPathKeySet(set[str]):
             if diff_repo_keys is not None
             else {k[5:] for k in self if k.startswith("repo:")}
         )
+        self._tagged_count = sum(
+            1 for k in self if k.startswith(("target:", "repo:"))
+        )
+
+    @property
+    def has_tagged(self) -> bool:
+        """Returns True in O(1) when this set contains any 'target:' or 'repo:' tagged keys."""
+        return (
+            self._tagged_count > 0
+            or bool(self.diff_target_keys)
+            or bool(self.diff_repo_keys)
+        )
 
     def _untrack_key(self, element: str) -> None:
         if element.startswith("target:"):
             self.diff_target_keys.discard(element[7:])
+            self._tagged_count = max(0, self._tagged_count - 1)
         elif element.startswith("repo:"):
             self.diff_repo_keys.discard(element[5:])
+            self._tagged_count = max(0, self._tagged_count - 1)
 
     def add(self, element: str) -> None:
         """Adds an element to the set and tracks coordinate sub-sets."""
+        is_new = element not in self
         super().add(element)
-        if element.startswith("target:"):
-            self.diff_target_keys.add(element[7:])
-        elif element.startswith("repo:"):
-            self.diff_repo_keys.add(element[5:])
+        if is_new:
+            if element.startswith("target:"):
+                self.diff_target_keys.add(element[7:])
+                self._tagged_count += 1
+            elif element.startswith("repo:"):
+                self.diff_repo_keys.add(element[5:])
+                self._tagged_count += 1
 
     def discard(self, element: object) -> None:
         """Removes an element from the set if present and tracks coordinate sub-sets."""
-        if isinstance(element, str):
+        if isinstance(element, str) and element in self:
             super().discard(element)
             self._untrack_key(element)
 
@@ -994,6 +1084,7 @@ class DiffPathKeySet(set[str]):
         super().clear()
         self.diff_target_keys.clear()
         self.diff_repo_keys.clear()
+        self._tagged_count = 0
 
     def pop(self) -> str:
         """Removes and returns an arbitrary element from the set and tracks coordinate sub-sets."""
@@ -1018,10 +1109,18 @@ class DiffPathKeySet(set[str]):
             for item in other:
                 self.discard(item)
 
+    def _apply_inplace_set_op(
+        self, other: object, updater: Callable[[AbstractSet[Any]], None]
+    ) -> DiffPathKeySet:
+        """Validates set operand for augmented set operators and applies updater in-place."""
+        if not isinstance(other, (set, frozenset, AbstractSet)):
+            return cast(DiffPathKeySet, NotImplemented)
+        updater(other)
+        return self
+
     def __isub__(self, other: AbstractSet[object]) -> DiffPathKeySet:
         """Removes all elements of another set from this set in-place."""
-        self.difference_update(other)
-        return self
+        return self._apply_inplace_set_op(other, self.difference_update)
 
     def intersection_update(self, *s: Iterable[object]) -> None:
         """Updates the set, keeping only elements found in it and all other iterables."""
@@ -1035,8 +1134,7 @@ class DiffPathKeySet(set[str]):
 
     def __iand__(self, other: AbstractSet[object]) -> DiffPathKeySet:
         """Updates the set with the intersection of itself and another in-place."""
-        self.intersection_update(other)
-        return self
+        return self._apply_inplace_set_op(other, self.intersection_update)
 
     def symmetric_difference_update(self, s: Iterable[str]) -> None:
         """Updates the set with the symmetric difference of itself and another."""
@@ -1052,13 +1150,11 @@ class DiffPathKeySet(set[str]):
 
     def __ior__(self, other: AbstractSet[str]) -> DiffPathKeySet:  # type: ignore[override,misc]
         """Updates the set with the union of itself and another in-place."""
-        self.update(other)
-        return self
+        return self._apply_inplace_set_op(other, self.update)
 
     def __ixor__(self, other: AbstractSet[str]) -> DiffPathKeySet:  # type: ignore[override,misc]
         """Updates the set with the symmetric difference of itself and another in-place."""
-        self.symmetric_difference_update(other)
-        return self
+        return self._apply_inplace_set_op(other, self.symmetric_difference_update)
 
     def difference(self, *s: Iterable[object]) -> DiffPathKeySet:
         """Returns a new DiffPathKeySet with elements from this set not in the others."""

@@ -1326,3 +1326,88 @@ def test_explicit_import_after_star_import_matches_allowlist_while_prior_and_unq
         non_suppressing_ctx_managers=allowlist,
     )
     assert safety["pedantic"] is expect_pedantic_safe, safety
+
+
+@pytest.mark.parametrize(
+    ("module_src", "marker", "expect_strict", "expect_pedantic"),
+    [
+        pytest.param(
+            (
+                "from contextlib import nullcontext\n"
+                "if flag:\n"
+                "    cm = nullcontext\n"
+                "    def run(compute):\n"
+                "        with cm():\n"
+                "            v = compute()\n"
+                "        cb = lambda: v\n"
+                "        return cb()\n"
+                "cm = evil_cm\n"
+            ),
+            "        cb = lambda: v",
+            True,
+            False,
+            id="trailing_module_rebind_invalidates_branched_function_seed",
+        ),
+        pytest.param(
+            (
+                "from contextlib import nullcontext, suppress\n"
+                "cm = nullcontext\n"
+                "def run(compute, _=(cm := suppress)):\n"
+                "    with cm(ValueError):\n"
+                "        v = compute()\n"
+                "    cb = lambda: v\n"
+                "    return cb()\n"
+            ),
+            "    cb = lambda: v",
+            False,
+            False,
+            id="funcdef_default_arg_walrus_rebind_invalidates_own_body_seed",
+        ),
+        pytest.param(
+            (
+                "from contextlib import nullcontext, suppress\n"
+                "cm = nullcontext\n"
+                "def outer(items, compute):\n"
+                "    cm = suppress\n"
+                "    for cm in items:\n"
+                "        pass\n"
+                "    else:\n"
+                "        def inner():\n"
+                "            with cm(ValueError):\n"
+                "                v = compute()\n"
+                "            cb = lambda: v\n"
+                "            return cb()\n"
+                "    return inner()\n"
+            ),
+            "            cb = lambda: v",
+            False,
+            False,
+            id="for_else_preserves_zero_iteration_pre_loop_suppressor_seed",
+        ),
+        pytest.param(
+            (
+                "from contextlib import nullcontext, suppress\n"
+                "def outer(compute):\n"
+                "    cm = nullcontext\n"
+                "    class Box(object, _=(cm := suppress)):\n"
+                "        with cm(ValueError):\n"
+                "            v = compute()\n"
+                "        cb = lambda: v\n"
+                "    return Box\n"
+            ),
+            "        cb = lambda: v",
+            False,
+            False,
+            id="classdef_header_walrus_rebind_invalidates_class_body_seed",
+        ),
+    ],
+)
+def test_module_seed_trailing_rebinds_header_walruses_and_for_else(
+    module_src: str,
+    marker: str,
+    expect_strict: bool,
+    expect_pedantic: bool,
+) -> None:
+    """Verifies branch-delta shadows, callable/class header walruses, and for-else 0-iteration seeding."""
+    safety = _late_bound_capture_safety_by_mode(module_src, marker)
+    assert safety == {"strict": expect_strict, "pedantic": expect_pedantic}, safety

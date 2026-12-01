@@ -7,11 +7,13 @@ import builtins
 import hashlib
 import json
 import os
+import tokenize
 from collections import deque
 from pathlib import Path
 from typing import (
     Any,
     Dict,
+    Iterable,
     Iterator,
     List,
     NamedTuple,
@@ -102,7 +104,7 @@ class _CommutativeCanonicalizer(ast.NodeTransformer):
         """Generates a stable string key for sorting commutative AST operands."""
         try:
             return ast.dump(node)
-        except Exception:
+        except (TypeError, ValueError, RecursionError):
             return type(node).__name__
 
     def visit_BoolOp(self, node: ast.BoolOp) -> ast.BoolOp:
@@ -304,6 +306,22 @@ class _IdiomCanonicalizer(ast.NodeTransformer):
         return self._canonicalize_for_loop(node, allow_reduction=False)
 
 
+class _AbstractCondSentinel(ast.AST):
+    """Private AST sentinel marking an abstracted branch, loop, or match-guard condition."""
+
+    _fields = ()
+
+
+class _AbstractExprSentinel(ast.AST):
+    """Private AST sentinel marking an abstracted assignment expression."""
+
+    _fields = ()
+
+
+_ABSTRACT_COND_SENTINEL = _AbstractCondSentinel()
+_ABSTRACT_EXPR_SENTINEL = _AbstractExprSentinel()
+
+
 def _walk_ast_nodes(
     root: ast.AST,
     strip_annotations: bool = False,
@@ -323,7 +341,7 @@ def _walk_ast_nodes(
                 continue
             if abstract_expressions and name == "test" and isinstance(node, (ast.If, ast.While, ast.IfExp)):
                 if isinstance(value, (ast.Compare, ast.BoolOp, ast.UnaryOp)):
-                    nodes.append(ast.Name(id="__ABSTRACT_COND__", ctx=ast.Load()))
+                    nodes.append(_ABSTRACT_COND_SENTINEL)
                     continue
             if (
                 abstract_expressions
@@ -331,11 +349,11 @@ def _walk_ast_nodes(
                 and isinstance(node, AST_MATCH_CASE_TYPES)  # pragma: no cover (py310+)
             ):
                 if isinstance(value, (ast.Compare, ast.BoolOp, ast.UnaryOp)):
-                    nodes.append(ast.Name(id="__ABSTRACT_COND__", ctx=ast.Load()))
+                    nodes.append(_ABSTRACT_COND_SENTINEL)
                     continue
             if abstract_expressions and name == "value" and isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
                 if isinstance(value, (ast.BinOp, ast.UnaryOp, ast.Compare, ast.BoolOp, ast.IfExp)):
-                    nodes.append(ast.Name(id="__ABSTRACT_EXPR__", ctx=ast.Load()))
+                    nodes.append(_ABSTRACT_EXPR_SENTINEL)
                     continue
             if isinstance(value, list):
                 for item in value:
@@ -445,22 +463,21 @@ def get_ast_tokens(
                     tokens.append("LITERAL")
                 else:
                     tokens.append(f"CONST_{type(child.value).__name__}")
+            elif isinstance(child, _AbstractExprSentinel):
+                tokens.append("EXPR")
+            elif isinstance(child, _AbstractCondSentinel):
+                tokens.append("COND")
             elif isinstance(child, ast.Name):
-                if child.id == "__ABSTRACT_EXPR__":
-                    tokens.append("EXPR")
-                elif child.id == "__ABSTRACT_COND__":
-                    tokens.append("COND")
-                else:
-                    tokens.append(
-                        _resolve_named_token(
-                            child.id,
-                            "VAR",
-                            consistent_renaming,
-                            blind_indexing,
-                            arg_map,
-                            lvar_map if consistent_renaming else var_map,
-                        )
+                tokens.append(
+                    _resolve_named_token(
+                        child.id,
+                        "VAR",
+                        consistent_renaming,
+                        blind_indexing,
+                        arg_map,
+                        lvar_map if consistent_renaming else var_map,
                     )
+                )
             elif isinstance(child, ast.Attribute):
                 if consistent_renaming or blind_indexing:
                     tokens.append(f"ATTR_{attr_map.setdefault(child.attr, len(attr_map))}")
@@ -488,6 +505,26 @@ def get_ast_tokens(
     return tokens
 
 
+def _tokens_to_shingles(
+    tokens: Sequence[str], k: int = 3
+) -> Tuple[Set[Tuple[str, ...]], int]:
+    """Builds overlapping k-shingles from a structural AST token sequence."""
+    if len(tokens) < k:
+        return {tuple(tokens)} if tokens else set(), len(tokens)
+    shingles: Set[Tuple[str, ...]] = set()
+    for i in range(len(tokens) - k + 1):
+        shingles.add(tuple(tokens[i : i + k]))
+    return shingles, len(tokens)
+
+
+def _tokens_to_characteristic_vector(tokens: Sequence[str]) -> Dict[str, int]:
+    """Builds a Deckard-style multiset frequency vector from a structural AST token sequence."""
+    counts: Dict[str, int] = {}
+    for tok in tokens:
+        counts[tok] = counts.get(tok, 0) + 1
+    return counts
+
+
 def get_ast_shingles(
     node_or_nodes: Any,
     k: int = 3,
@@ -500,24 +537,10 @@ def get_ast_shingles(
     strip_docstrings: bool = True,
 ) -> Tuple[Set[Tuple[str, ...]], int]:
     """Normalizes an AST node or list of statements into structural tokens and produces overlapping k-shingles."""
-    tokens = get_ast_tokens(
-        node_or_nodes,
-        blind_indexing=blind_indexing,
-        strip_annotations=strip_annotations,
-        blind_literals=blind_literals,
-        filter_boilerplate=filter_boilerplate,
-        consistent_renaming=consistent_renaming,
-        abstract_expressions=abstract_expressions,
-        strip_docstrings=strip_docstrings,
+    return _tokens_to_shingles(
+        get_ast_tokens(node_or_nodes, blind_indexing, strip_annotations, blind_literals, filter_boilerplate, consistent_renaming, abstract_expressions, strip_docstrings),
+        k=k,
     )
-    if len(tokens) < k:
-        return {tuple(tokens)} if tokens else set(), len(tokens)
-
-    shingles: Set[Tuple[str, ...]] = set()
-    for i in range(len(tokens) - k + 1):
-        shingles.add(tuple(tokens[i:i + k]))
-
-    return shingles, len(tokens)
 
 
 def get_ast_characteristic_vector(
@@ -531,20 +554,9 @@ def get_ast_characteristic_vector(
     strip_docstrings: bool = True,
 ) -> Dict[str, int]:
     """Computes a Deckard-style multiset frequency vector of AST tokens for permutation-invariant comparison."""
-    tokens = get_ast_tokens(
-        node_or_nodes,
-        blind_indexing=blind_indexing,
-        strip_annotations=strip_annotations,
-        blind_literals=blind_literals,
-        filter_boilerplate=filter_boilerplate,
-        consistent_renaming=consistent_renaming,
-        abstract_expressions=abstract_expressions,
-        strip_docstrings=strip_docstrings,
+    return _tokens_to_characteristic_vector(
+        get_ast_tokens(node_or_nodes, blind_indexing, strip_annotations, blind_literals, filter_boilerplate, consistent_renaming, abstract_expressions, strip_docstrings)
     )
-    counts: Dict[str, int] = {}
-    for tok in tokens:
-        counts[tok] = counts.get(tok, 0) + 1
-    return counts
 
 
 class _CallSequenceExtractor(ast.NodeVisitor):
@@ -618,7 +630,7 @@ def _harvest_complex_expressions(
         if isinstance(node, expr_classes):
             if _compute_expression_complexity(node) >= min_complexity:
                 start = getattr(node, "lineno", 0)
-                end = getattr(node, "end_lineno", start)
+                end = getattr(node, "end_lineno", None) or start
                 results.append((node, start, end))
                 return
         for child in ast.iter_child_nodes(node):
@@ -660,6 +672,7 @@ class _ScopeHierarchyVisitor(ast.NodeVisitor):
     def generic_visit(self, node: ast.AST) -> None:
         if self.async_stack:
             self.func_is_async[id(node)] = self.async_stack[-1]
+        self._record_class_enclosure(node)
         super().generic_visit(node)
 
     def _record_class_enclosure(self, node: ast.AST) -> None:
@@ -783,14 +796,15 @@ class _DataTableVisitor(ast.NodeVisitor):
             if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
                 name = node.targets[0].id
                 start = getattr(node, "lineno", 0)
-                end = getattr(node, "end_lineno", start)
+                end = getattr(node, "end_lineno", None) or start
                 self.tables.append((name, node.value, start, end))
 
 
-def check_inline_suppression(file_lines: List[str], start: int, end: int) -> bool:
+def check_inline_suppression(file_lines: List[str], start: int, end: Optional[int]) -> bool:
     """Checks whether the AST unit's source range contains an inline suppression pragma."""
+    eff_end = start if end is None else end
     check_start = max(1, start - 1)
-    check_end = min(len(file_lines), end)
+    check_end = min(len(file_lines), eff_end)
     for line_num in range(check_start, check_end + 1):
         line = file_lines[line_num - 1]
         if "#" in line:
@@ -918,26 +932,8 @@ def _record_unit(
             )
             token_count = len(tokens)
             if token_count >= effective_min_tokens:
-                shingles, _ = get_ast_shingles(
-                    ast_target,
-                    blind_indexing=blind_indexing,
-                    strip_annotations=strip_annotations,
-                    blind_literals=blind_literals,
-                    filter_boilerplate=filter_boilerplate,
-                    consistent_renaming=consistent_renaming,
-                    abstract_expressions=abstract_expressions,
-                    strip_docstrings=strip_docstrings,
-                )
-                char_vector = get_ast_characteristic_vector(
-                    ast_target,
-                    blind_indexing=blind_indexing,
-                    strip_annotations=strip_annotations,
-                    blind_literals=blind_literals,
-                    filter_boilerplate=filter_boilerplate,
-                    consistent_renaming=consistent_renaming,
-                    abstract_expressions=abstract_expressions,
-                    strip_docstrings=strip_docstrings,
-                )
+                shingles, _ = _tokens_to_shingles(tokens)
+                char_vector = _tokens_to_characteristic_vector(tokens)
                 calls = extract_call_sequence(ast_target)
                 complexity = compute_cyclomatic_complexity(ast_target)
         except RecursionError:
@@ -997,7 +993,7 @@ def _record_clause_branch(
     if len(body) < 3:
         return
     c_start = getattr(body[0], "lineno", default_line)
-    c_end = getattr(body[-1], "end_lineno", c_start)
+    c_end = getattr(body[-1], "end_lineno", None) or c_start
     _record_unit(
         units,
         f"{func_name}:{clause_label}",
@@ -1060,6 +1056,26 @@ def iter_nested_scope_header_nodes(
     return header_nodes
 
 
+def iter_shallow_scope_nodes(
+    roots: Iterable[ast.AST],
+    *,
+    skip_node: Optional[ast.AST] = None,
+) -> Iterator[ast.AST]:
+    """Yields AST nodes reachable from roots without descending into nested def/class/lambda bodies."""
+    stack: List[ast.AST] = list(roots)
+    while stack:
+        curr = stack.pop()
+        if skip_node is not None and curr is skip_node:
+            continue
+        if isinstance(
+            curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+        ):
+            stack.extend(iter_nested_scope_header_nodes(curr))
+            continue
+        yield curr
+        stack.extend(ast.iter_child_nodes(curr))
+
+
 def _node_is_effectively_async(
     node: Union[ast.AST, Sequence[ast.AST]], enclosing_is_async: bool
 ) -> bool:
@@ -1075,6 +1091,10 @@ def _node_is_effectively_async(
                 curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
             ):
                 queue.extend(iter_nested_scope_header_nodes(curr))
+                continue
+            if isinstance(curr, ast.GeneratorExp):
+                if curr.generators:
+                    queue.append(curr.generators[0].iter)
                 continue
             if isinstance(curr, (ast.Await, ast.AsyncFor, ast.AsyncWith)):
                 return True
@@ -1110,7 +1130,7 @@ def _record_node_unit(
 ) -> None:
     """Records an AST node unit by extracting its start and end line bounds."""
     start = getattr(node, "lineno", 0)
-    end = getattr(node, "end_lineno", start)
+    end = getattr(node, "end_lineno", None) or start
     _record_unit(
         units,
         name,
@@ -1151,6 +1171,17 @@ def harvest_notebook_units(
     idioms: bool = False,
     abstract_expressions: bool = False,
     strip_docstrings: bool = True,
+    *,
+    functions_only: bool = False,
+    sliding_window: bool = False,
+    window_size: int = 5,
+    complex_expressions: bool = False,
+    min_expr_complexity: int = 4,
+    clause_level: bool = False,
+    data_tables: bool = False,
+    class_level: bool = False,
+    harvest_closures: bool = False,
+    comprehensions: bool = False,
 ) -> List[Dict[str, Any]]:
     """Extracts code cells from Jupyter Notebook (.ipynb) files and harvests AST units."""
     units: List[Dict[str, Any]] = []
@@ -1173,7 +1204,7 @@ def harvest_notebook_units(
 
     try:
         rel_file = str(p.resolve().relative_to(Path(repo_root).resolve())).replace("\\", "/")
-    except ValueError:
+    except (ValueError, OSError, RuntimeError):
         rel_file = str(p).replace("\\", "/")
 
     for idx, cell in enumerate(cells):
@@ -1202,7 +1233,7 @@ def harvest_notebook_units(
         ]
 
         body = getattr(tree, "body", None) or []
-        if body:
+        if body and not functions_only:
             cell_start = getattr(body[0], "lineno", None) or 1
             cell_end = max(
                 cell_start,
@@ -1229,30 +1260,34 @@ def harvest_notebook_units(
                     strip_docstrings=strip_docstrings,
                 )
 
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                fn_start = getattr(node, "lineno", 0)
-                fn_end = getattr(node, "end_lineno", fn_start)
-                if file_lines and check_inline_suppression(file_lines, fn_start, fn_end):
-                    continue
-                _record_node_unit(
-                    units,
-                    node.name,
-                    cell_label,
-                    node,
-                    min_lines,
-                    min_tokens,
-                    "function",
-                    file_lines=file_lines,
-                    blind_indexing=blind_indexing,
-                    strip_annotations=strip_annotations,
-                    blind_literals=blind_literals,
-                    filter_boilerplate=filter_boilerplate,
-                    consistent_renaming=consistent_renaming,
-                    abstract_expressions=abstract_expressions,
-                    strip_docstrings=strip_docstrings,
-                    is_async=isinstance(node, ast.AsyncFunctionDef),
-                )
+        ctx = _HarvestFileContext(
+            rel_file=cell_label,
+            min_lines=min_lines,
+            min_tokens=min_tokens,
+            file_lines=file_lines,
+            blind_indexing=blind_indexing,
+            strip_annotations=strip_annotations,
+            blind_literals=blind_literals,
+            filter_boilerplate=filter_boilerplate,
+            consistent_renaming=consistent_renaming,
+            abstract_expressions=abstract_expressions,
+            strip_docstrings=strip_docstrings,
+        )
+        _harvest_parsed_tree_units(
+            tree,
+            units,
+            ctx,
+            functions_only=functions_only,
+            sliding_window=sliding_window,
+            window_size=window_size,
+            complex_expressions=complex_expressions,
+            min_expr_complexity=min_expr_complexity,
+            clause_level=clause_level,
+            data_tables=data_tables,
+            class_level=class_level,
+            harvest_closures=harvest_closures,
+            comprehensions=comprehensions,
+        )
 
     return units
 
@@ -1418,8 +1453,8 @@ def _harvest_function_units(
 ) -> None:
     """Harvests whole-function, compound-block, sliding-window, and clause-level units for node."""
     fn_start = getattr(node, "lineno", 0)
-    fn_end = getattr(node, "end_lineno", fn_start)
-    fn_len = (fn_end or fn_start) - fn_start + 1
+    fn_end = getattr(node, "end_lineno", None) or fn_start
+    fn_len = fn_end - fn_start + 1
     if ctx.file_lines and check_inline_suppression(ctx.file_lines, fn_start, fn_end):
         return
 
@@ -1447,9 +1482,14 @@ def _harvest_function_units(
         "is_static": fn_is_static,
     }
 
-    # 1. Whole function / closure unit: omit thin 1-statement delegate wrappers
+    # 1. Whole function / closure unit: omit thin 1-statement simple delegate wrappers
     doc_offset = 1 if _get_docstring_node(node) is not None else 0
-    if len(node.body) - doc_offset > 1 or is_closure:
+    effective_body = node.body[doc_offset:]
+    is_single_compound = (
+        len(effective_body) == 1
+        and isinstance(effective_body[0], COMPOUND_BLOCK_TYPES)
+    )
+    if len(effective_body) > 1 or is_closure or is_single_compound:
         _record_node_unit(
             units,
             unit_name,
@@ -1551,6 +1591,8 @@ def _harvest_auxiliary_units(
                 min_tokens=ctx.min_tokens,
                 kind="complex_expr",
                 **common_kw,
+                enclosing_class=enclosing_classes.get(id(expr_node)),
+                enclosing_class_start=enclosing_class_starts.get(id(expr_node)),
                 is_async=_node_is_effectively_async(
                     expr_node, func_is_async.get(id(expr_node), False)
                 ),
@@ -1603,6 +1645,85 @@ def _harvest_auxiliary_units(
                 )
 
 
+def _harvest_parsed_tree_units(
+    tree: ast.AST,
+    units: List[Dict[str, Any]],
+    ctx: _HarvestFileContext,
+    *,
+    functions_only: bool,
+    sliding_window: bool,
+    window_size: int,
+    complex_expressions: bool,
+    min_expr_complexity: int,
+    clause_level: bool,
+    data_tables: bool,
+    class_level: bool,
+    harvest_closures: bool,
+    comprehensions: bool,
+) -> None:
+    """Walks a parsed AST and harvests function, class, and auxiliary units with scope metadata."""
+    closure_parents: Dict[int, str] = {}
+    enclosing_classes: Dict[int, str] = {}
+    enclosing_class_starts: Dict[int, int] = {}
+    func_owners: Dict[int, str] = {}
+    func_is_async: Dict[int, bool] = {}
+    try:
+        _ScopeHierarchyVisitor(
+            closure_parents,
+            enclosing_classes,
+            enclosing_class_starts,
+            func_owners=func_owners,
+            harvest_closures=harvest_closures,
+            func_is_async=func_is_async,
+        ).visit(tree)
+    except RecursionError:
+        return
+
+    common_kw = ctx.record_kwargs()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _harvest_function_units(
+                node,
+                units,
+                ctx,
+                closure_parents=closure_parents,
+                enclosing_classes=enclosing_classes,
+                enclosing_class_starts=enclosing_class_starts,
+                harvest_closures=harvest_closures,
+                functions_only=functions_only,
+                sliding_window=sliding_window,
+                window_size=window_size,
+                clause_level=clause_level,
+            )
+        elif class_level and isinstance(node, ast.ClassDef):
+            _record_node_unit(
+                units,
+                f"class:{node.name}",
+                ctx.rel_file,
+                node,
+                ctx.min_lines,
+                ctx.min_tokens,
+                "class",
+                **common_kw,
+                enclosing_class=enclosing_classes.get(id(node)),
+                enclosing_class_start=enclosing_class_starts.get(id(node)),
+            )
+
+    _harvest_auxiliary_units(
+        tree,
+        units,
+        ctx,
+        complex_expressions=complex_expressions,
+        min_expr_complexity=min_expr_complexity,
+        data_tables=data_tables,
+        comprehensions=comprehensions,
+        enclosing_classes=enclosing_classes,
+        enclosing_class_starts=enclosing_class_starts,
+        func_owners=func_owners,
+        func_is_async=func_is_async,
+    )
+
+
 def harvest_file_units(
     file_path: Union[str, os.PathLike[str]],
     repo_root: Union[str, os.PathLike[str]],
@@ -1646,14 +1767,25 @@ def harvest_file_units(
             idioms=idioms,
             abstract_expressions=abstract_expressions,
             strip_docstrings=strip_docstrings,
+            functions_only=functions_only,
+            sliding_window=sliding_window,
+            window_size=window_size,
+            complex_expressions=complex_expressions,
+            min_expr_complexity=min_expr_complexity,
+            clause_level=clause_level,
+            data_tables=data_tables,
+            class_level=class_level,
+            harvest_closures=harvest_closures,
+            comprehensions=comprehensions,
         )
 
     units: List[Dict[str, Any]] = []
     p = Path(file_path_str)
     repo_root = repo_root_str
     try:
-        source = p.read_text(encoding="utf-8")
-    except (ValueError, UnicodeDecodeError, OSError):
+        with tokenize.open(p) as fh:
+            source = fh.read()
+    except (SyntaxError, LookupError, ValueError, UnicodeDecodeError, OSError):
         return units
     file_lines = [ln.rstrip("\r\n") for ln in split_source_lines(source)]
     parsed_tree = safe_parse_ast(source, filename=str(p))
@@ -1672,25 +1804,8 @@ def harvest_file_units(
 
     try:
         rel_file = str(p.resolve().relative_to(Path(repo_root).resolve())).replace("\\", "/")
-    except ValueError:
+    except (ValueError, OSError, RuntimeError):
         rel_file = str(p).replace("\\", "/")
-
-    closure_parents: Dict[int, str] = {}
-    enclosing_classes: Dict[int, str] = {}
-    enclosing_class_starts: Dict[int, int] = {}
-    func_owners: Dict[int, str] = {}
-    func_is_async: Dict[int, bool] = {}
-    try:
-        _ScopeHierarchyVisitor(
-            closure_parents,
-            enclosing_classes,
-            enclosing_class_starts,
-            func_owners=func_owners,
-            harvest_closures=harvest_closures,
-            func_is_async=func_is_async,
-        ).visit(tree)
-    except RecursionError:
-        return units
 
     ctx = _HarvestFileContext(
         rel_file=rel_file,
@@ -1705,47 +1820,19 @@ def harvest_file_units(
         abstract_expressions=abstract_expressions,
         strip_docstrings=strip_docstrings,
     )
-    common_kw = ctx.record_kwargs()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            _harvest_function_units(
-                node,
-                units,
-                ctx,
-                closure_parents=closure_parents,
-                enclosing_classes=enclosing_classes,
-                enclosing_class_starts=enclosing_class_starts,
-                harvest_closures=harvest_closures,
-                functions_only=functions_only,
-                sliding_window=sliding_window,
-                window_size=window_size,
-                clause_level=clause_level,
-            )
-        elif class_level and isinstance(node, ast.ClassDef):
-            _record_node_unit(
-                units,
-                f"class:{node.name}",
-                rel_file,
-                node,
-                min_lines,
-                min_tokens,
-                "class",
-                **common_kw,
-                enclosing_class=enclosing_classes.get(id(node)),
-                enclosing_class_start=enclosing_class_starts.get(id(node)),
-            )
-
-    _harvest_auxiliary_units(
+    _harvest_parsed_tree_units(
         tree,
         units,
         ctx,
+        functions_only=functions_only,
+        sliding_window=sliding_window,
+        window_size=window_size,
         complex_expressions=complex_expressions,
         min_expr_complexity=min_expr_complexity,
+        clause_level=clause_level,
         data_tables=data_tables,
+        class_level=class_level,
+        harvest_closures=harvest_closures,
         comprehensions=comprehensions,
-        enclosing_classes=enclosing_classes,
-        enclosing_class_starts=enclosing_class_starts,
-        func_owners=func_owners,
-        func_is_async=func_is_async,
     )
     return units

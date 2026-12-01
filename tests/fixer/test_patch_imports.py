@@ -104,7 +104,10 @@ def test_inter_block_overlap_collision_detection_and_reverse_offset_refactoring(
     # Non-overlapping clones in the same file are both safely refactored in reverse order
     patch = generate_refactoring_patch([(0.95, u_t1, u_t2)], repo_root=str(tmp_path), replace_clones=True)
     assert "def _shared_first_task_second_task" in patch
-    assert "_shared_first_task_second_task(x)" in patch
+    assert "+def first_task(x: int) -> int:" in patch or " def first_task(x: int) -> int:" in patch
+    assert "+def second_task(x: int) -> int:" in patch or " def second_task(x: int) -> int:" in patch
+    assert "+b = _shared_first_task_second_task(x)" not in patch
+    assert "+    return _shared_first_task_second_task(x)" in patch
 
 def test_generate_refactoring_patch_cross_file_receiver_difference(tmp_path: Path) -> None:
     """Verifies that cross-file pairs with differing receiver kinds decline replacement if receiver is referenced."""
@@ -804,8 +807,8 @@ def test_shared_module_dry_run_no_ghost_edge_or_caller_import(tmp_path: Path) ->
     assert "diff --git a/dry_shared_pkg/_common.py b/dry_shared_pkg/_common.py" in patch
     assert "+def _shared_compute_a_compute_b(x: int) -> int:" in patch
 
-    # Callers receive the proposed import from _common
-    assert "+from dry_shared_pkg._common import _shared_compute_a_compute_b" in patch
+    # Callers do NOT receive unused imports when replace_clones=False
+    assert "+from dry_shared_pkg._common import _shared_compute_a_compute_b" not in patch
     # Function bodies are NOT replaced because replace_clones=False
     assert "return _shared_compute_a_compute_b" not in patch
     # Callers receive advisory comments explaining where helper was extracted
@@ -1907,8 +1910,36 @@ def test_collect_host_missing_imports_handles_shadowed_builtins(tmp_path: Path) 
         cross_file_strategy="shared_module",
     )
 
-    assert "conflicting imported symbol 'len'" in patch_inconsistent
-    assert "skipping extraction" in patch_inconsistent
+    assert patch_inconsistent == ""
+
+    # Direct host-import resolution hoists consistent shadowed builtins and rejects conflicts
+    host_plan = patch_mod._FilePatchPlan(
+        file_path=pkg / "_common.py",
+        rel_path="shadow_pkg/_common.py",
+        orig_text="",
+        is_new_file=True,
+    )
+    helper_direct = "def _shared_len_helper(items: list) -> int:\n    return len(items) + 1\n"
+    missing_consistent = patch_mod._collect_host_missing_imports(
+        host_plan=host_plan,
+        helper_code=helper_direct,
+        scope={"module": "shadow_pkg.c1"},
+        source_texts=[
+            (src1_consistent, "shadow_pkg.c1", False),
+            (src2_consistent, "shadow_pkg.c2", False),
+        ],
+    )
+    assert "from custom_utils import len" in missing_consistent
+    with pytest.raises(ValueError, match="conflicting imported symbol 'len' across clone sources"):
+        patch_mod._collect_host_missing_imports(
+            host_plan=host_plan,
+            helper_code=helper_direct,
+            scope={"module": "shadow_pkg.c1"},
+            source_texts=[
+                (src1_consistent, "shadow_pkg.c1", False),
+                (src2_inconsistent, "shadow_pkg.c2", False),
+            ],
+        )
 
 def test_generate_refactoring_patch_cross_file_strategy_skip(tmp_path: Path) -> None:
     """Verifies that cross_file_strategy='skip' bypasses cross-file clones while allowing same-file clones."""
@@ -2352,9 +2383,12 @@ def test_extract_module_import_statements_compound_blocks() -> None:
         "if True:\n"
         "    from math import sqrt\n"
     )
-    stmts, wildcards = patch_mod._extract_module_import_statements(src)
+    res = patch_mod._extract_module_import_statements(src)
+    stmts, wildcards = res
     assert "json" in stmts
+    assert "json" in res.rebound_conflicts
     assert "sqrt" in stmts
+    assert "sqrt" not in res.rebound_conflicts
     assert not wildcards
 
 def test_shared_module_strategy_skips_when_host_is_clone_and_cycle_detected(
@@ -2683,8 +2717,8 @@ def test_delegate_unit_in_plan_tier2_collision_raises_and_rolls_back(tmp_path: P
     f1.write_text("def a():\n    v = 1\n    return v\n", encoding="utf-8")
     f2.write_text("def b():\n    v = 1\n    return v\n", encoding="utf-8")
 
-    u1 = {"file": str(f1), "name": "a", "start": 2, "end": 3, "kind": "function"}
-    u2 = {"file": str(f2), "name": "b", "start": 2, "end": 3, "kind": "function"}
+    u1 = {"file": str(f1), "name": "a", "start": 1, "end": 3, "kind": "function"}
+    u2 = {"file": str(f2), "name": "b", "start": 1, "end": 3, "kind": "function"}
 
     # Valid clone pair works cleanly via batch patch generation
     patch = generate_refactoring_patch(
@@ -3278,3 +3312,128 @@ def test_patch_imports_guarded_host_additive_submod_multiline_rel_and_typing_col
             host_mod="cls_mod",
             enclosing_class_defs={"X"},
         )
+
+
+def test_host_local_def_shadowing_collections_abc_typing_and_future_level_guards(
+    tmp_path: Path,
+) -> None:
+    """Verifies host local-def collision rejection, PEP 585 collections.abc typing, aliased/local typing collisions, and relative __future__."""
+    from pydoppelgangerhunt.fixer._patch_delegation import _FilePatchPlan  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer._patch_imports import (  # pylint: disable=import-outside-toplevel
+        _collect_host_missing_imports,
+        _has_future_annotations,
+    )
+
+    # 1. Hoisting external_lib.transform into existing host module defining local def transform fails closed
+    pkg = tmp_path / "host_shadow_pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "_common.py").write_text(
+        "def transform(x: int) -> int:\n    return x + 1\n", encoding="utf-8"
+    )
+    src_a = (
+        "from external_lib import transform\n\n"
+        "def run_a(x: transform) -> int:\n"
+        "    return 1\n"
+    )
+    src_b = (
+        "from external_lib import transform\n\n"
+        "def run_b(x: transform) -> int:\n"
+        "    return 1\n"
+    )
+    fa = pkg / "a.py"
+    fb = pkg / "b.py"
+    fa.write_text(src_a, encoding="utf-8")
+    fb.write_text(src_b, encoding="utf-8")
+    patch_shadow = generate_refactoring_patch(
+        [(
+            1.0,
+            {"file": str(fa), "name": "run_a", "kind": "function", "start": 3, "end": 4},
+            {"file": str(fb), "name": "run_b", "kind": "function", "start": 3, "end": 4},
+        )],
+        repo_root=str(tmp_path),
+        replace_clones=True,
+        cross_file_strategy="shared_module",
+    )
+    assert "+from external_lib import transform" not in patch_shadow
+
+    # Negative control: importing a symbol directly from the host module itself IS stripped without collision
+    plan_self = _FilePatchPlan(
+        pkg / "_common.py",
+        "host_shadow_pkg/_common.py",
+        "def helper_util(x: int) -> int:\n    return x\n",
+    )
+    missing_self = _collect_host_missing_imports(
+        host_plan=plan_self,
+        helper_code="def _shared(x: helper_util) -> int:\n    return 1\n",
+        scope={},
+        source_texts=[
+            ("from host_shadow_pkg._common import helper_util\n", "host_shadow_pkg.a", False)
+        ],
+        host_mod="host_shadow_pkg._common",
+    )
+    assert not any("helper_util" in m for m in missing_self)
+
+    # 2. PEP 585 from collections.abc import Iterator is recognized as a valid typing import
+    gen_file = tmp_path / "pep585_gen.py"
+    gen_file.write_text(
+        "from collections.abc import Iterator\n\n"
+        "def gen_a(n: int) -> Iterator[int]:\n"
+        "    for i in range(n):\n"
+        "        yield i * 2\n\n"
+        "def gen_b(n: int) -> Iterator[int]:\n"
+        "    for i in range(n):\n"
+        "        yield i * 2\n",
+        encoding="utf-8",
+    )
+    patch_gen = generate_refactoring_patch(
+        [(
+            1.0,
+            {"file": str(gen_file), "name": "gen_a", "kind": "function", "start": 3, "end": 5},
+            {"file": str(gen_file), "name": "gen_b", "kind": "function", "start": 7, "end": 9},
+        )],
+        repo_root=str(tmp_path),
+        replace_clones=True,
+    )
+    assert "def _shared_gen_a_gen_b" in patch_gen
+    assert "+from typing import Iterator" not in patch_gen
+
+    # 3. Aliased typing import (List as Optional) and local class Union with new subscripted Union[...] collide
+    plan_alias = _FilePatchPlan(
+        tmp_path / "alias_opt.py",
+        "alias_opt.py",
+        "from typing import List as Optional\n",
+    )
+    with pytest.raises(ValueError, match="collides with non-typing definition 'Optional'"):
+        _collect_host_missing_imports(
+            host_plan=plan_alias,
+            helper_code="def _shared(x: int) -> Optional[int]:\n    return x\n",
+            scope={"param_details": [{"name": "x", "type": "int"}], "return_type": None},
+            source_texts=[(plan_alias.orig_text, "alias_opt", False)],
+            host_mod="alias_opt",
+        )
+
+    plan_union = _FilePatchPlan(
+        tmp_path / "local_union.py",
+        "local_union.py",
+        "class Union:\n    pass\n",
+    )
+    with pytest.raises(ValueError, match="collides with non-typing definition 'Union'"):
+        _collect_host_missing_imports(
+            host_plan=plan_union,
+            helper_code="def _shared(x: Union, y: Union[int, str]) -> int:\n    return 1\n",
+            scope={
+                "param_details": [
+                    {"name": "x", "type": "Union"},
+                    {"name": "y", "type": "int"},
+                ],
+                "return_type": "int",
+            },
+            source_texts=[(plan_union.orig_text, "local_union", False)],
+            host_mod="local_union",
+        )
+
+    # 4. Relative or nested __future__ imports are not treated as module-level PEP 563
+    assert _has_future_annotations("from .__future__ import annotations\n") is False
+    assert _has_future_annotations("def f():\n    from __future__ import annotations\n") is False
+    assert _has_future_annotations("from __future__ import annotations\n") is True

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from pydoppelgangerhunt.config import canonical_path_key
@@ -55,14 +56,13 @@ def unit_key(unit: Dict[str, Any]) -> str:
     norm_file = canonical_path_key(unit_file_str(unit), strip_anchor=False)
     s, e = resolve_unit_line_bounds(unit)
     name = str(unit.get("name") or "unit")
-    if unit.get("kind") in ("comprehension", "complex_expr"):
-        try:
-            sc = parse_unit_coord(unit, "start_col", default=None)
-            ec = parse_unit_coord(unit, "end_col", default=None)
-        except (ValueError, TypeError):
-            sc, ec = None, None
-        if sc is not None and ec is not None:
-            return f"{norm_file}:{s}:{sc}-{e}:{ec}:{name}"
+    try:
+        sc = parse_unit_coord(unit, "start_col", default=None)
+        ec = parse_unit_coord(unit, "end_col", default=None)
+    except (ValueError, TypeError):
+        sc, ec = None, None
+    if sc is not None and ec is not None:
+        return f"{norm_file}:{s}:{sc}-{e}:{ec}:{name}"
     return f"{norm_file}:{s}-{e}:{name}"
 
 
@@ -154,6 +154,20 @@ def cluster_clone_families(
     - 'medoid': Centroid-based agglomerative clustering tracking a dynamic medoid and requiring
       similarity to medoid >= min_similarity_floor.
     """
+    def _validate_finite_float(name: str, val: Any, *, non_negative: bool = False) -> None:
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or not math.isfinite(val)
+            or (non_negative and val < 0.0)
+        ):
+            qual = "non-negative finite" if non_negative else "finite"
+            raise ValueError(f"{name} must be a {qual} number, got {val!r}")
+
+    if min_similarity_floor is not None:
+        _validate_finite_float("min_similarity_floor", min_similarity_floor)
+    _validate_finite_float("linkage_tolerance", linkage_tolerance, non_negative=True)
+
     if not clones:
         return []
 
@@ -162,17 +176,23 @@ def cluster_clone_families(
     deduped_pairs: Dict[Tuple[str, str], float] = {}
 
     for sim, u1, u2 in clones:
+        if isinstance(sim, bool) or not isinstance(sim, (int, float)) or not math.isfinite(sim):
+            continue
         k1 = unit_key(u1)
         k2 = unit_key(u2)
         if k1 == k2:
             continue
+        sim_val = float(sim)
         unit_map[k1] = u1
         unit_map[k2] = u2
-        sim_matrix[(k1, k2)] = max(sim_matrix.get((k1, k2), 0.0), sim)
-        sim_matrix[(k2, k1)] = max(sim_matrix.get((k2, k1), 0.0), sim)
+        sim_matrix[(k1, k2)] = max(sim_matrix.get((k1, k2), 0.0), sim_val)
+        sim_matrix[(k2, k1)] = max(sim_matrix.get((k2, k1), 0.0), sim_val)
 
         edge_key = (k1, k2) if k1 <= k2 else (k2, k1)
-        deduped_pairs[edge_key] = max(deduped_pairs.get(edge_key, 0.0), sim)
+        deduped_pairs[edge_key] = max(deduped_pairs.get(edge_key, 0.0), sim_val)
+
+    if not deduped_pairs:
+        return []
 
     all_keys = sorted(unit_map.keys())
 
@@ -189,9 +209,9 @@ def cluster_clone_families(
     ]
 
     floor = (
-        min_similarity_floor
+        float(min_similarity_floor)
         if min_similarity_floor is not None
-        else (min(sim for sim, _, _ in clones) if clones else 0.0)
+        else min(deduped_pairs.values())
     )
 
     effective_tolerance = linkage_tolerance
@@ -348,7 +368,7 @@ def cluster_clone_families(
         key=lambda f: (
             -f["member_count"],
             -round(f["avg_similarity"], 9),
-            _normalize_unit_file(f["members"][0]),
+            canonical_path_key(unit_file_str(f["members"][0]), strip_anchor=False),
             resolve_unit_line_bounds(f["members"][0])[0],
             str(f["medoid"].get("name") or "") if isinstance(f.get("medoid"), dict) else "",
         )

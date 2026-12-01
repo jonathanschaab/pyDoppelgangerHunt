@@ -278,9 +278,16 @@ def _direct_builtin_call_name(
     allowed_names: AbstractSet[str],
     import_aliases: Mapping[str, AbstractSet[str]],
 ) -> Optional[str]:
-    """Returns the matched builtin name for direct bare or builtins.<name> call targets."""
-    if isinstance(func, ast.Name) and func.id in allowed_names:
-        return func.id
+    """Returns the matched builtin name for direct bare, aliased-import, or builtins.<name> call targets."""
+    if isinstance(func, ast.Name):
+        if func.id in allowed_names:
+            return func.id
+        for qual in import_aliases.get(func.id, frozenset()):
+            if "." in qual:
+                mod_part, attr_part = qual.rsplit(".", 1)
+                if mod_part in _BUILTIN_MODULE_NAMES and attr_part in allowed_names:
+                    return attr_part
+        return None
     if (
         isinstance(func, ast.Attribute)
         and isinstance(func.value, ast.Name)
@@ -346,9 +353,10 @@ def _record_setattr_effects(
     # Non-literal, starred, or missing attribute name: withdraw positive proofs.
     if isinstance(target_expr, ast.Name):
         patched.add(target_expr.id)
+    prev_rebound_len = len(rebound_attrs)
     if target_expr is not None:
         _record_module_attr_rebind(target_expr, None, import_aliases, rebound_attrs)
-    if target_expr is None or has_starred_or_kwargs:
+    if target_expr is None or has_starred_or_kwargs or len(rebound_attrs) == prev_rebound_len:
         rebound_attrs.add((None, None))
     return True
 

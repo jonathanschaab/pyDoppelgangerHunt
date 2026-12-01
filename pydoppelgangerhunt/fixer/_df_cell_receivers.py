@@ -45,7 +45,10 @@ from pydoppelgangerhunt.fixer._df_closures import (
 from pydoppelgangerhunt.fixer._df_visitors import (
     _collect_func_params as _extract_arg_names,
 )
-from pydoppelgangerhunt.parser import iter_nested_scope_header_nodes
+from pydoppelgangerhunt.parser import (
+    iter_nested_scope_header_nodes,
+    iter_shallow_scope_nodes,
+)
 
 def _find_enclosing_method_class_node(
     fn_node: ast.AST,
@@ -65,6 +68,26 @@ def _find_enclosing_method_class_node(
             )
         curr_p = parent_map.get(curr_p)
     return None
+
+
+def _find_enclosing_method_class_chain(
+    fn_node: ast.AST,
+    enc_child: ast.AST,
+) -> List[ast.ClassDef]:
+    """Returns enclosing ClassDef chain inside fn_node from direct defining class up to outermost class."""
+    cls_node = _find_enclosing_method_class_node(fn_node, enc_child)
+    if cls_node is None:
+        return []
+    chain: List[ast.ClassDef] = [cls_node]
+    parent_map = _get_scope_ancestor_map(fn_node)
+    curr_p = parent_map.get(cls_node)
+    while curr_p is not None and curr_p is not fn_node:
+        if isinstance(curr_p, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            break
+        if isinstance(curr_p, ast.ClassDef):
+            chain.append(curr_p)
+        curr_p = parent_map.get(curr_p)
+    return chain
 
 
 # INVARIANT (CONVERGENCE BOUNDARY — CLOSED RECEIVER OVER-APPROXIMATION):
@@ -276,8 +299,9 @@ def _collect_receiver_local_aliases(
                     and not any(isinstance(el, ast.Starred) for el in node.value.elts)
                 ):
                     for t_el, v_el in zip(tgt.elts, node.value.elts):
-                        if isinstance(t_el, ast.Name) and t_el.id != rec_param:
-                            pairs.append((t_el.id, v_el))
+                        for t_name in _extract_target_bound_names(t_el):
+                            if t_name != rec_param:
+                                pairs.append((t_name, v_el))
                 elif isinstance(tgt, (ast.Tuple, ast.List)):
                     for t_name in _extract_target_bound_names(tgt):
                         if t_name != rec_param:
@@ -386,13 +410,28 @@ def _record_aliased_receiver_mutations(
                 ):
                     is_readonly_call = True
             if not is_readonly_call:
-                for arg in curr.args:
-                    a_expr = arg.value if isinstance(arg, ast.Starred) else arg
-                    if isinstance(a_expr, ast.Name) and a_expr.id in alias_to_attrs:
-                        stored_attrs.update(alias_to_attrs[a_expr.id])
-                for kw in curr.keywords:
-                    if isinstance(kw.value, ast.Name) and kw.value.id in alias_to_attrs:
-                        stored_attrs.update(alias_to_attrs[kw.value.id])
+                _record_call_arg_receiver_attrs(
+                    curr, rec_param, alias_to_attrs, stored_attrs
+                )
+
+
+def _record_call_arg_receiver_attrs(
+    call_node: ast.Call,
+    rec_param: str,
+    alias_to_attrs: Mapping[str, Set[str]],
+    stored_attrs: Set[str],
+) -> None:
+    """Records receiver attributes reachable from positional and keyword arguments of a call."""
+    for arg in call_node.args:
+        a_expr = arg.value if isinstance(arg, ast.Starred) else arg
+        stored_attrs.update(
+            _extract_receiver_alias_attrs(a_expr, rec_param, alias_to_attrs)
+        )
+    for kw in call_node.keywords:
+        if kw.value is not None:
+            stored_attrs.update(
+                _extract_receiver_alias_attrs(kw.value, rec_param, alias_to_attrs)
+            )
 
 
 def _extract_receiver_root_attr(expr: ast.AST, rec_param: str) -> Optional[str]:
@@ -467,15 +506,7 @@ def _record_receiver_call_mutation(
     ):
         is_readonly_call = True
     if not is_readonly_call:
-        for arg in curr.args:
-            a_expr = arg.value if isinstance(arg, ast.Starred) else arg
-            arg_attr = _extract_receiver_root_attr(a_expr, rec_param)
-            if arg_attr is not None:
-                stored_attrs.add(arg_attr)
-        for kw in curr.keywords:
-            kw_attr = _extract_receiver_root_attr(kw.value, rec_param)
-            if kw_attr is not None:
-                stored_attrs.add(kw_attr)
+        _record_call_arg_receiver_attrs(curr, rec_param, {}, stored_attrs)
     return False
 
 
@@ -514,13 +545,26 @@ def _record_receiver_container_mutations(
     return False
 
 
-def _has_staticmethod_decorator(node: Optional[ast.AST]) -> bool:
-    """Returns True if node carries a @staticmethod decorator."""
-    return any(
-        (isinstance(d, ast.Name) and d.id == "staticmethod")
-        or (isinstance(d, ast.Attribute) and d.attr == "staticmethod")
-        for d in getattr(node, "decorator_list", ())
-    )
+def _has_staticmethod_decorator(
+    node: Optional[ast.AST],
+    *,
+    shadowed_builtins: AbstractSet[str] = frozenset(),
+) -> bool:
+    """Returns True if node carries a single unshadowed @staticmethod decorator."""
+    decs: Sequence[ast.expr] = getattr(node, "decorator_list", ())
+    if len(decs) != 1:
+        return False
+    d = decs[0]
+    if isinstance(d, ast.Name):
+        return d.id == "staticmethod" and "staticmethod" not in shadowed_builtins
+    if (
+        isinstance(d, ast.Attribute)
+        and d.attr == "staticmethod"
+        and isinstance(d.value, ast.Name)
+        and d.value.id in ("builtins", "__builtins__")
+    ):
+        return d.value.id not in shadowed_builtins
+    return False
 
 
 def _extract_method_receiver_param(
@@ -618,24 +662,27 @@ def _push_nested_receiver_scope(
             curr, include_globals=True, include_nonlocals=False
         )
         cls_tp_names = set(_extract_type_param_names(curr))
+        tp_shadowed = cls_tp_names & _RECEIVER_TRACKED_BUILTINS
+        nested_def_shadowed = (
+            cur_shadowed | tp_shadowed if tp_shadowed else cur_shadowed
+        )
         extra_cls_shadowed = (cls_locals | cls_tp_names) & _RECEIVER_TRACKED_BUILTINS
         inner_shadowed = (
             cur_shadowed | extra_cls_shadowed if extra_cls_shadowed else cur_shadowed
         )
-        rec_shadowed_in_cls = rec_param in cls_locals or rec_param in cls_tp_names
         visited_nodes.append((curr, cur_shadowed))
-        for stmt in reversed(curr.body):
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                stack.append((stmt, cur_shadowed))
-            elif not rec_shadowed_in_cls:
-                stack.append((stmt, inner_shadowed))
-        for hdr in reversed(
-            [
-                *iter_nested_scope_header_nodes(curr),
-                *getattr(curr, "type_params", ()),
-            ]
-        ):
-            stack.append((hdr, cur_shadowed))
+        if rec_param not in cls_tp_names:
+            for stmt in reversed(curr.body):
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    stack.append((stmt, nested_def_shadowed))
+                else:
+                    stack.append((stmt, inner_shadowed))
+            for hdr in reversed(
+                [*curr.bases, *curr.keywords, *getattr(curr, "type_params", ())]
+            ):
+                stack.append((hdr, nested_def_shadowed))
+        for dec in reversed(curr.decorator_list):
+            stack.append((dec, cur_shadowed))
         return True
     if isinstance(curr, _COMPREHENSION_TYPES):
         comp_targets = {
@@ -772,40 +819,52 @@ def _collect_class_attr_closure_entries(
             r_set.update(s_reads)
             m_set.update(s_muts)
     entries: List[_ClassAttrClosureEntry] = []
+
+    def _append_attr_entry(
+        c_targets: Sequence[str], c_values: Sequence[ast.AST]
+    ) -> None:
+        c_calls: Set[str] = set()
+        c_reads, c_muts, c_loads = _extract_carrier_value_closure_and_load_info(
+            c_values, called_names_out=c_calls
+        )
+        c_refs = c_loads | c_calls
+        for ref in c_refs:
+            if ref in info_by_name:
+                c_reads.update(info_by_name[ref][0])
+                c_muts.update(info_by_name[ref][1])
+        l_load: Set[str] = set()
+        l_store: Set[str] = set()
+        l_bare = False
+        for val in c_values:
+            for sub in ast.walk(val):
+                if isinstance(sub, ast.Lambda):
+                    ll, ls, lb = _extract_callable_receiver_usage(
+                        sub, shadowed_builtins=shadowed_builtins
+                    )
+                    l_load.update(ll)
+                    l_store.update(ls)
+                    l_bare = l_bare or lb
+        entries.append(
+            _ClassAttrClosureEntry(
+                frozenset(c_targets),
+                frozenset(c_reads),
+                frozenset(c_muts),
+                frozenset(l_load),
+                frozenset(l_store),
+                l_bare,
+                frozenset(c_refs),
+            )
+        )
+
     for attr_stmt in _iter_class_body_non_method_stmts(cls_node):
         for _is_reb, c_targets, c_values in _iter_carrier_target_entries(attr_stmt):
-            c_calls: Set[str] = set()
-            c_reads, c_muts, c_loads = _extract_carrier_value_closure_and_load_info(
-                c_values, called_names_out=c_calls
-            )
-            c_refs = c_loads | c_calls
-            for ref in c_refs:
-                if ref in info_by_name:
-                    c_reads.update(info_by_name[ref][0])
-                    c_muts.update(info_by_name[ref][1])
-            l_load: Set[str] = set()
-            l_store: Set[str] = set()
-            l_bare = False
-            for val in c_values:
-                for sub in ast.walk(val):
-                    if isinstance(sub, ast.Lambda):
-                        ll, ls, lb = _extract_callable_receiver_usage(
-                            sub, shadowed_builtins=shadowed_builtins
-                        )
-                        l_load.update(ll)
-                        l_store.update(ls)
-                        l_bare = l_bare or lb
-            entries.append(
-                _ClassAttrClosureEntry(
-                    frozenset(c_targets),
-                    frozenset(c_reads),
-                    frozenset(c_muts),
-                    frozenset(l_load),
-                    frozenset(l_store),
-                    l_bare,
-                    frozenset(c_refs),
-                )
-            )
+            _append_attr_entry(list(c_targets), list(c_values))
+        # Also record shallow walrus targets (e.g., `_ = (trigger := lambda self: acc)`).
+        for ne_curr in iter_shallow_scope_nodes((attr_stmt,)):
+            if isinstance(ne_curr, ast.NamedExpr) and isinstance(
+                ne_curr.target, ast.Name
+            ):
+                _append_attr_entry((ne_curr.target.id,), (ne_curr.value,))
     for nested_cls in _iter_class_body_nested_classes(cls_node):
         nc_reads = _extract_cached_scope_free_reads(nested_cls)
         nc_muts, _ = _extract_closure_nonlocal_mutations_and_deletions(nested_cls)
@@ -888,7 +947,7 @@ def _collect_method_receiver_sibling_closures(
         return ()
     reads: Set[str] = set(receiver_external_closures[0])
     muts: Set[str] = set(receiver_external_closures[1])
-    if cls_node.bases or cls_node.keywords:
+    if cls_node.bases or cls_node.keywords or cls_node.decorator_list:
         for s_name, s_reads, s_muts in info_sibling_closures:
             if s_name == cls_node.name:
                 reads.update(s_reads)
@@ -899,7 +958,7 @@ def _collect_method_receiver_sibling_closures(
     sib_methods = [m for m in _iter_class_body_methods(cls_node) if m is not enc_child]
     method_usages: Dict[int, Tuple[frozenset[str], frozenset[str], bool]] = {}
     for m in sib_methods:
-        is_stat = _has_staticmethod_decorator(m)
+        is_stat = _has_staticmethod_decorator(m, shadowed_builtins=shadowed_builtins)
         method_usages[id(m)] = _extract_callable_receiver_usage(
             m, is_static=is_stat, shadowed_builtins=shadowed_builtins
         )

@@ -11,6 +11,7 @@ import argparse
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -132,13 +133,19 @@ def _fallback_parse_gates_toml(text: str) -> Dict[str, Any]:
 
             if val.startswith("[") and not val.endswith("]"):
                 parts = [val]
+                closed = False
                 while idx < len(lines):
                     next_line = _strip_toml_comment(lines[idx]).strip()
                     idx += 1
                     if next_line:
                         parts.append(next_line)
                     if next_line.endswith("]"):
+                        closed = True
                         break
+                if not closed:
+                    raise ValueError(
+                        f"Unterminated TOML array for key '{key}' in section [{current_section}]"
+                    )
                 val = " ".join(parts)
 
             parsed_val: Any
@@ -168,7 +175,7 @@ def _load_gates_toml(path: Path) -> Dict[str, Any]:
     try:
         import tomllib  # type: ignore[import-not-found]
         with open(path, "rb") as f:
-            return tomllib.load(f)
+            return dict(tomllib.load(f))
     except ModuleNotFoundError:
         pass
 
@@ -176,7 +183,7 @@ def _load_gates_toml(path: Path) -> Dict[str, Any]:
     try:
         import tomli  # type: ignore[import-not-found,import-untyped]
         with open(path, "rb") as f:
-            return tomli.load(f)
+            return dict(tomli.load(f))
     except ModuleNotFoundError:
         pass
 
@@ -288,23 +295,40 @@ def run_gates(
                 skipped_count += 1
                 continue
 
-        raw_commands = g.get("commands") or [g.get("command", "")]
+        if "commands" in g:
+            raw_commands = g["commands"]
+        elif "command" in g:
+            raw_commands = [g["command"]]
+        else:
+            raw_commands = []
         commands = [raw_commands] if isinstance(raw_commands, str) else list(raw_commands)
+        non_empty_commands = [str(c).strip() for c in commands if str(c).strip()]
+        if not non_empty_commands:
+            print(
+                _red(f"\n[FAILED] Gate {gate_num}: {name} has no executable commands.\n"),
+                file=sys.stderr,
+            )
+            return 1
 
         gate_failed = False
-        for cmd in commands:
-            if not cmd:
+        for cmd in non_empty_commands:
+            try:
+                argv = shlex.split(cmd, posix=True)
+            except ValueError as exc:
+                print(
+                    _red(
+                        f"\n[FAILED] Gate {gate_num}: {name} — invalid command syntax ({exc}): {cmd}\n"
+                    ),
+                    file=sys.stderr,
+                )
+                gate_failed = True
+                break
+            if not argv:
                 continue
+            if argv[0] in ("python", "python.exe"):
+                argv[0] = python_exe
 
-            # Replace 'python ' with current python interpreter executable
-            if cmd.startswith("python "):
-                exec_cmd = f'"{python_exe}" ' + cmd[7:]
-            elif cmd.startswith("python.exe "):
-                exec_cmd = f'"{python_exe}" ' + cmd[11:]
-            else:
-                exec_cmd = cmd
-
-            proc = subprocess.run(exec_cmd, shell=True, check=False, cwd=spec_cwd)
+            proc = subprocess.run(argv, shell=False, check=False, cwd=spec_cwd)
             if proc.returncode != 0:
                 print(_red(f"\n[FAILED] Gate {gate_num}: {name}"))
                 print(_red(f"Command failed with exit code {proc.returncode}: {cmd}\n"))

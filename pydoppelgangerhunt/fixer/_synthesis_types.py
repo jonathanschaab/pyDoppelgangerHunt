@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import re
 import typing
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from pydoppelgangerhunt._ast_compat import (
     is_type_alias_node,
@@ -135,12 +135,20 @@ def _flatten_union_args(args: Sequence[str]) -> List[str]:
         if (
             a.startswith(("Union[", "typing.Union[", "typing_extensions.Union["))
         ) and a.endswith("]"):
-            flattened.extend(_split_type_args(a))
+            inner = _split_type_args(a)
+            if inner:
+                flattened.extend(_flatten_union_args(inner))
+            else:
+                flattened.append(a)
         elif (
             a.startswith(("Optional[", "typing.Optional[", "typing_extensions.Optional["))
         ) and a.endswith("]"):
-            flattened.extend(_split_type_args(a))
-            flattened.append("None")
+            inner = _split_type_args(a)
+            if inner:
+                flattened.extend(_flatten_union_args(inner))
+                flattened.append("None")
+            else:
+                flattened.append(a)
         else:
             flattened.append(a)
     return flattened
@@ -333,6 +341,8 @@ def _unwrap_iterable_item_type(type_str: str) -> Optional[str]:
             parts = _split_type_args(target_t)
             if parts:
                 if prefix.lower().startswith("tuple["):
+                    if parts == ["()"]:
+                        return None
                     if len(parts) == 2 and parts[1] == "...":
                         return _normalize_pipe_unions(parts[0])
                     unique_types = list(dict.fromkeys(
@@ -369,10 +379,11 @@ def _collect_typing_names_from_annotation(
     *,
     parse_strings: bool = True,
     depth: int = 0,
+    excluded: AbstractSet[str] = frozenset(),
 ) -> None:
     """Collects typing symbol names from an annotation AST, including forward-ref strings."""
     if isinstance(node, ast.Name):
-        if node.id in TYPING_SYMBOLS:
+        if node.id in TYPING_SYMBOLS and node.id not in excluded:
             out.add(node.id)
         return
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -382,12 +393,20 @@ def _collect_typing_names_from_annotation(
                 parsed = safe_parse_ast(raw, mode="eval")
                 if isinstance(parsed, ast.Expression):
                     _collect_typing_names_from_annotation(
-                        parsed.body, out, parse_strings=True, depth=depth + 1
+                        parsed.body,
+                        out,
+                        parse_strings=True,
+                        depth=depth + 1,
+                        excluded=excluded,
                     )
         return
     if isinstance(node, ast.Subscript):
         _collect_typing_names_from_annotation(
-            node.value, out, parse_strings=parse_strings, depth=depth
+            node.value,
+            out,
+            parse_strings=parse_strings,
+            depth=depth,
+            excluded=excluded,
         )
         base_name = (
             node.value.id
@@ -399,20 +418,159 @@ def _collect_typing_names_from_annotation(
         if base_name == "Annotated":
             if isinstance(node.slice, ast.Tuple) and node.slice.elts:
                 _collect_typing_names_from_annotation(
-                    node.slice.elts[0], out, parse_strings=parse_strings, depth=depth
+                    node.slice.elts[0],
+                    out,
+                    parse_strings=parse_strings,
+                    depth=depth,
+                    excluded=excluded,
                 )
             else:
                 _collect_typing_names_from_annotation(
-                    node.slice, out, parse_strings=parse_strings, depth=depth
+                    node.slice,
+                    out,
+                    parse_strings=parse_strings,
+                    depth=depth,
+                    excluded=excluded,
                 )
             return
         _collect_typing_names_from_annotation(
-            node.slice, out, parse_strings=parse_strings, depth=depth
+            node.slice,
+            out,
+            parse_strings=parse_strings,
+            depth=depth,
+            excluded=excluded,
         )
         return
     for child in ast.iter_child_nodes(node):
         _collect_typing_names_from_annotation(
-            child, out, parse_strings=parse_strings, depth=depth
+            child,
+            out,
+            parse_strings=parse_strings,
+            depth=depth,
+            excluded=excluded,
+        )
+
+
+def _extract_cast_type_arg(call_node: ast.Call) -> Optional[ast.AST]:
+    """Returns the type argument AST node from a typing.cast(...) call if present."""
+    func = call_node.func
+    func_name = (
+        func.id
+        if isinstance(func, ast.Name)
+        else (func.attr if isinstance(func, ast.Attribute) else "")
+    )
+    if func_name != "cast":
+        return None
+    if call_node.args:
+        return call_node.args[0]
+    for kw in call_node.keywords:
+        if kw.arg == "typ":
+            return kw.value
+    return None
+
+
+def _walk_required_typing_annotations(
+    node: ast.AST,
+    needed: Set[str],
+    *,
+    active_tps: AbstractSet[str],
+    has_defs: bool,
+) -> None:
+    """Scope-aware recursive walk collecting typing imports while honoring PEP 695 type params."""
+    node_tps = {
+        tp_name
+        for tp in getattr(node, "type_params", ())
+        for tp_name in (getattr(tp, "name", None),)
+        if isinstance(tp_name, str)
+    }
+    scoped_tps = active_tps | node_tps
+    for tp in getattr(node, "type_params", ()):
+        for attr in ("bound", "default_value"):
+            tp_expr = getattr(tp, attr, None)
+            if isinstance(tp_expr, ast.AST):
+                _collect_typing_names_from_annotation(
+                    tp_expr, needed, excluded=scoped_tps
+                )
+
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        for dec in node.decorator_list:
+            _walk_required_typing_annotations(
+                dec, needed, active_tps=active_tps, has_defs=has_defs
+            )
+        for default_expr in node.args.defaults:
+            _walk_required_typing_annotations(
+                default_expr, needed, active_tps=active_tps, has_defs=has_defs
+            )
+        for kw_default in node.args.kw_defaults:
+            if kw_default is not None:
+                _walk_required_typing_annotations(
+                    kw_default, needed, active_tps=active_tps, has_defs=has_defs
+                )
+        if node.returns is not None:
+            _collect_typing_names_from_annotation(
+                node.returns, needed, excluded=scoped_tps
+            )
+        all_args = node.args.posonlyargs + node.args.args + node.args.kwonlyargs
+        if node.args.vararg:
+            all_args.append(node.args.vararg)
+        if node.args.kwarg:
+            all_args.append(node.args.kwarg)
+        for arg in all_args:
+            if arg.annotation is not None:
+                _collect_typing_names_from_annotation(
+                    arg.annotation, needed, excluded=scoped_tps
+                )
+        for stmt in node.body:
+            _walk_required_typing_annotations(
+                stmt, needed, active_tps=scoped_tps, has_defs=has_defs
+            )
+        return
+
+    if isinstance(node, ast.ClassDef):
+        for dec in node.decorator_list:
+            _walk_required_typing_annotations(
+                dec, needed, active_tps=active_tps, has_defs=has_defs
+            )
+        for child in (*node.bases, *node.keywords, *node.body):
+            _walk_required_typing_annotations(
+                child, needed, active_tps=scoped_tps, has_defs=has_defs
+            )
+        return
+
+    if is_type_alias_node(node):
+        alias_val = getattr(node, "value", None)
+        if isinstance(alias_val, ast.AST):
+            _collect_typing_names_from_annotation(
+                alias_val, needed, excluded=scoped_tps
+            )
+        return
+
+    if isinstance(node, ast.AnnAssign):
+        if node.annotation is not None:
+            _collect_typing_names_from_annotation(
+                node.annotation, needed, excluded=active_tps
+            )
+        if node.value is not None:
+            _walk_required_typing_annotations(
+                node.value, needed, active_tps=active_tps, has_defs=has_defs
+            )
+        return
+
+    if isinstance(node, ast.Call):
+        cast_typ = _extract_cast_type_arg(node)
+        if cast_typ is not None:
+            _collect_typing_names_from_annotation(
+                cast_typ, needed, excluded=active_tps
+            )
+
+    if not has_defs and isinstance(node, ast.Expr):
+        _collect_typing_names_from_annotation(
+            node.value, needed, excluded=active_tps
+        )
+
+    for child in ast.iter_child_nodes(node):
+        _walk_required_typing_annotations(
+            child, needed, active_tps=active_tps, has_defs=has_defs
         )
 
 
@@ -444,41 +602,10 @@ def _extract_required_typing_imports(signature_or_func_text: str) -> List[str]:
         for n in ast.walk(tree)
     )
     needed: Set[str] = set()
-    tp_names: Set[str] = set()
-    for node in ast.walk(tree):
-        annotations: List[ast.AST] = []
-        for tp in getattr(node, "type_params", ()):
-            tp_name = getattr(tp, "name", None)
-            if isinstance(tp_name, str):
-                tp_names.add(tp_name)
-            for attr in ("bound", "default_value"):
-                tp_expr = getattr(tp, attr, None)
-                if isinstance(tp_expr, ast.AST):
-                    annotations.append(tp_expr)
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.returns is not None:
-                annotations.append(node.returns)
-            all_args = node.args.posonlyargs + node.args.args + node.args.kwonlyargs
-            if node.args.vararg:
-                all_args.append(node.args.vararg)
-            if node.args.kwarg:
-                all_args.append(node.args.kwarg)
-            for a in all_args:
-                if a.annotation is not None:
-                    annotations.append(a.annotation)
-        elif isinstance(node, ast.AnnAssign):
-            if node.annotation is not None:
-                annotations.append(node.annotation)
-        elif is_type_alias_node(node):
-            alias_val = getattr(node, "value", None)
-            if isinstance(alias_val, ast.AST):
-                annotations.append(alias_val)
-        elif not has_defs and isinstance(node, ast.Expr):
-            annotations.append(node.value)
-
-        for ann in annotations:
-            _collect_typing_names_from_annotation(ann, needed)
-    return sorted(needed - tp_names)
+    _walk_required_typing_annotations(
+        tree, needed, active_tps=frozenset(), has_defs=has_defs
+    )
+    return sorted(needed)
 
 
 def _format_helper_parameters(
@@ -522,7 +649,17 @@ def _format_helper_parameters(
         d2 = m2.get("default")
         resolved_default = d1 if (d1 and d2 and d1 == d2) else None
 
-        kind = m1.get("kind") or m2.get("kind") or "pos"
+        k1 = m1.get("kind")
+        k2 = m2.get("kind")
+        if (
+            m1
+            and m2
+            and (k1 in ("vararg", "kwarg") or k2 in ("vararg", "kwarg"))
+            and (k1 or "pos") != (k2 or "pos")
+        ):
+            kind = "pos"
+        else:
+            kind = k1 or k2 or "pos"
         descriptors.append({
             "var": var,
             "type": resolved_type,
@@ -530,13 +667,20 @@ def _format_helper_parameters(
             "kind": kind,
         })
 
-    # Validate and ensure canonical argument kind ordering (primary receiver -> pos -> vararg -> kwonly -> kwarg)
-    primary_receiver = receiver_param or ("cls" if is_class_receiver else "self")
+    # Validate and ensure canonical argument kind ordering (active receiver -> pos -> vararg -> kwonly -> kwarg)
+    if effective_binding == "method" and not is_static_clone:
+        active_receiver: Optional[str] = receiver_param or (
+            "cls" if is_class_receiver else "self"
+        )
+    elif not is_static_clone and (receiver_param is not None or is_class_receiver):
+        active_receiver = receiver_param or "cls"
+    else:
+        active_receiver = None
 
     def _kind_rank(desc: Dict[str, Any]) -> Tuple[int, int]:
         var = desc["var"]
         kind = desc["kind"]
-        if kind == "pos" and var == primary_receiver:
+        if active_receiver is not None and kind == "pos" and var == active_receiver:
             return (0, 0)
         rank_map = {"pos": 1, "vararg": 2, "kwonly": 3, "kwarg": 4}
         return (rank_map.get(kind, 1), 2)
@@ -547,14 +691,14 @@ def _format_helper_parameters(
     if (
         effective_binding == "method"
         and not is_static_clone
+        and active_receiver is not None
         and not any(
-            desc["kind"] == "pos" and desc["var"] == primary_receiver
+            desc["kind"] == "pos" and desc["var"] == active_receiver
             for desc in descriptors
         )
     ):
-        rec_var = primary_receiver
         descriptors.insert(0, {
-            "var": rec_var,
+            "var": active_receiver,
             "type": "Any",
             "default": None,
             "kind": "pos",
@@ -596,7 +740,13 @@ def _format_helper_parameters(
             params.append("*")
             seen_kwonly = True
 
-        if var == primary_receiver and kind == "pos" and effective_binding == "method":
+        if (
+            active_receiver is not None
+            and var == active_receiver
+            and kind == "pos"
+            and effective_binding == "method"
+            and not is_static_clone
+        ):
             params.append(var)
         elif resolved_default is not None:
             params.append(f"{var_name}: {resolved_type} = {resolved_default}")

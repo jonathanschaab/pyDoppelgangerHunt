@@ -130,7 +130,23 @@ def _is_sliced_excerpt_for_file(unit: Dict[str, Any], lines: Sequence[str]) -> b
 
 
 _SUBROUTINE_KINDS: frozenset[str] = frozenset(
-    {"compound_block", "sliding_window", "clause_branch"}
+    {
+        "compound_block",
+        "sliding_window",
+        "clause_branch",
+        "subroutine",
+        "basic_block",
+        "linear_block",
+        "stmt_seq",
+        "statement",
+        "block",
+        "clause",
+        "for_loop",
+        "while_loop",
+        "if_block",
+        "try_block",
+        "with_block",
+    }
 )
 
 _WHOLE_UNIT_KINDS: frozenset[str] = frozenset(
@@ -198,6 +214,35 @@ def is_subroutine_unit(
                     matched_node, f_start, f_end = res
                     fn_def_start = getattr(matched_node, "lineno", f_start)
                     if u_start in (fn_def_start, f_start) and u_end == f_end:
+                        u_s_col = _extract_slice_col_offset(
+                            unit, _START_COL_KEYS, default=None
+                        )
+                        u_e_col = _extract_slice_col_offset(
+                            unit, _END_COL_KEYS, default=None
+                        )
+                        fn_s_col = (
+                            getattr(matched_node, "col_offset", None)
+                            if u_start == fn_def_start
+                            else min(
+                                (
+                                    getattr(d, "col_offset", 0)
+                                    for d in getattr(matched_node, "decorator_list", ())
+                                    if getattr(d, "lineno", None) == u_start
+                                ),
+                                default=getattr(matched_node, "col_offset", None),
+                            )
+                        )
+                        fn_e_col = getattr(matched_node, "end_col_offset", None)
+                        if (
+                            u_s_col is not None
+                            and fn_s_col is not None
+                            and u_s_col > fn_s_col
+                        ) or (
+                            u_e_col is not None
+                            and fn_e_col is not None
+                            and u_e_col < fn_e_col
+                        ):
+                            return True
                         return False
                     return True
                 if not kind:
@@ -327,8 +372,8 @@ def _find_multiline_string_continuation_lines(
                 )
             elif _FSTRING_END_TOK is not None and tok.type == _FSTRING_END_TOK:
                 if fstring_start_lines:
-                    start_line, is_triple = fstring_start_lines.pop()
-                    if is_triple and start_line < tok.end[0]:
+                    start_line, _is_triple = fstring_start_lines.pop()
+                    if start_line < tok.end[0]:
                         cont_lines.update(range(start_line + 1, tok.end[0] + 1))
             elif tok.type in _MULTILINE_STR_TOKEN_TYPES and tok.start[0] < tok.end[0]:
                 cont_lines.update(range(tok.start[0] + 1, tok.end[0] + 1))
@@ -344,12 +389,12 @@ def _find_multiline_string_continuation_lines(
                 )
             )
     except (tokenize.TokenError, SyntaxError) as exc:
-        triple_fstr_start = next(
+        fstr_start = next(
             (ln for ln, is_triple in fstring_start_lines if is_triple), None
         )
         err_start = (
-            triple_fstr_start
-            if triple_fstr_start is not None
+            fstr_start
+            if fstr_start is not None
             else (
                 exc.args[1][0]
                 if (
@@ -395,10 +440,16 @@ def dedent_source_text(text: str) -> str:
     lines = split_source_lines(text)
     if not any(ln.startswith("\x0c") for ln in lines):
         return _dedent_preserving_multiline_strings(text)
-    ff_mask = [ln.startswith("\x0c") for ln in lines]
-    cleaned = "".join(ln[1:] if m else ln for ln, m in zip(lines, ff_mask))
-    dedented_lines = split_source_lines(_dedent_preserving_multiline_strings(cleaned))
-    return "".join("\x0c" + ln if m else ln for ln, m in zip(dedented_lines, ff_mask))
+    ff_counts = [len(ln) - len(ln.lstrip("\x0c")) for ln in lines]
+    cleaned_lines = [ln[cnt:] for ln, cnt in zip(lines, ff_counts)]
+    dedented_lines = split_source_lines(
+        _dedent_preserving_multiline_strings("".join(cleaned_lines))
+    )
+    while len(dedented_lines) < len(lines):
+        dedented_lines.append("")
+    return "".join(
+        ("\x0c" * cnt) + ln for ln, cnt in zip(dedented_lines, ff_counts)
+    )
 
 
 def _extract_unit_body_lines(unit: Dict[str, Any], raw_lines: List[str]) -> List[str]:
@@ -416,7 +467,7 @@ def _extract_unit_body_lines(unit: Dict[str, Any], raw_lines: List[str]) -> List
     ):
         return raw_lines
 
-    code_block = "\n".join(raw_lines)
+    code_block = "\n".join(ln.rstrip("\r\n") for ln in raw_lines)
     dedented = dedent_source_text(code_block)
     parse_src = dedented
     try:
@@ -842,7 +893,10 @@ def _insert_imports_into_module(
 
     nl = detect_line_ending(orig_lines)
     formatted = [imp.rstrip("\r\n") + nl for imp in deduped_imports]
-    return orig_lines[:insert_idx] + formatted + [nl] + orig_lines[insert_idx:]
+    prefix = list(orig_lines[:insert_idx])
+    if prefix and not prefix[-1].endswith(("\n", "\r")):
+        prefix[-1] = prefix[-1] + nl
+    return prefix + formatted + [nl] + orig_lines[insert_idx:]
 
 
 def slice_source_by_token_range(
@@ -894,6 +948,8 @@ def extract_unit_comments_and_pragmas(
     start_col: int = 0,
     end_col: Optional[int] = None,
     include_leading: bool = False,
+    *,
+    raise_on_error: bool = False,
 ) -> List[Dict[str, Any]]:
     """Extracts comments and pragmas within or attached to a unit's coordinate bounds.
 
@@ -972,6 +1028,8 @@ def extract_unit_comments_and_pragmas(
                     })
     except (tokenize.TokenError, IndentationError) as exc:
         logger.debug("Failed to tokenize source for comments: %s", exc)
+        if raise_on_error:
+            raise
 
     return results
 

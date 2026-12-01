@@ -201,9 +201,19 @@ def test_boundary_and_path_hardening_invariants(tmp_path: Path) -> None:
     assert b_unanchored_nb.full_text is None
 
     (tmp_path / "nb.ipynb").write_text(nb_json, encoding="utf-8")
-    b_nul = resolve_unit_source_buffer({"file": "nb.ipynb\x00", "start": 1, "end": 5}, repo_root=str(tmp_path))
-    assert b_nul.origin is SourceLinesOrigin.PLACEHOLDER
-    assert b_nul.lines == []
+    (tmp_path / "mod.py").write_text("secret = 1\n", encoding="utf-8")
+    b_nul_py = resolve_unit_source_buffer({"file": "mod.py\x00", "start": 1, "end": 5}, repo_root=str(tmp_path))
+    assert b_nul_py.origin is SourceLinesOrigin.PLACEHOLDER
+    assert "secret" not in "".join(b_nul_py.lines)
+    b_nul_nb = resolve_unit_source_buffer({"file": "nb.ipynb#cell_1\x00", "start": 1, "end": 5}, repo_root=str(tmp_path))
+    assert b_nul_nb.origin is SourceLinesOrigin.PLACEHOLDER
+    assert b_nul_nb.lines == []
+    b_nul_mid = resolve_unit_source_buffer({"file": "nb.ipynb\x00#cell_1", "start": 1, "end": 5}, repo_root=str(tmp_path))
+    assert b_nul_mid.origin is SourceLinesOrigin.PLACEHOLDER
+    assert b_nul_mid.lines == []
+    b_nul_root = resolve_unit_source_buffer({"file": "mod.py", "start": 1, "end": 5}, repo_root="bad\x00root")
+    assert b_nul_root.origin is SourceLinesOrigin.PLACEHOLDER
+    assert "secret" not in "".join(b_nul_root.lines)
 
     b_bad_lines = resolve_unit_source_buffer(
         {"file": "m.py", "source_lines": [123], "source_text": "x = 1\n", "start": 1, "end": 1}
@@ -318,3 +328,78 @@ def test_unanchored_ipynb_and_strict_coordinate_validation(tmp_path: Path) -> No
 
     with pytest.raises(ValueError):
         validate_unit_schema({"file": _BadFspath(), "start": 1, "end": 1})
+
+
+def test_boundary_alias_disagreement_buffer_consistency_and_path_edges(tmp_path: Path) -> None:
+    """Verifies coordinate alias conflict detection, buffer_format tracking, sliced-fn forwarding, and path edges."""
+    import os  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.canonical_path import (  # pylint: disable=import-outside-toplevel
+        CanonicalPathResolver,
+        DiffPathKeySet,
+        lexical_relative_to,
+        normalize_lexical_posix,
+    )
+    from pydoppelgangerhunt.fixer.source import _is_sliced_excerpt_for_file  # pylint: disable=import-outside-toplevel
+
+    # Disagreeing, malformed, and blank coordinate aliases flag has_malformed_coords
+    assert normalize_unit_boundary({"file": "a.py", "start": 10, "lineno": 99, "end": 20}).has_malformed_coords is True
+    assert normalize_unit_boundary({"file": "a.py", "start": 10, "lineno": 10, "end": 20}).has_malformed_coords is False
+    assert normalize_unit_boundary({"file": "a.py", "start": "", "end": 5}).has_malformed_coords is True
+    assert normalize_unit_boundary({"file": "a.py", "start": 10, "lineno": True, "end": 20}).has_malformed_coords is True
+
+    # Non-string or unrecognized buffer_format is flagged on NormalizedUnit
+    bad_fmt = normalize_unit_boundary({"file": "nb.ipynb#cell_1", "buffer_format": 123})
+    assert bad_fmt.buffer_format is None
+    assert bad_fmt.has_invalid_buffer_format is True
+    valid_fmt = normalize_unit_boundary({"file": "nb.ipynb#cell_1", "buffer_format": "nbformat"})
+    assert valid_fmt.buffer_format == "nbformat"
+    assert valid_fmt.has_invalid_buffer_format is False
+
+    # resolve_unit_source_buffer forwards is_sliced_lines_fn consistently and returns [] on missing notebook
+    u_corrupt_fs = {
+        "file": "nb.ipynb#cell_1",
+        "start": 2,
+        "end": 5,
+        "source_lines": ["x = 1\n", "y = 2\n", "z = 3\n"],
+        "file_source": "{corrupt json",
+    }
+    buf_corrupt = resolve_unit_source_buffer(u_corrupt_fs, is_sliced_lines_fn=_is_sliced_excerpt_for_file)
+    assert buf_corrupt.is_invalid_notebook is True
+    assert buf_corrupt.origin is SourceLinesOrigin.PLACEHOLDER
+    assert buf_corrupt.lines == []
+
+    u_missing_nb = {"file": "missing.ipynb#cell_1", "start": 1, "end": 1, "source_code": "x = 1\n"}
+    assert resolve_unit_source_buffer(u_missing_nb, allow_disk_read=False).lines == []
+    assert resolve_unit_source_buffer(u_missing_nb, allow_disk_read=True, repo_root=str(tmp_path)).lines == []
+
+    # CanonicalPath coordinate basis preservation on strip_anchor=True and relative '..' normalization
+    r = CanonicalPathResolver(target_root="/repo/src", repo_root="/repo")
+    cp_repo = r.resolve("nb.ipynb#cell_1", basis="repo")
+    assert r.repo_key(cp_repo, strip_anchor=True) == "nb.ipynb"
+    assert r.target_key(cp_repo, strip_anchor=True) is None
+    assert r.resolve("../other.py", basis="target").target_relative is None
+    assert r.resolve("../other.py", basis="target").repo_relative == "other.py"
+    assert r.resolve("pkg/../mod.py", basis="target").target_relative == "mod.py"
+    assert lexical_relative_to("/:weird/mod.py", "/") == ":weird/mod.py"
+    assert normalize_lexical_posix("ß:foo") == "ß:foo"
+
+    class _PathLikeWithRawAttr(os.PathLike):  # type: ignore[type-arg]
+        def __init__(self, path_str: str) -> None:
+            self.raw = "wrong_raw_attr.py"
+            self._path_str = path_str
+
+        def __fspath__(self) -> str:
+            return self._path_str
+
+    assert normalize_lexical_posix(_PathLikeWithRawAttr("pkg/real.py")) == "pkg/real.py"
+
+    # DiffPathKeySet in-place operators reject non-set operands
+    dp = DiffPathKeySet({"target:a.py"})
+    with pytest.raises(TypeError):
+        dp |= ["target:b.py"]  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        dp &= ["target:a.py"]  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        dp -= ["target:a.py"]  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        dp ^= ["target:b.py"]  # type: ignore[arg-type]

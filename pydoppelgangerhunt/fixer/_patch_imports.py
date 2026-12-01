@@ -61,6 +61,32 @@ _SYNTHESIZED_TYPING_SYMBOLS: FrozenSet[str] = frozenset({
     "AsyncIterator",
     "AsyncGenerator",
 })
+_COLLECTIONS_ABC_TYPING_SYMBOLS: FrozenSet[str] = frozenset({
+    "Iterator",
+    "Generator",
+    "AsyncIterator",
+    "AsyncGenerator",
+    "Iterable",
+    "AsyncIterable",
+    "Sequence",
+    "MutableSequence",
+    "Mapping",
+    "MutableMapping",
+    "Callable",
+    "Collection",
+    "Container",
+    "Reversible",
+    "Sized",
+    "Hashable",
+    "Awaitable",
+    "Coroutine",
+    "ItemsView",
+    "KeysView",
+    "ValuesView",
+    "MappingView",
+    "AbstractSet",
+    "MutableSet",
+})
 
 
 def _is_or_contains_bitor(node: ast.AST) -> bool:
@@ -76,10 +102,14 @@ def _has_future_annotations(source_text: str) -> bool:
     if not source_text or "__future__" not in source_text:
         return False
     tree = safe_parse_ast(source_text)
-    if tree is None:
+    if not isinstance(tree, ast.Module):
         return False
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+    for node in tree.body:
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module == "__future__"
+        ):
             for alias in node.names:
                 if alias.name == "annotations":
                     return True
@@ -235,9 +265,20 @@ def _import_stmt_binds_exact_symbol(
     )
 
 
-def _is_typing_module_import(stmt: str) -> bool:
-    """Returns True when stmt imports a symbol from typing or typing_extensions."""
-    return stmt.startswith(("from typing import ", "from typing_extensions import "))
+def _is_typing_module_import(
+    stmt: str, symbol_name: Optional[str] = None
+) -> bool:
+    """Returns True when stmt binds symbol_name directly from typing, typing_extensions, or collections.abc."""
+    if symbol_name is None:
+        return stmt.startswith(("from typing import ", "from typing_extensions import "))
+    if _import_stmt_binds_exact_symbol(
+        stmt, "typing", symbol_name
+    ) or _import_stmt_binds_exact_symbol(stmt, "typing_extensions", symbol_name):
+        return True
+    return (
+        symbol_name in _COLLECTIONS_ABC_TYPING_SYMBOLS
+        and _import_stmt_binds_exact_symbol(stmt, "collections.abc", symbol_name)
+    )
 
 
 def _extract_module_import_statements(
@@ -303,6 +344,15 @@ def _extract_module_import_statements(
                                 guarded_additive_names.add(name)
                         elif name not in stmts:
                             stmts[name] = stmt_str
+                        elif stmts[name] != stmt_str:
+                            merged = _merge_additive_submodule_import(
+                                stmts[name], stmt_str, name
+                            )
+                            if merged is not None:
+                                stmts[name] = merged
+                                guarded_additive_names.add(name)
+                            else:
+                                rebound_conflicts.add(name)
     except RecursionError:
         return _ModuleImportsResult({}, [])
 
@@ -1012,19 +1062,21 @@ def _resolve_symbol_unit_bindings(
                 raise ValueError(
                     f"conflicting imported symbol '{loaded_name}' rebound by local definition within source module"
                 )
-            if loaded_name in s_res.rebound_conflicts:
-                raise ValueError(
-                    f"conflicting imported symbol '{loaded_name}' rebound within source module"
-                )
+            is_guarded_only = (
+                loaded_name in s_res.guarded_names
+                and loaded_name not in s_res.unconditional_names
+            )
             if not is_same_file_host and (
-                (
-                    loaded_name in s_res.guarded_names
-                    and loaded_name not in s_res.unconditional_names
-                )
-                or loaded_name in s_res.guarded_additive_names
+                is_guarded_only or loaded_name in s_res.guarded_additive_names
             ):
                 raise ValueError(
                     f"symbol '{loaded_name}' relies on runtime-guarded import in source module"
+                )
+            if loaded_name in s_res.rebound_conflicts and not (
+                is_same_file_host and is_guarded_only
+            ):
+                raise ValueError(
+                    f"conflicting imported symbol '{loaded_name}' rebound within source module"
                 )
             b_type, b_val = "import", s_res.stmts[loaded_name]
         elif loaded_name in s_defs:
@@ -1159,19 +1211,9 @@ def _reconcile_symbol_imports_with_host(
             sname
             for sname, stmt in symbol_to_stmt.items()
             if sname in host_defs
-            and (
-                (
-                    effective_host_mod is not None
-                    and bool(effective_host_mod)
-                    and (
-                        _import_stmt_binds_exact_symbol(
-                            stmt, effective_host_mod, sname
-                        )
-                        or stmt == f"import {effective_host_mod}"
-                    )
-                )
-                or not effective_host_mod
-            )
+            and effective_host_mod is not None
+            and bool(effective_host_mod)
+            and _import_stmt_binds_exact_symbol(stmt, effective_host_mod, sname)
         ]
         for sname in self_imported:
             symbol_to_stmt.pop(sname, None)
@@ -1224,7 +1266,7 @@ def _reconcile_symbol_imports_with_host(
                     )
 
     for gname in host_existing_res.guarded_names - host_existing_res.unconditional_names:
-        if gname not in symbol_to_stmt:
+        if gname not in symbol_to_stmt or gname not in source_hoisted_symbols:
             continue
         if host_defs is not None and gname in host_defs:
             raise ValueError(
@@ -1250,6 +1292,13 @@ def _reconcile_symbol_imports_with_host(
             raise ValueError(
                 f"conflicting imported symbol '{sname}' with host module"
             )
+
+    if host_defs is not None:
+        for sname in sorted(symbol_to_stmt.keys()):
+            if sname in host_defs and sname in source_hoisted_symbols:
+                raise ValueError(
+                    f"conflicting imported symbol '{sname}' shadowed by local definition within host module"
+                )
 
     for sname, stmt in symbol_to_stmt.items():
         if sname in source_hoisted_symbols:
@@ -1308,6 +1357,78 @@ def _collect_user_authored_typing_symbols(
     return authored
 
 
+def _collect_subscripted_typing_exprs(
+    node: ast.AST,
+    out: Dict[str, Set[str]],
+    *,
+    depth: int = 0,
+) -> None:
+    """Records normalized AST strings of subscripted synthesized typing expressions by base name."""
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Subscript) and isinstance(sub.value, ast.Name):
+            if sub.value.id in _SYNTHESIZED_TYPING_SYMBOLS:
+                out.setdefault(sub.value.id, set()).add(ast.unparse(sub))
+        elif (
+            isinstance(sub, ast.Constant)
+            and isinstance(sub.value, str)
+            and depth < 8
+        ):
+            raw = sub.value.strip()
+            if raw:
+                parsed = safe_parse_ast(raw, mode="eval")
+                if isinstance(parsed, ast.Expression):
+                    _collect_subscripted_typing_exprs(
+                        parsed.body, out, depth=depth + 1
+                    )
+
+
+def _collect_user_subscripted_typing_exprs(
+    scopes: Sequence[Dict[str, Any]],
+) -> Dict[str, Set[str]]:
+    """Collects subscripted typing expressions authored in unit parameter/return annotations."""
+    authored: Dict[str, Set[str]] = {}
+    for sc in scopes:
+        type_strs: List[str] = []
+        for param in sc.get("param_details", ()) or ():
+            if isinstance(param, dict):
+                p_type = param.get("type")
+                if isinstance(p_type, str) and p_type.strip():
+                    type_strs.append(p_type.strip())
+        ret_type = sc.get("return_type")
+        if isinstance(ret_type, str) and ret_type.strip():
+            type_strs.append(ret_type.strip())
+        for t_str in type_strs:
+            parsed = safe_parse_ast(t_str, mode="eval")
+            if isinstance(parsed, ast.Expression):
+                _collect_subscripted_typing_exprs(parsed.body, authored)
+    return authored
+
+
+def _collect_helper_sig_subscripted_typing_exprs(
+    helper_tree: Optional[ast.AST],
+) -> Dict[str, Set[str]]:
+    """Collects subscripted typing expressions appearing in the synthesized helper's signature."""
+    sig_exprs: Dict[str, Set[str]] = {}
+    if not isinstance(helper_tree, ast.Module):
+        return sig_exprs
+    for stmt in helper_tree.body:
+        if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if stmt.returns is not None:
+            _collect_subscripted_typing_exprs(stmt.returns, sig_exprs)
+        all_args = (
+            list(getattr(stmt.args, "posonlyargs", ()))
+            + list(stmt.args.args)
+            + list(stmt.args.kwonlyargs)
+            + ([stmt.args.vararg] if stmt.args.vararg else [])
+            + ([stmt.args.kwarg] if stmt.args.kwarg else [])
+        )
+        for arg in all_args:
+            if arg.annotation is not None:
+                _collect_subscripted_typing_exprs(arg.annotation, sig_exprs)
+    return sig_exprs
+
+
 def _collect_host_missing_imports(
     host_plan: _FilePatchPlan,
     helper_code: str,
@@ -1364,35 +1485,39 @@ def _collect_host_missing_imports(
     class_tp_defs: Set[str] = set(enclosing_class_type_params or ())
     non_typing_symbols: Set[str] = set(host_defs or ()) | class_header_defs | class_tp_defs
     for name, stmt in local_import_stmts.items():
-        if not _is_typing_module_import(stmt):
+        if not _is_typing_module_import(stmt, name):
             non_typing_symbols.add(name)
     for s_res, _, s_defs in source_info:
         non_typing_symbols.update(s_defs)
         for name, stmt in s_res.stmts.items():
-            if not _is_typing_module_import(stmt):
+            if not _is_typing_module_import(stmt, name):
                 non_typing_symbols.add(name)
     if not host_plan.is_new_file and host_plan.orig_text:
         host_imp_res = _extract_module_import_statements(
             host_plan.orig_text, source_mod=host_mod, is_package=is_host_pkg
         )
         for name, stmt in host_imp_res.stmts.items():
-            if not _is_typing_module_import(stmt):
+            if not _is_typing_module_import(stmt, name):
                 non_typing_symbols.add(name)
 
     helper_tree = safe_parse_ast(dedent_source_text(helper_code))
     needed_typing = _extract_required_typing_imports(helper_code)
+    all_user_scopes = [scope, *extra_scopes]
     user_authored_typing = _collect_user_authored_typing_symbols(
-        [scope, *extra_scopes], helper_tree
+        all_user_scopes, helper_tree
     )
+    user_subscripted_typing = _collect_user_subscripted_typing_exprs(all_user_scopes)
+    helper_sig_subscripted = _collect_helper_sig_subscripted_typing_exprs(helper_tree)
     for sym in needed_typing:
-        if (
-            sym in non_typing_symbols
-            and sym in _SYNTHESIZED_TYPING_SYMBOLS
-            and sym not in user_authored_typing
-        ):
-            raise ValueError(
-                f"synthesized typing symbol '{sym}' collides with non-typing definition '{sym}'"
+        if sym in non_typing_symbols and sym in _SYNTHESIZED_TYPING_SYMBOLS:
+            introduces_new_subscript = bool(
+                helper_sig_subscripted.get(sym, set())
+                - user_subscripted_typing.get(sym, set())
             )
+            if sym not in user_authored_typing or introduces_new_subscript:
+                raise ValueError(
+                    f"synthesized typing symbol '{sym}' collides with non-typing definition '{sym}'"
+                )
     missing_typing = [
         s
         for s in needed_typing

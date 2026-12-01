@@ -233,3 +233,54 @@ def test_notebook_anchor_cross_cell_globals_and_receiver_attr_normalization() ->
     sc1_pre = inspect_single_unit_scope(u1_pre)
     sc2_pre = inspect_single_unit_scope(u2_pre)
     assert resolve_clone_pair_outputs(u1_pre, u2_pre, sc1_pre, sc2_pre) is None
+
+
+def test_pair_eval_suppresses_u2_placeholder_detail_and_normalizes_same_file_globals(
+    tmp_path: Path,
+) -> None:
+    """Verifies check_pair_core_hazards omits suppressed u2 placeholder reasons and case-normalizes file checks."""
+    from pydoppelgangerhunt.fixer._pair_eval import (
+        check_pair_core_hazards,
+        classify_pair_rejection_reasons,
+    )
+
+    sc1 = {
+        "is_control_flow_safe": False,
+        "control_flow_hazards": ["severed_closure_cell"],
+        "closure_hazard_reasons": ["cell_severing"],
+        "is_async": False,
+        "has_yield": False,
+    }
+    sc2 = {
+        "is_control_flow_safe": False,
+        "control_flow_hazards": ["unavailable_source_placeholder"],
+        "closure_hazard_reasons": ["unavailable_source_placeholder"],
+        "is_async": False,
+        "has_yield": False,
+    }
+    chk = check_pair_core_hazards(
+        sc1, sc2, is_same_file=False, allow_u2_placeholder=True
+    )
+    assert chk.skip_reason == "severed closure cell"
+    assert chk.detail is None
+
+    # Same file with different relative/absolute representations must not report cross-file global access
+    mod_p = tmp_path / "shared_mod.py"
+    mod_p.write_text("G = 1\n", encoding="utf-8")
+    sc_g: Dict[str, Any] = {
+        "is_control_flow_safe": True,
+        "control_flow_hazards": [],
+        "globals": ["G"],
+        "is_async": False,
+        "has_yield": False,
+    }
+    rej = classify_pair_rejection_reasons(
+        {"file": str(mod_p), "start": 1, "end": 1},
+        {"file": "shared_mod.py", "start": 1, "end": 1},
+        sc_g,
+        sc_g,
+        pair_skip_reason=None,
+        has_async_gen_hazard=False,
+        repo_root=str(tmp_path),
+    )
+    assert "cross-file global access" not in rej.reasons

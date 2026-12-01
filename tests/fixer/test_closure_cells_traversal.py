@@ -3417,9 +3417,8 @@ def test_analyze_enclosing_fn_cells_records_heuristics_and_wildcards_once_per_ca
 
     with analysis_session():
         with (
-            cfg_mod.collect_heuristic_ctx_managers() as cold_h,
-            cfg_mod.collect_wildcard_ctx_managers() as cold_w,
-        ):
+            cfg_mod.collect_heuristic_ctx_managers()
+        ) as cold_h, cfg_mod.collect_wildcard_ctx_managers() as cold_w:
             cell_mod._analyze_enclosing_fn_cells(
                 fn_node,
                 span,
@@ -3433,9 +3432,8 @@ def test_analyze_enclosing_fn_cells_records_heuristics_and_wildcards_once_per_ca
         assert sorted(cold_w) == expect_wildcards
 
         with (
-            cfg_mod.collect_heuristic_ctx_managers() as warm_h,
-            cfg_mod.collect_wildcard_ctx_managers() as warm_w,
-        ):
+            cfg_mod.collect_heuristic_ctx_managers()
+        ) as warm_h, cfg_mod.collect_wildcard_ctx_managers() as warm_w:
             cell_mod._analyze_enclosing_fn_cells(
                 fn_node,
                 span,
@@ -3640,10 +3638,7 @@ def test_stmt_delta_parity_for_sibling_branch_heuristic_and_wildcard_telemetry(
 
     clear_dataflow_cache()
     cfg_mod.clear_closure_warning_cache()
-    with (
-        cfg_mod.collect_heuristic_ctx_managers() as direct_h,
-        cfg_mod.collect_wildcard_ctx_managers() as direct_w,
-    ):
+    with cfg_mod.collect_heuristic_ctx_managers() as direct_h, cfg_mod.collect_wildcard_ctx_managers() as direct_w:
         cell_mod._analyze_enclosing_fn_cells_uncached(
             fn_node,
             span,
@@ -3658,10 +3653,7 @@ def test_stmt_delta_parity_for_sibling_branch_heuristic_and_wildcard_telemetry(
     clear_dataflow_cache()
     cfg_mod.clear_closure_warning_cache()
     with analysis_session():
-        with (
-            cfg_mod.collect_heuristic_ctx_managers() as cold_h,
-            cfg_mod.collect_wildcard_ctx_managers() as cold_w,
-        ):
+        with cfg_mod.collect_heuristic_ctx_managers() as cold_h, cfg_mod.collect_wildcard_ctx_managers() as cold_w:
             cell_mod._analyze_enclosing_fn_cells_uncached(
                 fn_node,
                 span,
@@ -3676,10 +3668,7 @@ def test_stmt_delta_parity_for_sibling_branch_heuristic_and_wildcard_telemetry(
         assert list(cfg_mod.peek_wildcard_ctx_manager_matches()) == expect_wildcards
 
         cfg_mod.clear_closure_warning_cache()
-        with (
-            cfg_mod.collect_heuristic_ctx_managers() as warm_h,
-            cfg_mod.collect_wildcard_ctx_managers() as warm_w,
-        ):
+        with cfg_mod.collect_heuristic_ctx_managers() as warm_h, cfg_mod.collect_wildcard_ctx_managers() as warm_w:
             cell_mod._analyze_enclosing_fn_cells_uncached(
                 fn_node,
                 span,

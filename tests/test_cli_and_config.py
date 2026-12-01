@@ -508,7 +508,7 @@ def test_toml_lists_and_quotes(tmp_path: Path, monkeypatch: Any) -> None:
     assert check_asymmetric_coverage(u_a, u_b, cov_data, min_diff=0.40) is None
 
 
-def test_cli_method_binding_and_repo_root(tmp_path: Path) -> None:
+def test_cli_method_binding_and_repo_root(tmp_path: Path, monkeypatch: Any) -> None:
     """Verifies CLI --method-binding, repo_root forwarding, and metrics clamping."""
     # pylint: disable=import-outside-toplevel
     from unittest import mock
@@ -566,12 +566,14 @@ def test_cli_method_binding_and_repo_root(tmp_path: Path) -> None:
     assert len(src_lines) == 4
     assert "compute_alpha" in src_lines[0]
 
-    # Test that existing file in CWD is contained and does not escape repo_root
-    pyproject_file = Path("pyproject.toml")
-    if pyproject_file.exists():
-        unit_cwd = {"file": "pyproject.toml", "start": 1, "end": 2, "name": "root"}
-        cwd_lines = extract_unit_source_code(unit_cwd, repo_root=str(sub_repo))
-        assert cwd_lines == ["# Source for root lines 1-2\n"]
+    # Test that an existing Python file in CWD outside repo_root is blocked by containment
+    cwd_outside = tmp_path / "cwd_outside"
+    cwd_outside.mkdir()
+    (cwd_outside / "cwd_only.py").write_text("SECRET = 1\n", encoding="utf-8")
+    monkeypatch.chdir(cwd_outside)
+    unit_cwd = {"file": "cwd_only.py", "start": 1, "end": 1, "name": "root"}
+    cwd_lines = extract_unit_source_code(unit_cwd, repo_root=str(sub_repo))
+    assert cwd_lines == ["# Source for root lines 1-1\n"]
 
     # 4. Test _is_same_file_path with repo_root
     assert _is_same_file_path("mod_a.py", "mod_a.py", repo_root=str(sub_repo))
@@ -614,7 +616,7 @@ def test_baseline_prune_repo_root_and_html_reporter(tmp_path: Path) -> None:
     assert isinstance(walked_nodes[1], ast.FunctionDef)
 
     # 2. Test prune_baseline forwarding repo_root to get_git_modified_line_ranges
-    sub_repo = tmp_path / "batch55_sub"
+    sub_repo = tmp_path / "nested_sub_repo"
     sub_repo.mkdir()
     f1 = sub_repo / "src_a.py"
     f2 = sub_repo / "src_b.py"
@@ -1312,14 +1314,18 @@ def test_toml_array_value_nested_2d_arrays(tmp_path: Path) -> None:
     parsed_mixed = _parse_toml_array_value(raw_mixed)
     assert parsed_mixed == [["a", 1, True], ["b", 2.5, False]]
 
-    # 3. Via load_toml_section fallback parser
+    # 3. Via load_toml_section zero-dependency fallback parser (tomllib/tomli blocked)
+    import sys as _sys  # pylint: disable=import-outside-toplevel
+    from unittest import mock  # pylint: disable=import-outside-toplevel
+
     cfg_file = tmp_path / "config.toml"
     cfg_file.write_text(
         '[tool.pydoppelgangerhunt]\n'
         'exemptions = [["pkg/a.py:func1", "pkg/b.py:func2"]]\n',
         encoding="utf-8",
     )
-    data = load_toml_section(cfg_file, "pydoppelgangerhunt")
+    with mock.patch.dict(_sys.modules, {"tomllib": None, "tomli": None}):
+        data = load_toml_section(cfg_file, "pydoppelgangerhunt")
     assert "exemptions" in data
     assert data["exemptions"] == [["pkg/a.py:func1", "pkg/b.py:func2"]]
 
@@ -3104,12 +3110,10 @@ def test_cli_replace_clones_keeps_reports_strict_and_preserves_unit_policy(
         {"name": "u2", "file": "m.py", "start": 1, "end": 1},
     )
 
-    with (
-        mock.patch("pydoppelgangerhunt.cli.scan_target", return_value=[dummy_clone]),
-        mock.patch("pydoppelgangerhunt.cli.generate_html_report", return_value="<html/>") as mock_html,
-        mock.patch("pydoppelgangerhunt.cli.generate_refactoring_patch", return_value="# patch\n") as mock_patch,
-        mock.patch("pydoppelgangerhunt.cli.synthesize_refactoring_suggestion", return_value="sug") as mock_sug,
-    ):
+    with mock.patch("pydoppelgangerhunt.cli.scan_target", return_value=[dummy_clone]), \
+         mock.patch("pydoppelgangerhunt.cli.generate_html_report", return_value="<html/>") as mock_html, \
+         mock.patch("pydoppelgangerhunt.cli.generate_refactoring_patch", return_value="# patch\n") as mock_patch, \
+         mock.patch("pydoppelgangerhunt.cli.synthesize_refactoring_suggestion", return_value="sug") as mock_sug:
         code = main([
             str(repo),
             "--suggest",
@@ -3952,3 +3956,124 @@ def test_toml_fallback_multiline_strings_unicode_escapes_and_cli_cluster_freq(
         with pytest.raises(SystemExit) as exc_freq:
             cli_main([str(repo), "--max-index-frequency", bad_freq])
         assert exc_freq.value.code == 2
+
+
+def test_toml_fallback_multiline_and_cli_config_and_output_hardening(
+    tmp_path: Path, monkeypatch: Any, capsys: Any, caplog: Any
+) -> None:
+    """Verifies TOML multiline/special-float/header fallback, CLI config type checks, ANSI stripping, and stderr diagnostics."""
+    # pylint: disable=import-outside-toplevel
+    import logging
+    import math
+    import sys as _sys
+    import pytest
+    from pydoppelgangerhunt.cli import _resolve_frequency_option, main as cli_main
+    from pydoppelgangerhunt.config import (
+        _load_raw_toml_section,
+        _parse_toml_array_value,
+        find_python_files,
+        heuristic_ctx_manager_session,
+        load_toml_section,
+    )
+
+    # 1. TOML fallback multiline scalars, multiline arrays, quotes+commas, nan/inf, padded headers
+    monkeypatch.setitem(_sys.modules, "tomllib", None)
+    monkeypatch.setitem(_sys.modules, "tomli", None)
+
+    assert _parse_toml_array_value('["""foo"bar,baz""", "dist"]') == ['foo"bar,baz', "dist"]
+    assert len(_parse_toml_array_value('[{a = 1, b = 2}, "x"]')) == 2
+
+    p_bad_ml = tmp_path / "ml_strict.toml"
+    p_bad_ml.write_text(
+        '[ tool.pydoppelgangerhunt ]\nclosure_strictness = """\nbogus_invalid"""\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        load_toml_section(p_bad_ml, "pydoppelgangerhunt")
+
+    p_ml_arr = tmp_path / "ml_arr.toml"
+    p_ml_arr.write_text(
+        '[tool.pydoppelgangerhunt]\nexclude = [\n    """\nbuild""",\n    "dist",\n]\nthreshold = nan\n',
+        encoding="utf-8",
+    )
+    parsed_ml = _load_raw_toml_section(p_ml_arr, "pydoppelgangerhunt")
+    assert parsed_ml["exclude"] == ["build", "dist"]
+    assert math.isnan(parsed_ml["threshold"])
+
+    p_hdrless = tmp_path / "hdrless.toml"
+    p_hdrless.write_text('target = "src"\nreplace_clones = true\n', encoding="utf-8")
+    assert _load_raw_toml_section(p_hdrless, "pydoppelgangerhunt") == {
+        "target": "src",
+        "replace_clones": True,
+    }
+
+    # 2. Malformed exclude and exemptions in TOML fail with exit code 2
+    repo = tmp_path / "cli_repo"
+    repo.mkdir()
+    dup_fn = "def alpha(x):\n    a = x + 1\n    b = a * 2\n    c = b - 3\n    return c\n"
+    (repo / "a.py").write_text(dup_fn, encoding="utf-8")
+    (repo / "b.py").write_text(dup_fn.replace("alpha", "beta"), encoding="utf-8")
+
+    for bad_toml in (
+        '[tool.pydoppelgangerhunt]\nexclude = "venv"\n',
+        "[tool.pydoppelgangerhunt]\nexclude = 123\n",
+        '[tool.pydoppelgangerhunt]\nexemptions = "a.py:alpha"\n',
+        "[tool.pydoppelgangerhunt]\nexemptions = [123]\n",
+    ):
+        bad_cfg = tmp_path / "bad.toml"
+        bad_cfg.write_text(bad_toml, encoding="utf-8")
+        with pytest.raises(SystemExit) as exc_bad:
+            cli_main([str(repo), "--config", str(bad_cfg)])
+        assert exc_bad.value.code == 2
+
+    # 3. --output file contains zero ANSI escape codes even with --color and --diff
+    out_txt = tmp_path / "report.txt"
+    rc = cli_main([str(repo), "--min-lines", "4", "--min-tokens", "5", "--color", "--diff", "--output", str(out_txt)])
+    assert rc == 1
+    assert "\x1b[" not in out_txt.read_text(encoding="utf-8")
+    capsys.readouterr()
+
+    # 4. --format json -v emits discarded_mismatch diagnostic to stderr (not stdout)
+    base_json = tmp_path / "base.json"
+    cli_main([str(repo), "--min-lines", "4", "--min-tokens", "5", "--record-baseline", str(base_json)])
+    capsys.readouterr()
+    rc_json = cli_main([
+        str(repo), "--min-lines", "4", "--min-tokens", "5",
+        "--baseline", str(base_json), "--bag-of-tokens", "--format", "json", "-v",
+    ])
+    assert rc_json in (0, 1)
+    cap_json = capsys.readouterr()
+    assert "discarded due to configuration mismatch" in cap_json.err
+    assert "discarded due to configuration mismatch" not in cap_json.out
+
+    # 5. cli.main preserves enclosing heuristic_ctx_manager_session(warn=False)
+    cm_repo = tmp_path / "cm_repo"
+    cm_repo.mkdir()
+    cm_code = (
+        "def run_a(mgr, compute):\n"
+        "    with mgr():\n"
+        "        v = compute()\n"
+        "    cb = lambda: v\n"
+        "    return cb()\n"
+    )
+    (cm_repo / "m1.py").write_text(cm_code, encoding="utf-8")
+    (cm_repo / "m2.py").write_text(cm_code.replace("run_a", "run_b"), encoding="utf-8")
+    with caplog.at_level(logging.INFO):
+        with heuristic_ctx_manager_session(warn=False):
+            cli_main([str(cm_repo), "--min-lines", "4", "--min-tokens", "5", "--suggest"])
+    assert not any(
+        rec.levelno >= logging.WARNING and "unknown context manager" in rec.getMessage().lower()
+        for rec in caplog.records
+    )
+
+    # 6. _resolve_frequency_option treats calibration 0.0 as None & --audit-tests preserves non-test dirs
+    assert _resolve_frequency_option(None, {}, {"max_index_frequency": 0.0}, False) is None
+    dir_repo = tmp_path / "dir_repo"
+    (dir_repo / "latest_cache").mkdir(parents=True)
+    (dir_repo / "Tests").mkdir(parents=True)
+    (dir_repo / "latest_cache" / "m.py").write_text("x = 1\n", encoding="utf-8")
+    (dir_repo / "Tests" / "t.py").write_text("y = 2\n", encoding="utf-8")
+    found = find_python_files(dir_repo, excludes=["latest_cache", "Tests"], audit_tests=True)
+    found_names = {p.name for p in found}
+    assert "t.py" in found_names
+    assert "m.py" not in found_names

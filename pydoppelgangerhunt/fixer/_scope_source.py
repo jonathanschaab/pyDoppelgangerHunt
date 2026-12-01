@@ -49,6 +49,7 @@ from pydoppelgangerhunt.fixer._df_span_index import (
 )
 from pydoppelgangerhunt.fixer._scope_visitor import _SYNTHETIC_WRAPPER_NAME
 from pydoppelgangerhunt.fixer.source import (
+    _SUBROUTINE_KINDS,
     _END_COL_KEYS,
     _START_COL_KEYS,
     _extract_slice_col_offset,
@@ -843,6 +844,19 @@ def _has_preceding_ast_node_on_line(
     return False
 
 
+def _is_invalid_earlier_start_col(
+    u_start: int,
+    min_col: int,
+    ref_col: int,
+    s_col: int,
+    span_idx: _SpanLineIndex,
+) -> bool:
+    """Returns True when s_col precedes min_col on u_start and is not harmless leading indentation."""
+    return s_col < min_col and (
+        s_col > 0 or _has_preceding_ast_node_on_line(u_start, ref_col, s_col, span_idx)
+    )
+
+
 def _matched_ast_cols_compatible(
     first_node: ast.AST,
     last_node: ast.AST,
@@ -854,15 +868,33 @@ def _matched_ast_cols_compatible(
     *,
     paren_slack: int = 0,
     is_expr: bool = False,
+    clause_owner: Optional[ast.AST] = None,
 ) -> bool:
     """Verifies explicit unit columns fit within the matched backing AST node bounds."""
     if s_col is not None:
         first_s, _, first_c, _ = span_idx.node_coords(first_node)
+        eff_first_c: Optional[int] = None
         if first_s == u_start and first_c is not None:
-            if s_col > first_c:
+            eff_first_c = first_c
+        elif getattr(first_node, "lineno", None) == u_start:
+            raw_fc = getattr(first_node, "col_offset", None)
+            if isinstance(raw_fc, int):
+                eff_first_c = raw_fc
+        elif clause_owner is not None:
+            owner_c = getattr(clause_owner, "col_offset", None)
+            if isinstance(owner_c, int):
+                if first_c is not None and first_c > owner_c:
+                    if s_col >= first_c:
+                        return False
+                elif s_col > owner_c:
+                    return False
+                if _is_invalid_earlier_start_col(u_start, owner_c, owner_c, s_col, span_idx):
+                    return False
+        if eff_first_c is not None:
+            if s_col > eff_first_c:
                 return False
             if is_expr:
-                if s_col < first_c - paren_slack:
+                if s_col < eff_first_c - paren_slack:
                     return False
             else:
                 decs = getattr(first_node, "decorator_list", None)
@@ -874,13 +906,8 @@ def _matched_ast_cols_compatible(
                     and getattr(first_node, "lineno", 0) > u_start
                     else 0
                 )
-                min_stmt_col = max(0, first_c - at_slack)
-                if s_col < min_stmt_col and (
-                    s_col > 0
-                    or _has_preceding_ast_node_on_line(
-                        u_start, first_c, s_col, span_idx
-                    )
-                ):
+                min_stmt_col = max(0, eff_first_c - at_slack)
+                if _is_invalid_earlier_start_col(u_start, min_stmt_col, eff_first_c, s_col, span_idx):
                     return False
     if e_col is not None:
         _, last_e, _, last_ec = span_idx.node_coords(last_node)
@@ -1214,7 +1241,14 @@ def _match_unit_source_code_with_tree(
                         node, attr_name, in_span, cand, parent_map
                     ):
                         if _matched_ast_cols_compatible(
-                            in_span[0], in_span[-1], u_start, u_end, s_col, e_col, span_idx
+                            in_span[0],
+                            in_span[-1],
+                            u_start,
+                            u_end,
+                            s_col,
+                            e_col,
+                            span_idx,
+                            clause_owner=node if clause_header_start else None,
                         ):
                             return _TreeSourceMatch.MATCH
                         matched_structurally_with_bad_cols = True
@@ -1327,13 +1361,8 @@ def _is_single_line_col_span(
     return True
 
 
-_LEGACY_SUBROUTINE_OR_EXPR_KINDS: FrozenSet[str] = frozenset(
+_LEGACY_SUBROUTINE_OR_EXPR_KINDS: FrozenSet[str] = _SUBROUTINE_KINDS | frozenset(
     {
-        "subroutine",
-        "basic_block",
-        "linear_block",
-        "stmt_seq",
-        "statement",
         "closure",
         "comprehension",
         "complex_expr",
@@ -1424,7 +1453,7 @@ def _refine_semicolon_raw_lines(
     inferred_e_col: Optional[int],
     raw_lines_col_sliced: bool,
 ) -> Tuple[List[str], bool]:
-    """Slices single-line or multi-line semicolon/lambda spans to their inferred column bounds."""
+    """Slices single-line or multi-line spans to their explicit/inferred UTF-8 column bounds."""
     if not (
         not is_placeholder_origin
         and not explicit_col_sliced
@@ -1433,37 +1462,49 @@ def _refine_semicolon_raw_lines(
         and (not src_code_str or "".join(raw_lines).strip() != src_code_str)
     ):
         return raw_lines, raw_lines_col_sliced
-    if (
-        len(raw_lines) == 1
-        and (";" in raw_lines[0] or unit.get("kind") == "closure")
-        and inferred_s_col is not None
-        and inferred_e_col is not None
-        and 0 <= inferred_s_col < inferred_e_col
-        <= len(raw_lines[0].rstrip("\r\n").encode("utf-8"))
-    ):
-        sliced_stmt = _slice_utf8_line(raw_lines[0], inferred_s_col, inferred_e_col)
-        if sliced_stmt.strip() and (
-            ";" in raw_lines[0]
-            or sliced_stmt.lstrip().startswith(("lambda", "(lambda"))
+    if len(raw_lines) == 1:
+        line_bytes = len(raw_lines[0].rstrip("\r\n").encode("utf-8"))
+        eff_s = 0 if inferred_s_col is None else inferred_s_col
+        eff_e = line_bytes if inferred_e_col is None else inferred_e_col
+        if (
+            (inferred_s_col is not None or inferred_e_col is not None)
+            and 0 <= eff_s < eff_e <= line_bytes
         ):
-            return [sliced_stmt], True
+            prefix_has_code = bool(_slice_utf8_line(raw_lines[0], 0, eff_s).strip())
+            suffix_has_code = bool(
+                _slice_utf8_line(raw_lines[0], eff_e, line_bytes).strip()
+            )
+            if prefix_has_code or suffix_has_code or ";" in raw_lines[0]:
+                sliced_stmt = _slice_utf8_line(raw_lines[0], eff_s, eff_e)
+                if sliced_stmt.strip():
+                    return [sliced_stmt], True
         return raw_lines, raw_lines_col_sliced
-    if len(raw_lines) > 1 and (";" in raw_lines[0] or ";" in raw_lines[-1]):
+    if len(raw_lines) > 1 and (
+        inferred_s_col is not None or inferred_e_col is not None
+    ):
         refined = list(raw_lines)
+        first_bytes = len(refined[0].rstrip("\r\n").encode("utf-8"))
         if (
             inferred_s_col is not None
-            and 0 < inferred_s_col < len(refined[0].rstrip("\r\n").encode("utf-8"))
-            and ";" in refined[0]
+            and 0 < inferred_s_col < first_bytes
+            and (
+                ";" in refined[0]
+                or bool(_slice_utf8_line(refined[0], 0, inferred_s_col).strip())
+            )
         ):
             lead_ws = refined[0][: len(refined[0]) - len(refined[0].lstrip(" \t"))]
             refined[0] = lead_ws + _slice_utf8_line(
                 refined[0], inferred_s_col, None
             ).lstrip(" \t")
             raw_lines_col_sliced = True
+        last_bytes = len(refined[-1].rstrip("\r\n").encode("utf-8"))
         if (
             inferred_e_col is not None
-            and 0 < inferred_e_col <= len(refined[-1].rstrip("\r\n").encode("utf-8"))
-            and ";" in refined[-1]
+            and 0 < inferred_e_col <= last_bytes
+            and (
+                ";" in refined[-1]
+                or bool(_slice_utf8_line(refined[-1], inferred_e_col, last_bytes).strip())
+            )
         ):
             refined[-1] = _slice_utf8_line(refined[-1], 0, inferred_e_col)
             raw_lines_col_sliced = True

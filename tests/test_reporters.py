@@ -1196,7 +1196,10 @@ def test_with_unit_source_text_handles_empty_and_populated_fields(
     rep_res = _prepare_effective_suggestion_unit(
         unit_in, repo_root=None, source_text=eff_src, tree=None
     )
-    assert rep_res.unit == res
+    expected_rep_unit = with_unit_source_text(
+        unit_in, eff_src, buffer_format="python"
+    )
+    assert rep_res.unit == expected_rep_unit
     assert rep_res.unit is not unit_in
 
 
@@ -2512,3 +2515,110 @@ def test_sarif_uri_encoding_and_markdown_html_escaping() -> None:
     )
     assert "<script>x</script>" not in html_cards
     assert "&lt;script&gt;x&lt;/script&gt;" in html_cards
+
+
+def test_nbformat_file_source_suggestion_unicode_columns_and_html_resilience() -> None:
+    """Verifies nbformat cell suggestion extraction, UTF-8 char columns, inverted col guard, and HTML safety."""
+    import json as _json  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.reporters import (  # pylint: disable=import-outside-toplevel
+        format_github_annotations,
+        format_sarif_report,
+        generate_html_report,
+        synthesize_refactoring_suggestion,
+    )
+
+    # 1. Inline nbformat file_source produces a real refactoring suggestion instead of failing closed
+    nb_payload = _json.dumps(
+        {
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {},
+            "cells": [
+                {
+                    "cell_type": "code",
+                    "metadata": {},
+                    "source": [
+                        "def compute_a(x):\n",
+                        "    val = x * 2 + 1\n",
+                        "    return val + 5\n",
+                    ],
+                },
+                {
+                    "cell_type": "code",
+                    "metadata": {},
+                    "source": [
+                        "def compute_b(y):\n",
+                        "    val = y * 2 + 1\n",
+                        "    return val + 5\n",
+                    ],
+                },
+            ],
+        }
+    )
+    u_nb1 = {
+        "file": "demo.ipynb#cell_1",
+        "name": "compute_a",
+        "start": 1,
+        "end": 3,
+        "kind": "function",
+        "file_source": nb_payload,
+        "buffer_format": "nbformat",
+    }
+    u_nb2 = {
+        "file": "demo.ipynb#cell_2",
+        "name": "compute_b",
+        "start": 1,
+        "end": 3,
+        "kind": "function",
+        "file_source": nb_payload,
+        "buffer_format": "nbformat",
+    }
+    sug = synthesize_refactoring_suggestion(u_nb1, u_nb2)
+    assert "unavailable source placeholder" not in sug.lower()
+    assert "def _shared" in sug
+
+    # 2. Multi-byte UTF-8 line converts byte offsets to 1-based Unicode character columns and guards inverted cols
+    line_unicode = "x = '\U0001f389' + [v for v in a]\n"
+    byte_sc = len("x = '\U0001f389' + ".encode("utf-8"))
+    byte_ec = len("x = '\U0001f389' + [v for v in a]".encode("utf-8"))
+    expected_char_sc = len("x = '\U0001f389' + ") + 1
+    expected_char_ec = len("x = '\U0001f389' + [v for v in a]") + 1
+    u_uni = {
+        "file": "uni.py",
+        "name": "comp",
+        "start": 1,
+        "end": 1,
+        "start_col": byte_sc,
+        "end_col": byte_ec,
+        "source_text": line_unicode,
+    }
+    u_inv = {
+        "file": "inv.py",
+        "name": "inv",
+        "start": 5,
+        "end": 5,
+        "start_col": 10,
+        "end_col": 4,
+    }
+    sarif = format_sarif_report([(0.95, u_uni, u_inv)], target=".", threshold=0.8)
+    reg0 = sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["region"]
+    assert reg0["startColumn"] == expected_char_sc
+    assert reg0["endColumn"] == expected_char_ec
+    gh_annots = format_github_annotations([(0.95, u_uni, u_inv)])
+    assert f"col={expected_char_sc},endColumn={expected_char_ec}" in gh_annots[0]
+    assert "col=11," in gh_annots[1]
+    assert "endColumn=" not in gh_annots[1]
+
+    # 3. HTML report isolates malformed similarity values and tolerates partial stats/families dicts
+    errors: list[int] = []
+    html_out = generate_html_report(
+        [(float("nan"), u_inv, u_inv)],  # type: ignore[list-item]
+        target=".",
+        threshold=0.8,
+        families=[{"family_id": "CF-001"}],
+        stats={"sloc": 10},
+        on_diagnostic_error=lambda: errors.append(1),
+    )
+    assert len(errors) == 1
+    assert "N/A Match" in html_out
+    assert "CF-001" in html_out

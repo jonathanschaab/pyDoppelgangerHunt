@@ -717,11 +717,17 @@ def test_path_resolution_and_same_file_matching(tmp_path: Any) -> None:
     u_base = {"file": abs_path_str, "start": 2, "end": 4}
     u_overlap = {"file": rel_path_dot, "start": 3, "end": 5}
     u_disjoint = {"file": rel_path_dot, "start": 5, "end": 7}
-    assert check_units_overlap(u_base, u_overlap)
-    assert not check_units_overlap(u_base, u_disjoint)
+    assert check_units_overlap(u_base, u_overlap, repo_root=str(tmp_path))
+    assert not check_units_overlap(u_base, u_disjoint, repo_root=str(tmp_path))
+    assert not check_units_overlap(
+        {"file": "pkg/sample.py", "start": 2, "end": 4},
+        {"file": "sample.py", "start": 3, "end": 5},
+    )
 
     # 4. filter_overlapping_clone_units groups identical files despite leading dot-slash
-    filtered = filter_overlapping_clone_units([u_base, u_overlap])
+    filtered = filter_overlapping_clone_units(
+        [u_base, u_overlap], repo_root=str(tmp_path)
+    )
     assert len(filtered) == 1
 
     # 5. synthesize_shared_helper_code recognizes same-class across relative and absolute paths
@@ -821,7 +827,7 @@ def test_parenthesized_return_and_relative_path_resolution(tmp_path: Path) -> No
     assert units[0]["file"] == "nested_subpkg/logic.py"
 
 
-def test_batch_60_generator_docstring_call_site_and_overlap(tmp_path: Path) -> None:
+def test_generator_docstring_call_site_and_overlap(tmp_path: Path) -> None:
     """Test generator call site docstring synthesis and check_units_overlap column boundary validation."""
     # 1. Sync generator without return value
     gen_file = tmp_path / "gen_logic.py"
@@ -882,7 +888,7 @@ def test_batch_60_generator_docstring_call_site_and_overlap(tmp_path: Path) -> N
     ) is False
 
 
-def test_batch_71_type2_clone_parameter_renaming_and_body_retention(tmp_path: Path) -> None:
+def test_type2_clone_parameter_renaming_and_body_retention(tmp_path: Path) -> None:
     """Verifies that Type-2 clones with renamed parameters preserve full helper body and map arguments at call sites."""
     f = tmp_path / "calc.py"
     code = (
@@ -1141,7 +1147,7 @@ def test_generator_helper_synthesis_literal_yields(tmp_path: Path) -> None:
     assert "-> Iterator[int]:" in helper
 
 
-def test_batch_82_generator_container_literal_and_pep585_return_type_inference(tmp_path: Path) -> None:
+def test_generator_container_literal_and_pep585_return_type_inference(tmp_path: Path) -> None:
     """Verifies that container literals and PEP 585 lowercase types in yield from are properly inferred."""
     # 1. PEP 585 lowercase list[int] and tuple[str, ...]
     assert _infer_helper_return_type(
@@ -2719,7 +2725,7 @@ def test_node_is_effectively_async_scope_pruning() -> None:
     assert isinstance(tree_comp.body[0], ast.AsyncFunctionDef)
     assert _node_is_effectively_async(tree_comp.body[0].body[0], enclosing_is_async=False)
 
-    # Async generator comprehension is effectively async
+    # Lazy async generator expression is valid in a sync def (not effectively async)
     code_async_gen = (
         "async def wrapper():\n"
         "    if cond:\n"
@@ -2727,7 +2733,19 @@ def test_node_is_effectively_async_scope_pruning() -> None:
     )
     tree_gen = ast.parse(code_async_gen)
     assert isinstance(tree_gen.body[0], ast.AsyncFunctionDef)
-    assert _node_is_effectively_async(tree_gen.body[0].body[0], enclosing_is_async=False)
+    assert not _node_is_effectively_async(tree_gen.body[0].body[0], enclosing_is_async=False)
+
+    # Eager await in outermost generator-expression iterator IS effectively async
+    code_async_gen_eager = (
+        "async def wrapper():\n"
+        "    if cond:\n"
+        "        res = (x for x in await fetch())\n"
+    )
+    tree_gen_eager = ast.parse(code_async_gen_eager)
+    assert isinstance(tree_gen_eager.body[0], ast.AsyncFunctionDef)
+    assert _node_is_effectively_async(
+        tree_gen_eager.body[0].body[0], enclosing_is_async=False
+    )
 
     # Generator lambda inside an enclosing async function should not make
     # the surrounding block async
@@ -5317,3 +5335,216 @@ def test_format_call_arguments_keeps_non_receiver_this_param_and_matches_primary
         primary_receiver="me",
     )
     assert args_custom == "me, this"
+
+
+def test_receiver_omission_and_non_receiver_parameter_ordering_invariants(
+    tmp_path: Path,
+) -> None:
+    """Verifies namespace-accurate receiver omission, non-receiver param preservation, and AST-verified mapping."""
+    from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=import-outside-toplevel
+        _format_helper_parameters,
+    )
+
+    # Caller receiver_to_omit="self" must NOT drop regular data param "a" when helper's receiver is "this"
+    assert (
+        _format_call_arguments(
+            inputs=["self"],
+            param_details=[],
+            target_inputs=["a"],
+            primary_receiver="this",
+            receiver_to_omit="self",
+        )
+        == "a"
+    )
+    # Negative control: caller's own receiver "self" IS omitted while helper's regular "self" maps to "a"
+    assert (
+        _format_call_arguments(
+            inputs=["this", "self"],
+            param_details=[],
+            target_inputs=["self", "a"],
+            primary_receiver="this",
+            receiver_to_omit="self",
+        )
+        == "a"
+    )
+
+    # @staticmethod parameter named self keeps its annotation and default value
+    static_params = _format_helper_parameters(
+        ["x", "self"],
+        {
+            "x": {"name": "x", "type": "int", "default": None, "kind": "pos"},
+            "self": {"name": "self", "type": "int", "default": "0", "kind": "pos"},
+        },
+        {
+            "x": {"name": "x", "type": "int", "default": None, "kind": "pos"},
+            "self": {"name": "self", "type": "int", "default": "0", "kind": "pos"},
+        },
+        effective_binding="method",
+        is_static_clone=True,
+        is_class_receiver=False,
+        type_merge_strategy="fallback_any",
+    )
+    assert static_params == ["x: int", "self: int = 0"]
+
+    # Module functions with parameter named 'this' keep declaration order and do not swap arguments
+    mod_file = tmp_path / "non_rec_this.py"
+    mod_file.write_text(
+        "def sub_a(x: int, this: int) -> int:\n"
+        "    return (x - this) * 2\n\n"
+        "def sub_b(a: int, b: int) -> int:\n"
+        "    return (a - b) * 2\n",
+        encoding="utf-8",
+    )
+    u_a = {"file": str(mod_file), "name": "sub_a", "kind": "function", "start": 1, "end": 2}
+    u_b = {"file": str(mod_file), "name": "sub_b", "kind": "function", "start": 4, "end": 5}
+    helper = synthesize_shared_helper_code(u_a, u_b, repo_root=str(tmp_path))
+    assert "def _shared_sub_a_sub_b(x: int, this: int) -> int:" in helper
+
+    # Partially common reordered non-commutative inputs must be rejected
+    swap_file = tmp_path / "partial_swap.py"
+    swap_file.write_text(
+        "def f1(k: int, x: int, y: int) -> int:\n"
+        "    return (x - y) * k\n\n"
+        "def f2(k: int, b: int, a: int) -> int:\n"
+        "    return (a - b) * k\n\n"
+        "def f3(k: int, b: int, a: int) -> int:\n"
+        "    return (b - a) * k\n",
+        encoding="utf-8",
+    )
+    uf1 = {"file": str(swap_file), "name": "f1", "kind": "function", "start": 1, "end": 2}
+    uf2 = {"file": str(swap_file), "name": "f2", "kind": "function", "start": 4, "end": 5}
+    uf3 = {"file": str(swap_file), "name": "f3", "kind": "function", "start": 7, "end": 8}
+    assert synthesize_shared_helper_code(uf1, uf2, repo_root=str(tmp_path)) == ""
+    assert "def _shared_f1_f3(k: int, x: int, y: int)" in synthesize_shared_helper_code(
+        uf1, uf3, repo_root=str(tmp_path)
+    )
+
+
+def test_same_file_mismatched_globals_and_expr_walrus_and_param_kinds_rejected(
+    tmp_path: Path,
+) -> None:
+    """Verifies mismatched globals, module/class expr walrus, and vararg/kwarg mismatches are rejected."""
+    # 1. Same-file mismatched global declarations must NOT inject global into a local-only clone
+    glob_file = tmp_path / "glob_mismatch.py"
+    glob_file.write_text(
+        "COUNTER = 0\n\n"
+        "def bump_global(x: int) -> int:\n"
+        "    global COUNTER\n"
+        "    COUNTER = x + 1\n"
+        "    return COUNTER\n\n"
+        "def calc_local(x: int) -> int:\n"
+        "    COUNTER = x + 1\n"
+        "    return COUNTER\n",
+        encoding="utf-8",
+    )
+    ug1 = {"file": str(glob_file), "name": "bump_global", "kind": "function", "start": 3, "end": 6}
+    ug2 = {"file": str(glob_file), "name": "calc_local", "kind": "function", "start": 8, "end": 10}
+    assert synthesize_shared_helper_code(ug1, ug2, repo_root=str(tmp_path)) == ""
+
+    # 2. Module-level and class-body comprehension/complex_expr with walrus (:=) must be rejected
+    wal_file = tmp_path / "walrus_scope.py"
+    wal_file.write_text(
+        "a, b = 1, 3\n"
+        "res1 = [y := x + a for x in range(b)]\n"
+        "res2 = [y := x + a for x in range(b)]\n"
+        "class Box:\n"
+        "    c1 = (z := a + b) * 2\n"
+        "    c2 = (z := a + b) * 2\n"
+        "clean1 = [x + a for x in range(b)]\n"
+        "clean2 = [x + a for x in range(b)]\n",
+        encoding="utf-8",
+    )
+    uw1 = {"file": str(wal_file), "name": "comp1", "kind": "comprehension", "start": 2, "end": 2}
+    uw2 = {"file": str(wal_file), "name": "comp2", "kind": "comprehension", "start": 3, "end": 3}
+    assert synthesize_shared_helper_code(uw1, uw2, repo_root=str(tmp_path)) == ""
+
+    uc1 = {"file": str(wal_file), "name": "c1", "kind": "complex_expr", "start": 5, "end": 5}
+    uc2 = {"file": str(wal_file), "name": "c2", "kind": "complex_expr", "start": 6, "end": 6}
+    assert synthesize_shared_helper_code(uc1, uc2, repo_root=str(tmp_path)) == ""
+
+    uok1 = {"file": str(wal_file), "name": "clean1", "kind": "comprehension", "start": 7, "end": 7}
+    uok2 = {"file": str(wal_file), "name": "clean2", "kind": "comprehension", "start": 8, "end": 8}
+    assert "def _shared_clean1_clean2" in synthesize_shared_helper_code(
+        uok1, uok2, repo_root=str(tmp_path)
+    )
+
+    # 3. Parameter kind mismatches (*args vs positional, **kwargs vs positional) rejected
+    pk_file = tmp_path / "param_kinds.py"
+    pk_file.write_text(
+        "def f_var(*items):\n    return len(items)\n"
+        "def f_pos(items: list):\n    return len(items)\n"
+        "def f_var2(*vals):\n    return len(vals)\n"
+        "def f_kw(**cfg):\n    return len(cfg)\n"
+        "def f_dict(cfg: dict):\n    return len(cfg)\n",
+        encoding="utf-8",
+    )
+    uv1 = {"file": str(pk_file), "name": "f_var", "kind": "function", "start": 1, "end": 2}
+    up1 = {"file": str(pk_file), "name": "f_pos", "kind": "function", "start": 3, "end": 4}
+    uv2 = {"file": str(pk_file), "name": "f_var2", "kind": "function", "start": 5, "end": 6}
+    uk1 = {"file": str(pk_file), "name": "f_kw", "kind": "function", "start": 7, "end": 8}
+    ud1 = {"file": str(pk_file), "name": "f_dict", "kind": "function", "start": 9, "end": 10}
+    assert synthesize_shared_helper_code(uv1, up1, repo_root=str(tmp_path)) == ""
+    assert synthesize_shared_helper_code(uk1, ud1, repo_root=str(tmp_path)) == ""
+    assert "def _shared_f_var_f_var2(*items: Any)" in synthesize_shared_helper_code(
+        uv1, uv2, repo_root=str(tmp_path)
+    )
+
+
+def test_type_utilities_empty_tuple_union_flattening_and_scoped_typing_imports() -> None:
+    """Verifies empty tuple unwrapping, recursive union flattening, scoped PEP 695 type params, and cast()."""
+    import sys  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=import-outside-toplevel
+        _flatten_union_args,
+        _normalize_pipe_unions,
+        _unwrap_iterable_item_type,
+    )
+
+    # Empty tuple[()] / Tuple[()] must not synthesize invalid Iterator[()]
+    assert _unwrap_iterable_item_type("tuple[()]") is None
+    assert _unwrap_iterable_item_type("Tuple[()]") is None
+    assert _unwrap_iterable_item_type("tuple[int, ...]") == "int"
+
+    # Recursive union flattening and chained subscript preservation
+    assert _normalize_pipe_unions("Optional[int | str] | int") == "Optional[Union[int, str]]"
+    assert _flatten_union_args(["Union[A][B]"]) == ["Union[A][B]"]
+
+    # cast() first arg and keyword typ= arg extract required typing imports
+    cast_src = (
+        "def f(x: Any) -> int:\n"
+        '    a = cast("Optional[int]", x)\n'
+        "    b = typing.cast(typ=Union[int, str], val=x)\n"
+        "    return 0\n"
+    )
+    req_cast = _extract_required_typing_imports(cast_src)
+    assert "Optional" in req_cast
+    assert "Union" in req_cast
+    assert "Any" in req_cast
+
+    if sys.version_info >= (3, 12):
+        # Nested PEP 695 type param named Optional must NOT suppress outer Optional import
+        scoped_tp_src = (
+            "def outer(x: Optional[int]) -> None:\n"
+            "    def inner[Optional](y: Optional) -> Optional:\n"
+            "        return y\n"
+        )
+        assert "Optional" in _extract_required_typing_imports(scoped_tp_src)
+        assert "Optional" not in _extract_required_typing_imports(
+            "def only_tp[Optional](y: Optional) -> Optional:\n    return y\n"
+        )
+
+        # PEP 695 TypeAlias scopes its own type params in _CanonicalRenameTransformer
+        from pydoppelgangerhunt.fixer.synthesis import (  # pylint: disable=import-outside-toplevel
+            _resolve_pair_input_mapping,
+        )
+
+        ta1 = "def f1(T, x):\n    type Box[T] = list[T]\n    return (T, x)\n"
+        ta2 = "def f2(x, T):\n    type Box[U] = list[U]\n    return (x, T)\n"
+        assert (
+            _resolve_pair_input_mapping(
+                {"file": "a.py", "kind": "function", "start": 1, "end": 3, "source_text": ta1},
+                {"file": "b.py", "kind": "function", "start": 1, "end": 3, "source_text": ta2},
+                ["T", "x"],
+                ["x", "T"],
+            )
+            is True
+        )

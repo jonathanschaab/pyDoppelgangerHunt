@@ -710,7 +710,7 @@ def test_match_refactoring_subprocess_execution(tmp_path: Path) -> None:
     )
     assert "ALL_EVAL_TESTS_PASSED" in proc.stdout
 
-def test_batch_83_generator_subunit_terminal_return_syntax() -> None:
+def test_generator_subunit_terminal_return_syntax() -> None:
     """Verifies that _build_unit_delegation_call generates valid Python syntax 'return (yield from ...)' for generator subunits."""
     from pydoppelgangerhunt.fixer.patch import _build_unit_delegation_call  # pylint: disable=import-outside-toplevel
 
@@ -4721,14 +4721,15 @@ def test_generate_refactoring_patch_transactional_rollback_multi_file_same_file_
     import pydoppelgangerhunt.fixer._patch_delegation as patch_deleg_mod
 
     real_replace = patch_deleg_mod.resolve_unit_replacement
-    replace_calls = 0
+    pair2_calls = 0
 
     def _fail_second_pair_second_edit(*args: Any, **kwargs: Any) -> Any:
-        nonlocal replace_calls
-        replace_calls += 1
-        # Fail after the 3rd replacement (middle of pair 2 after pair 2 touched its first file)
-        if replace_calls == 4:
-            raise RuntimeError("simulated mid-pair failure after first-file modification")
+        nonlocal pair2_calls
+        if args and isinstance(args[0], str) and "calc_two" in args[0]:
+            pair2_calls += 1
+            # Fail on the 2nd replacement for pair 2 (after pair 2 touched its first file)
+            if pair2_calls == 2:
+                raise RuntimeError("simulated mid-pair failure after first-file modification")
         return real_replace(*args, **kwargs)
 
     with monkeypatch.context() as mp:
@@ -4796,7 +4797,7 @@ def test_generate_refactoring_patch_transactional_rollback_multi_file_same_file_
         [(0.99, ca_u, cb_u)],
         repo_root=str(tmp_path),
         replace_clones=True,
-        cross_file_strategy="inline_first",
+        cross_file_strategy="host_module",
         depgraph=dg,
     )
     assert "cyc_b" in cyc_patch
@@ -5079,3 +5080,69 @@ def test_generate_refactoring_patch_skipped_pairs_do_not_emit_heuristic_or_wildc
     else:
         assert "def _shared_" in patch_out
         assert any(expected_marker in msg for msg in summary_warnings), summary_warnings
+
+
+def test_patch_syntax_verification_rollback_and_pragma_token_error_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Verifies per-pair syntax verification rolls back uncompilable diffs and pragma check fails closed on TokenError."""
+    from pydoppelgangerhunt.fixer.patch import (  # pylint: disable=import-outside-toplevel
+        _unit_has_no_refactor_pragma,
+    )
+
+    # 1. Semicolon-docstring header makes hoisted 'from __future__ import annotations' a SyntaxError;
+    #    per-pair compile verification must roll back the invalid pair while keeping a valid second pair.
+    f_bad = tmp_path / "semi_doc.py"
+    f_bad.write_text(
+        '"""doc"""; FLAG = 1\n'
+        "def bad_a(x: int) -> int:\n"
+        "    return x + 1\n\n"
+        "def bad_b(x: int) -> int:\n"
+        "    return x + 1\n",
+        encoding="utf-8",
+    )
+    f_src_future = tmp_path / "future_peer.py"
+    f_src_future.write_text(
+        "from __future__ import annotations\n\n"
+        "def bad_c(x: int) -> int:\n"
+        "    return x + 1\n",
+        encoding="utf-8",
+    )
+    f_good = tmp_path / "good_mod.py"
+    f_good.write_text(
+        "def good_a(x: int) -> int:\n"
+        "    return x * 3 + 2\n\n"
+        "def good_b(x: int) -> int:\n"
+        "    return x * 3 + 2\n",
+        encoding="utf-8",
+    )
+    patch = generate_refactoring_patch(
+        [
+            (
+                1.0,
+                {"file": str(f_bad), "name": "bad_a", "kind": "function", "start": 2, "end": 3},
+                {"file": str(f_src_future), "name": "bad_c", "kind": "function", "start": 3, "end": 4},
+            ),
+            (
+                1.0,
+                {"file": str(f_good), "name": "good_a", "kind": "function", "start": 1, "end": 2},
+                {"file": str(f_good), "name": "good_b", "kind": "function", "start": 4, "end": 5},
+            ),
+        ],
+        repo_root=str(tmp_path),
+        replace_clones=True,
+        cross_file_strategy="host_module",
+    )
+    assert "semi_doc.py" not in patch
+    assert "def _shared_good_a_good_b" in patch
+
+    # 2. _unit_has_no_refactor_pragma fails closed when tokenize raises TokenError on a pragma-bearing unit
+    broken_src = 'x = """unterminated\ndef f():  # pragma: no-refactor\n    return 1\n'
+    assert (
+        _unit_has_no_refactor_pragma(
+            {"start": 2, "end": 3},
+            broken_src.splitlines(keepends=True),
+            orig_text=broken_src,
+        )
+        is True
+    )

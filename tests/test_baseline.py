@@ -8,6 +8,8 @@ from typing import (
     Any,
     Dict,
     List,
+    Optional,
+    Tuple,
 )
 from unittest import mock
 import pytest
@@ -365,11 +367,14 @@ def test_fixer_scope_analysis_and_signature_synthesis(tmp_path: Path) -> None:
     risk_lines = cli._audit_clone_risk_warnings(  # pylint: disable=protected-access
         warn_u1,
         warn_u2,
-        audit_blame=True,
+        audit_blame=False,
         cov_data={"mod1.py": {1, 2}, "mod2.py": set(range(1, 10))},
         use_color=False,
     )
-    assert isinstance(risk_lines, list)
+    assert len(risk_lines) == 1
+    assert "Asymmetric test coverage" in risk_lines[0]
+    assert "mod1.py (20%)" in risk_lines[0]
+    assert "mod2.py (90%)" in risk_lines[0]
 
 def test_path_independent_structural_fingerprint_rename_and_fallback(tmp_path: Path) -> None:
     """Test pure structural fingerprinting across file renames and legacy baseline fallback."""
@@ -848,7 +853,9 @@ def test_windows_path_case_insensitivity_and_unicode_resilience(tmp_path: Any, m
     assert _is_same_file_path("./Sub/Module.ipynb#cell1", "sub/module.ipynb#cell_1")
     assert not _is_same_file_path("./Sub/Module.ipynb#cell1", "sub/module.ipynb#cell_2")
     assert not _is_same_file_path("./Sub/Module.ipynb#cell1", "sub/module.ipynb")
-    assert _is_same_file_path("C:/Repo/Sub/Module.py", "sub/module.py")
+    assert _is_same_file_path("C:/Repo/Sub/Module.py", "c:/repo/sub/module.py")
+    assert _is_same_file_path("C:/Repo/Sub/Module.py", "sub/module.py", repo_root="C:/Repo")
+    assert not _is_same_file_path("C:/Repo/Sub/Module.py", "sub/module.py")
 
     # 4. UnicodeDecodeError resilience across file reading
     bad_file = tmp_path / "corrupted.py"
@@ -1147,7 +1154,10 @@ def test_git_diff_metrics_matcher_clustering(tmp_path: Path) -> None:
         base_file = tmp_path / "mock_baseline.json"
         base_file.write_text(json.dumps(base_doc), encoding="utf-8")
         prune_res = prune_baseline(str(base_file), active_clones=[])
-        assert isinstance(prune_res, tuple)
+        assert prune_res.pruned_count == 2
+        assert prune_res.retained_count == 0
+        assert prune_res.skipped_dirty_count == 0
+        assert prune_res == (2, 0)
 
     # 10. coverage: SQLite bit bounds & unmapped IDs, and XML parse exceptions
     db_cov = tmp_path / ".coverage_bit_bounds"
@@ -1174,7 +1184,7 @@ def test_git_diff_metrics_matcher_clustering(tmp_path: Path) -> None:
     xml_cov.write_text("<<<NOT_XML>>>", encoding="utf-8")
     assert _read_xml_coverage(str(xml_cov)) == {}
 
-def test_batch_63_multiline_toml_and_baseline_disambiguation(
+def test_multiline_toml_and_baseline_disambiguation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Tests multi-line TOML array parsing in zero-dep fallback, baseline structural reconstruction, and record disambiguation."""
@@ -1319,7 +1329,7 @@ values = [ 10, 20, 30 ]
     matched_ns = _match_clone_record(keys_ns, [rec_diff_names, rec_same_names])
     assert matched_ns is rec_same_names
 
-def test_batch_64_control_flow_hazards_and_baseline_pruning(tmp_path: Path) -> None:
+def test_control_flow_hazards_and_baseline_pruning(tmp_path: Path) -> None:
     """Verifies that generate_refactoring_patch declines units with naked loop controls,
 
     and prune_baseline correctly uses sfp_to_clone and name disambiguation across identical hashes.
@@ -1415,7 +1425,7 @@ def test_batch_64_control_flow_hazards_and_baseline_pruning(tmp_path: Path) -> N
     assert m2_rec["name_b"] == "delta"
     assert m2_rec["file_b"] == "pkg/mod2.py"
 
-def test_batch_82_baseline_hash_unpacking_and_prune_synchronization(tmp_path: Path) -> None:
+def test_baseline_hash_unpacking_and_prune_synchronization(tmp_path: Path) -> None:
     """Verifies that load_baseline unpacks pure structural hashes and prune_baseline synchronizes self-healed records."""
     from pydoppelgangerhunt.baseline import (  # pylint: disable=import-outside-toplevel
         load_baseline,
@@ -3810,3 +3820,91 @@ def test_build_baseline_path_resolver_respects_explicit_enclosing_repo_root(tmp_
     )
     assert resolver is not None
     assert resolver.repo_resolved == repo.resolve()
+
+
+def test_baseline_malformed_fingerprints_atomic_writes_and_repo_root_forwarding(
+    tmp_path: Path,
+) -> None:
+    """Verifies malformed fingerprint handling, atomic finite JSON writes, scope clearing, and prune repo_root."""
+    from pydoppelgangerhunt._baseline_calibration import (  # pylint: disable=import-outside-toplevel
+        _safe_bool,
+        normalize_calibration_max_index_frequency,
+    )
+    from pydoppelgangerhunt.baseline import (  # pylint: disable=import-outside-toplevel
+        load_baseline,
+        prune_baseline,
+        record_baseline,
+    )
+
+    # 1. Non-list fingerprints in prune_baseline and unhashable fields in load_baseline
+    null_fp_file = tmp_path / "null_fps.json"
+    null_fp_file.write_text(json.dumps({"fingerprints": None}), encoding="utf-8")
+    assert prune_baseline(str(null_fp_file), active_clones=[]) == (0, 0)
+    assert len(load_baseline(str(null_fp_file))) == 0
+
+    mixed_fp_file = tmp_path / "mixed_fps.json"
+    mixed_fp_file.write_text(
+        json.dumps(
+            {
+                "fingerprints": [
+                    {"fingerprint": "a.py:f1 <===> b.py:f2", "structural_fingerprint": ["bad"]},
+                    {"fingerprint": "c.py:g1 <===> d.py:g2", "structural_fingerprint": "c.py#1 <===> d.py#2"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_mixed = load_baseline(str(mixed_fp_file))
+    assert "c.py:g1 <===> d.py:g2" in loaded_mixed
+    assert "c.py#1 <===> d.py#2" in loaded_mixed
+    assert "a.py:f1 <===> b.py:f2" in loaded_mixed
+
+    # 2. Non-finite floats are rejected before overwriting existing baseline file
+    out_file = tmp_path / "atomic_base.json"
+    u1 = {"file": "a.py", "name": "f1", "tokens": ["A"] * 5}
+    u2 = {"file": "b.py", "name": "f2", "tokens": ["A"] * 5}
+    record_baseline([(0.95, u1, u2)], str(out_file), target=tmp_path, threshold=0.9)
+    original_content = out_file.read_text(encoding="utf-8")
+    with pytest.raises(ValueError):
+        record_baseline([(float("nan"), u1, u2)], str(out_file), target=tmp_path, threshold=0.9)
+    assert out_file.read_text(encoding="utf-8") == original_content
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    # 3. target == repo_root clears stale calibration scope
+    repo_dir = tmp_path / "repo_root_scope"
+    repo_dir.mkdir()
+    scoped_file = tmp_path / "root_scope_base.json"
+    record_baseline(
+        [(1.0, u1, u2)],
+        str(scoped_file),
+        target=repo_dir,
+        repo_root=repo_dir,
+        threshold=0.9,
+        corpus_calibration={"total_units": 5, "scope": "stale/sub"},
+    )
+    saved_doc = json.loads(scoped_file.read_text(encoding="utf-8"))
+    assert "target_repo_relative" not in saved_doc
+    assert saved_doc["corpus_calibration"].get("scope") is None
+    assert saved_doc["corpus_calibration"].get("target_repo_relative") is None
+
+    # 4. prune_baseline passes target's resolved repo root rather than None/CWD
+    captured_roots: List[Any] = []
+
+    def _capture_root(r: Optional[str]) -> Dict[str, List[Tuple[int, int]]]:
+        captured_roots.append(r)
+        return {}
+
+    with mock.patch(
+        "pydoppelgangerhunt.baseline._resolve_unstaged_modified_ranges",
+        side_effect=_capture_root,
+    ):
+        prune_baseline(str(scoped_file), active_clones=[], target=str(repo_dir))
+    assert len(captured_roots) == 1
+    assert captured_roots[0] is not None
+    assert Path(captured_roots[0]).resolve() == repo_dir.resolve()
+
+    # 5. Calibration scalar normalization guards NaN bools and string zero frequency
+    assert _safe_bool(float("nan")) is False
+    assert _safe_bool(float("inf")) is False
+    assert normalize_calibration_max_index_frequency({"max_index_frequency": "0"}) is None
+    assert normalize_calibration_max_index_frequency({"max_index_frequency": "0.0"}) is None

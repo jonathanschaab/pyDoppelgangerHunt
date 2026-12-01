@@ -10,6 +10,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from pydoppelgangerhunt._baseline_calibration import (  # pylint: disable=unused-import,useless-import-alias
@@ -127,6 +128,33 @@ def clone_pair_fingerprint(u1: Dict[str, Any], u2: Dict[str, Any]) -> ClonePairF
     return _format_paired_endpoints(f"{f1}:{n1}", f"{f2}:{n2}")
 
 
+def _write_baseline_json_atomic(path: Path, data: Dict[str, Any]) -> None:
+    """Validates strict RFC 8259 JSON serialization and atomically replaces path via a sibling temp file."""
+    payload = json.dumps(data, indent=2, allow_nan=False)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+            tmp_file.write(payload)
+            tmp_file.flush()
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def record_baseline(
     clones: Sequence[Union[Tuple[float, Dict[str, Any], Dict[str, Any]], Dict[str, Any]]],
     baseline_path: Union[str, os.PathLike[str]],
@@ -193,13 +221,16 @@ def record_baseline(
             if rel_b:
                 fb_target = rel_b
         elif target is not None:
-            t_norm = normalize_lexical_posix(str(target))
+            t_norm = normalize_lexical_posix(coerce_unit_file_str(target))
             rel_a = lexical_relative_to(fa_raw, t_norm, case_fold=cf)
             if rel_a:
                 fa_target = rel_a
             rel_b = lexical_relative_to(fb_raw, t_norm, case_fold=cf)
             if rel_b:
                 fb_target = rel_b
+
+        if isinstance(sim, bool) or not math.isfinite(sim):
+            raise ValueError(f"Clone similarity must be a finite number, got {sim!r}")
 
         u1_rec = dict(u1, file=fa_target)
         u2_rec = dict(u2, file=fb_target)
@@ -228,6 +259,8 @@ def record_baseline(
             "namespace_b": extract_unit_namespace(fb_target),
         })
 
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold):
+        raise ValueError(f"Baseline threshold must be a finite number, got {threshold!r}")
     target_serialized = coerce_unit_file_str(target) if isinstance(target, os.PathLike) else target
     data: Dict[str, Any] = {
         "version": "1.5.0",
@@ -273,7 +306,7 @@ def record_baseline(
                 try:
                     elem = list(sh) if isinstance(sh, (tuple, list)) else sh
                     try:
-                        json.dumps(elem)
+                        json.dumps(elem, allow_nan=False)
                         safe_stops.append(elem)
                     except (TypeError, ValueError):
                         safe_stops.append(str(elem))
@@ -298,6 +331,9 @@ def record_baseline(
         if target_repo_rel:
             calib_entry["target_repo_relative"] = target_repo_rel
             calib_entry["scope"] = target_repo_rel
+        elif target_repo_rel == "":
+            calib_entry.pop("target_repo_relative", None)
+            calib_entry.pop("scope", None)
         elif not calib_entry.get("scope"):
             raw_sc = corpus_calibration.get("scope") or corpus_calibration.get("target_repo_relative")
             if raw_sc:
@@ -313,8 +349,7 @@ def record_baseline(
             calib_entry["recorded_commit"] = head_commit
         data["corpus_calibration"] = calib_entry
         data["config_hash"] = calib_config_hash
-    target_p.parent.mkdir(parents=True, exist_ok=True)
-    target_p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    _write_baseline_json_atomic(target_p, data)
     return str(target_p)
 
 
@@ -402,7 +437,8 @@ def load_baseline(baseline_path: str) -> BaselineFingerprints:
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             return BaselineFingerprints()
-        fingerprints = data.get("fingerprints", [])
+        raw_fingerprints = data.get("fingerprints", [])
+        fingerprints = raw_fingerprints if isinstance(raw_fingerprints, list) else []
         fps: Set[str] = set()
         records: List[Dict[str, Any]] = []
         for raw_item in fingerprints:
@@ -416,10 +452,10 @@ def load_baseline(baseline_path: str) -> BaselineFingerprints:
                 continue
             item = raw_item
             rec = dict(item)
-            if "fingerprint" in item:
-                fp_str = str(item["fingerprint"])
-                if fp_str:
-                    fps.add(fp_str)
+            raw_fp = item.get("fingerprint")
+            if isinstance(raw_fp, str) and raw_fp:
+                fp_str = raw_fp
+                fps.add(fp_str)
                 parts = fp_str.split(" <===> ")
                 if len(parts) == 2:
                     for idx, suffix in enumerate(["a", "b"]):
@@ -428,28 +464,47 @@ def load_baseline(baseline_path: str) -> BaselineFingerprints:
                             rec.setdefault(f"file_{suffix}", split_ep[0])
                             rec.setdefault(f"name_{suffix}", split_ep[1])
 
-            if "structural_fingerprint" in item and item["structural_fingerprint"]:
-                fps.add(item["structural_fingerprint"])
-            elif "hash_a" in item and "hash_b" in item and item["hash_a"] and item["hash_b"]:
+            raw_sfp = item.get("structural_fingerprint")
+            raw_hash_a = item.get("hash_a")
+            raw_hash_b = item.get("hash_b")
+            has_valid_hashes = (
+                isinstance(raw_hash_a, str)
+                and bool(raw_hash_a)
+                and isinstance(raw_hash_b, str)
+                and bool(raw_hash_b)
+            )
+            if isinstance(raw_sfp, str) and raw_sfp:
+                fps.add(raw_sfp)
+            elif has_valid_hashes:
                 f_a = canonical_path_key(str(rec.get("file_a") or ""), strip_anchor=False)
                 f_b = canonical_path_key(str(rec.get("file_b") or ""), strip_anchor=False)
-                sfp = _format_paired_endpoints(f"{f_a}#{item['hash_a']}", f"{f_b}#{item['hash_b']}")
+                sfp = _format_paired_endpoints(f"{f_a}#{raw_hash_a}", f"{f_b}#{raw_hash_b}")
                 rec["structural_fingerprint"] = sfp
                 fps.add(sfp)
 
-            if "namespaced_structural_fingerprint" in item and item["namespaced_structural_fingerprint"]:
-                fps.add(item["namespaced_structural_fingerprint"])
-            elif "hash_a" in item and "hash_b" in item and item["hash_a"] and item["hash_b"]:
-                ns_a = item.get("namespace_a") or extract_unit_namespace(str(rec.get("file_a") or ""))
-                ns_b = item.get("namespace_b") or extract_unit_namespace(str(rec.get("file_b") or ""))
+            raw_ns_sfp = item.get("namespaced_structural_fingerprint")
+            if isinstance(raw_ns_sfp, str) and raw_ns_sfp:
+                fps.add(raw_ns_sfp)
+            elif has_valid_hashes:
+                ns_a = (
+                    item["namespace_a"]
+                    if isinstance(item.get("namespace_a"), str) and item["namespace_a"]
+                    else extract_unit_namespace(str(rec.get("file_a") or ""))
+                )
+                ns_b = (
+                    item["namespace_b"]
+                    if isinstance(item.get("namespace_b"), str) and item["namespace_b"]
+                    else extract_unit_namespace(str(rec.get("file_b") or ""))
+                )
                 rec["namespace_a"] = ns_a
                 rec["namespace_b"] = ns_b
-                ns_sfp = _format_paired_endpoints(f"{ns_a}#{item['hash_a']}", f"{ns_b}#{item['hash_b']}")
+                ns_sfp = _format_paired_endpoints(f"{ns_a}#{raw_hash_a}", f"{ns_b}#{raw_hash_b}")
                 rec["namespaced_structural_fingerprint"] = ns_sfp
                 fps.add(ns_sfp)
 
-            if "pure_structural_fingerprint" in item and item["pure_structural_fingerprint"]:
-                pure_sfp = str(item["pure_structural_fingerprint"])
+            raw_pure_sfp = item.get("pure_structural_fingerprint")
+            if isinstance(raw_pure_sfp, str) and raw_pure_sfp:
+                pure_sfp = raw_pure_sfp
                 fps.add(pure_sfp)
                 if ("hash_a" not in rec or "hash_b" not in rec) and " <===> " in pure_sfp:
                     h_parts = pure_sfp.split(" <===> ")
@@ -1621,18 +1676,36 @@ def prune_baseline(
     ):
         return PruneResult(0, 0, 0)
 
-    if not isinstance(data, dict) or "fingerprints" not in data:
+    raw_fingerprints = data.get("fingerprints") if isinstance(data, dict) else None
+    if not isinstance(data, dict) or not isinstance(raw_fingerprints, list):
         return PruneResult(0, 0, 0)
 
     ctx = _resolve_baseline_coordinate_context(data, repo_root=repo_root, target=target)
+    resolved_repo_root: Optional[str] = repo_root or (
+        str(ctx.resolver.repo_resolved)
+        if ctx.resolver is not None and ctx.resolver.repo_resolved is not None
+        else None
+    )
+    effective_git_dir = resolved_repo_root
+    if effective_git_dir is None and target is not None:
+        target_str = coerce_unit_file_str(target)
+        try:
+            t_p = Path(target_str)
+            effective_git_dir = str(
+                t_p.parent
+                if (t_p.is_file() or (not t_p.is_dir() and t_p.suffix.lower() in (".py", ".ipynb")))
+                else t_p
+            )
+        except (ValueError, OSError, RuntimeError):
+            effective_git_dir = target_str
     if unstaged_modified_ranges is None:
-        unstaged_modified_ranges = _resolve_unstaged_modified_ranges(repo_root)
+        unstaged_modified_ranges = _resolve_unstaged_modified_ranges(effective_git_dir)
 
     active_clone_basis = _detect_clone_path_basis(
         active_clones,
         ctx.scan_offset,
         explicit_basis=clone_basis,
-        repo_root=repo_root or (ctx.resolver.repo_resolved if ctx.resolver is not None else None),
+        repo_root=resolved_repo_root,
         target=target,
     )
     indices = _build_pruning_active_clone_indices(
@@ -1647,7 +1720,7 @@ def prune_baseline(
     pruned_count = 0
     skipped_dirty_count = 0
 
-    for raw_item in data.get("fingerprints", []):
+    for raw_item in raw_fingerprints:
         item, is_pruned, is_skipped_dirty = _evaluate_single_prune_record(
             raw_item,
             indices=indices,
@@ -1663,11 +1736,11 @@ def prune_baseline(
             pruned_count += 1
 
     _update_pruned_calibration_metadata(
-        data, ctx.base_offset, ctx.base_target, repo_root, ctx.base_basis
+        data, ctx.base_offset, ctx.base_target, resolved_repo_root, ctx.base_basis
     )
     data["clone_count"] = len(retained)
     data["fingerprints"] = retained
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    _write_baseline_json_atomic(path, data)
     return PruneResult(pruned_count, len(retained), skipped_dirty_count)
 
 
@@ -1922,7 +1995,9 @@ def _resolve_unstaged_modified_ranges(
     """Queries git for unstaged modified line ranges, falling back cleanly if git fails."""
     try:
         return git_diff.get_git_modified_line_ranges(since_ref=None, repo_root=repo_root)
-    except Exception as err:
+    except MemoryError:
+        raise
+    except Exception as err:  # pylint: disable=broad-exception-caught
         logger.debug(
             "Failed to query unstaged git modified line ranges during baseline pruning: %s",
             err,

@@ -9,7 +9,7 @@ import re
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 from pydoppelgangerhunt.canonical_path import parse_notebook_cell_anchor
-from pydoppelgangerhunt.config import normalize_path_string, paths_match_boundary
+from pydoppelgangerhunt.config import normalize_path_string
 from pydoppelgangerhunt.fixer._df_cache import (
     _extract_unit_end_col,
     _extract_unit_start_col,
@@ -227,11 +227,11 @@ def _is_same_file_path(
             return False
         if p1_full.is_file() and p2_full.is_file():
             return p1_full.resolve() == p2_full.resolve()
-        if paths_match_boundary(norm1, norm2):
-            return True
+        c1 = os.path.normcase(os.path.normpath(str(p1_full))).replace("\\", "/")
+        c2 = os.path.normcase(os.path.normpath(str(p2_full))).replace("\\", "/")
+        return c1 == c2
     except (OSError, RuntimeError, ValueError):
         return False
-    return False
 
 
 def _is_method_of_class(
@@ -310,6 +310,8 @@ def _find_innermost_ast_scope(
     u_end: int,
     *,
     is_subroutine: bool = False,
+    u_start_col: Optional[int] = None,
+    u_end_col: Optional[int] = None,
 ) -> ast.AST:
     """Finds the innermost FunctionDef, AsyncFunctionDef, or ClassDef enclosing the unit bounds."""
     has_outer_fn = any(
@@ -318,16 +320,30 @@ def _find_innermost_ast_scope(
         and not (
             u_start in (earliest_start, getattr(node, "lineno", earliest_start))
             and u_end == n_end
+            and (
+                u_start_col is None
+                or u_start_col <= getattr(node, "col_offset", u_start_col)
+            )
+            and (
+                u_end_col is None
+                or getattr(node, "end_col_offset", None) is None
+                or u_end_col >= getattr(node, "end_col_offset", u_end_col)
+            )
         )
         for earliest_start, n_end, _, node in _get_tree_scope_intervals(tree)
     )
+    lookup: Dict[str, Any] = {
+        "start": u_start,
+        "end": u_end,
+        "is_subroutine": is_subroutine or has_outer_fn,
+    }
+    if u_start_col is not None:
+        lookup["start_col"] = u_start_col
+    if u_end_col is not None:
+        lookup["end_col"] = u_end_col
     res = _find_innermost_enclosing_node(
         "",
-        {
-            "start": u_start,
-            "end": u_end,
-            "is_subroutine": is_subroutine or has_outer_fn,
-        },
+        lookup,
         (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef),
         tree=tree,
     )
@@ -348,7 +364,12 @@ def _unit_ast_has_async_or_yield(
     has_await = False
 
     root_node = _find_innermost_ast_scope(
-        tree, u_start, u_end, is_subroutine=is_subroutine
+        tree,
+        u_start,
+        u_end,
+        is_subroutine=is_subroutine,
+        u_start_col=u_start_col,
+        u_end_col=u_end_col,
     )
     stack: List[ast.AST] = [root_node]
     while stack:
@@ -456,7 +477,30 @@ def _populate_unit_receiver_metadata(
             unit["enclosing_class"] = cls_meta["name"]
         if "enclosing_class_start" not in unit:
             unit["enclosing_class_start"] = cls_meta["start"]
-    is_method = _is_method_of_class(fn_meta, cls_meta)
+    is_lambda_closure = False
+    if unit.get("kind") == "closure" and fn_meta is not None:
+        u_start_c = parse_unit_coord(unit, "start", default=0)
+        u_end_c = parse_unit_coord(unit, "end", default=u_start_c)
+        fn_start_c = int(fn_meta.get("start", 0) or 0)
+        fn_def_start_c = int(fn_meta.get("def_start", fn_start_c) or fn_start_c)
+        fn_end_c = int(fn_meta.get("end", 0) or 0)
+        fn_node_c = fn_meta.get("node")
+        u_s_col_c = _extract_unit_start_col(unit)
+        fn_s_col_c = getattr(fn_node_c, "col_offset", None) if fn_node_c is not None else None
+        if (
+            u_start_c > 0
+            and (
+                u_start_c not in (fn_start_c, fn_def_start_c)
+                or u_end_c != fn_end_c
+                or (
+                    u_s_col_c is not None
+                    and isinstance(fn_s_col_c, int)
+                    and u_s_col_c > fn_s_col_c
+                )
+            )
+        ):
+            is_lambda_closure = True
+    is_method = False if is_lambda_closure else _is_method_of_class(fn_meta, cls_meta)
     if "receiver_kind" not in unit or (is_expr_unit and unit.get("receiver_kind") is None):
         if is_method:
             rec_k = _get_enclosing_receiver_kind(fn_meta)
@@ -474,7 +518,9 @@ def _populate_unit_receiver_metadata(
     if "enclosing_is_async" not in unit:
         unit["enclosing_is_async"] = fn_is_async
     if "is_async" not in unit:
-        if is_sub:
+        if is_lambda_closure:
+            unit["is_async"] = False
+        elif is_sub:
             has_yield = bool(unit.get("has_yield"))
             has_await = bool(unit.get("has_await"))
             if not (has_yield or has_await) and source is not None:

@@ -105,6 +105,7 @@ class NormalizedUnit:
     has_malformed_coords: bool = False
     explicit_kind: str = ""
     buffer_format: Optional[str] = None
+    has_invalid_buffer_format: bool = False
 
 
 def unit_has_inline_source_buffers(
@@ -132,7 +133,8 @@ def unit_has_inline_source_buffers(
 def _safe_parse_optional_coord(
     unit_dict: Dict[str, Any], keys: Tuple[str, ...]
 ) -> Tuple[Optional[int], bool]:
-    """Parses the first present coordinate alias, returning ``(value, had_error)``."""
+    """Parses all present coordinate aliases, returning ``(value, had_error)`` on malformed or disagreeing aliases."""
+    resolved: Optional[int] = None
     for candidate_key in keys:
         if candidate_key not in unit_dict or unit_dict.get(candidate_key) is None:
             continue
@@ -140,9 +142,12 @@ def _safe_parse_optional_coord(
             val = parse_unit_coord(unit_dict, candidate_key, default=None)
         except (ValueError, TypeError):
             return None, True
-        if val is not None:
-            return val, False
-    return None, False
+        if val is None:
+            return None, True
+        if resolved is not None and val != resolved:
+            return None, True
+        resolved = val
+    return resolved, False
 
 
 def _parse_normalized_coords(
@@ -188,7 +193,15 @@ def normalize_unit_boundary(
     raw_src_code = unit_dict.get("source_code")
     raw_sub = unit_dict.get("is_subroutine")
     raw_fmt = unit_dict.get("buffer_format")
-    norm_fmt = raw_fmt.strip().lower() if isinstance(raw_fmt, str) else None
+    if raw_fmt is None:
+        norm_fmt: Optional[str] = None
+        has_invalid_fmt = False
+    elif isinstance(raw_fmt, str):
+        norm_fmt = raw_fmt.strip().lower()
+        has_invalid_fmt = norm_fmt not in ("python", "nbformat")
+    else:
+        norm_fmt = None
+        has_invalid_fmt = True
     return NormalizedUnit(
         file_path=file_path,
         notebook_anchor=notebook_anchor,
@@ -208,6 +221,7 @@ def normalize_unit_boundary(
         has_malformed_coords=has_malformed,
         explicit_kind=explicit_kind,
         buffer_format=norm_fmt,
+        has_invalid_buffer_format=has_invalid_fmt,
     )
 
 
@@ -239,9 +253,16 @@ def resolve_unit_source_buffer(
             file_path=file_path,
             notebook_anchor=notebook_anchor,
         )
-    nb_state = resolve_in_memory_notebook_unit(unit_dict)
+    nb_state = resolve_in_memory_notebook_unit(
+        unit_dict,
+        is_sliced_lines_fn=is_sliced_lines_fn,
+    )
+    is_invalid_nb = full_res.is_invalid or nb_state.is_invalid
     has_inline = unit_has_inline_source_buffers(unit_dict)
-    if not allow_disk_read and not nb_state.is_invalid and not has_inline:
+    if is_invalid_nb:
+        lines = []
+        origin = SourceLinesOrigin.PLACEHOLDER
+    elif not allow_disk_read and not has_inline:
         s_d, e_d = resolve_unit_line_bounds(unit_dict)
         n_d = str(unit_dict.get("name") or "unit")
         is_nb_file = norm_base.endswith(".ipynb") or ".ipynb#" in norm_base
@@ -251,12 +272,13 @@ def resolve_unit_source_buffer(
         lines, origin = extract_unit_source_lines_with_state(
             unit_dict,
             repo_root=repo_root,
+            is_sliced_lines_fn=is_sliced_lines_fn,
         )
     return NormalizedSourceBuffer(
         lines=lines,
         origin=origin,
         full_text=full_res.text,
-        is_invalid_notebook=full_res.is_invalid or nb_state.is_invalid,
+        is_invalid_notebook=is_invalid_nb,
         blocked_by_lines=full_res.blocked_by_lines,
         file_path=file_path,
         notebook_anchor=notebook_anchor,

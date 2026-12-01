@@ -932,11 +932,16 @@ def _coerce_suppress_provenance(
 
 def _extract_ctx_manager_call_name(expr: ast.AST) -> Optional[str]:
     """Returns the target function or attribute name of a context manager Call node."""
+    while isinstance(expr, ast.NamedExpr):
+        expr = expr.value
     if isinstance(expr, ast.Call):
-        if isinstance(expr.func, ast.Name):
-            return expr.func.id
-        if isinstance(expr.func, ast.Attribute):
-            return expr.func.attr
+        func = expr.func
+        while isinstance(func, ast.NamedExpr):
+            func = func.value
+        if isinstance(func, ast.Name):
+            return func.id
+        if isinstance(func, ast.Attribute):
+            return func.attr
     return None
 
 

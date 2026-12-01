@@ -8,6 +8,7 @@ import difflib
 import html
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -41,6 +42,7 @@ from pydoppelgangerhunt.config import (
     record_wildcard_ctx_manager_match,
 )
 from pydoppelgangerhunt.source_lines import (
+    SourceLinesOrigin,
     _has_malformed_notebook_anchor,
     coerce_unit_file_str,
     extract_unit_source_code,
@@ -103,7 +105,14 @@ def _extract_unit_lines_for_report(
         s_d, e_d = _unit_line_bounds(unit)
         n_d = str(unit.get("name") or "unit")
         return [f"# Source for {n_d} lines {s_d}-{e_d}\n"]
-    return extract_unit_source_code(with_unit_source_text(unit, source_text), repo_root)
+    return extract_unit_source_code(
+        with_unit_source_text(
+            unit,
+            source_text,
+            buffer_format="python" if source_text is not None else None,
+        ),
+        repo_root,
+    )
 
 
 def _safe_unit_coord(unit: Dict[str, Any], key: str) -> Optional[int]:
@@ -362,7 +371,11 @@ def _prepare_effective_suggestion_unit(
         and eff_tree is None
         and not _unit_has_inline_source_buffers(unit)
     )
-    u_eff = with_unit_source_text(unit, eff_src)
+    u_eff = with_unit_source_text(
+        unit,
+        eff_src,
+        buffer_format="python" if eff_src is not None else None,
+    )
     if u_eff is unit:
         u_eff = dict(unit)
     return _PreparedSuggestionUnit(
@@ -813,6 +826,47 @@ def synthesize_refactoring_suggestion(
     )
 
 
+def _utf8_byte_offset_to_1based_char_col(line: str, byte_offset: int) -> int:
+    """Converts a 0-based UTF-8 byte offset on a source line to a 1-based Unicode character column."""
+    if byte_offset <= 0:
+        return 1
+    if line.isascii():
+        return byte_offset + 1
+    raw = line.encode("utf-8")
+    return len(raw[:byte_offset].decode("utf-8", errors="ignore")) + 1
+
+
+def _resolve_unit_1based_char_columns(
+    unit: Dict[str, Any], start_line: int, end_line: int
+) -> Tuple[Optional[int], Optional[int]]:
+    """Resolves 1-based Unicode character (start_col, end_col) with inverted-column protection."""
+    sc = _safe_unit_coord(unit, "start_col")
+    if sc is None:
+        return None, None
+    ec = _safe_unit_coord(unit, "end_col")
+    start_text: Optional[str] = None
+    end_text: Optional[str] = None
+    buf = resolve_unit_source_buffer(unit, include_lines=True)
+    if buf.lines and buf.origin != SourceLinesOrigin.PLACEHOLDER:
+        start_text = buf.lines[0]
+        end_text = buf.lines[-1] if end_line >= start_line else buf.lines[0]
+    sc_1 = (
+        _utf8_byte_offset_to_1based_char_col(start_text, sc)
+        if start_text is not None
+        else max(1, sc + 1)
+    )
+    ec_1: Optional[int] = None
+    if ec is not None:
+        cand_ec = (
+            _utf8_byte_offset_to_1based_char_col(end_text, ec)
+            if end_text is not None
+            else max(1, ec + 1)
+        )
+        if end_line > start_line or cand_ec >= sc_1:
+            ec_1 = cand_ec
+    return sc_1, ec_1
+
+
 def _build_sarif_physical_location(
     unit: Dict[str, Any], start_line: int, end_line: int
 ) -> Dict[str, Any]:
@@ -836,15 +890,11 @@ def _build_sarif_physical_location(
         "startLine": start_line,
         "endLine": end_line,
     }
-    sc = _safe_unit_coord(unit, "start_col")
-    ec = _safe_unit_coord(unit, "end_col")
-    if sc is not None:
-        sc_1 = max(1, sc + 1)
+    sc_1, ec_1 = _resolve_unit_1based_char_columns(unit, start_line, end_line)
+    if sc_1 is not None:
         region["startColumn"] = sc_1
-        if ec is not None:
-            ec_1 = max(1, ec + 1)
-            if end_line > start_line or ec_1 >= sc_1:
-                region["endColumn"] = ec_1
+        if ec_1 is not None:
+            region["endColumn"] = ec_1
     return {
         "artifactLocation": artifact_loc,
         "region": region,
@@ -1092,12 +1142,11 @@ def _build_single_github_annotation(
     """Formats a single escaped GitHub Actions ::warning annotation command."""
     s_line, e_line = unit_bounds
     col_part = ""
-    sc = _safe_unit_coord(unit, "start_col")
-    if sc is not None:
-        col_part += f",col={max(1, sc + 1)}"
-        ec = _safe_unit_coord(unit, "end_col")
-        if ec is not None:
-            col_part += f",endColumn={max(1, ec + 1)}"
+    sc_1, ec_1 = _resolve_unit_1based_char_columns(unit, s_line, e_line)
+    if sc_1 is not None:
+        col_part += f",col={sc_1}"
+        if ec_1 is not None:
+            col_part += f",endColumn={ec_1}"
     escaped_file = _escape_github_command_property(unit_file)
     escaped_msg = _escape_github_command_message(message)
     return (
@@ -1266,8 +1315,12 @@ def _render_html_clone_card(
             u2, repo_root=effective_repo_root, file_cache=file_cache
         )
         diff_txt = generate_clone_diff(
-            with_unit_source_text(u1, src1),
-            with_unit_source_text(u2, src2),
+            with_unit_source_text(
+                u1, src1, buffer_format="python" if src1 is not None else None
+            ),
+            with_unit_source_text(
+                u2, src2, buffer_format="python" if src2 is not None else None
+            ),
             repo_root=effective_repo_root,
             source_text1=src1,
             source_text2=src2,
@@ -1289,6 +1342,11 @@ def _render_html_clone_card(
         s2, e2 = _unit_line_bounds(u2)
         n1 = str(u1.get("name") or "unit1")
         n2 = str(u2.get("name") or "unit2")
+        if isinstance(sim, bool) or not isinstance(sim, (int, float)) or not math.isfinite(sim):
+            raise ValueError(f"Invalid similarity score: {sim!r}")
+        sim_val = float(sim)
+        badge_bg = "#ef4444" if sim_val >= 0.85 else "#f59e0b"
+        sim_label = f"{sim_val:.1%} Match"
     except MemoryError:
         raise
     except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -1311,6 +1369,8 @@ def _render_html_clone_card(
         )
         s1, e1 = _safe_unit_line_bounds_fallback(u1)
         s2, e2 = _safe_unit_line_bounds_fallback(u2)
+        badge_bg = "#f59e0b"
+        sim_label = "N/A Match"
         diag = f"Diagnostic: pair rendering failed ({type(exc).__name__}: {exc})"
         diff_txt = f"# {diag}"
         sug_txt = f"[REFACTOR SUGGESTION] {diag}"
@@ -1327,12 +1387,11 @@ def _render_html_clone_card(
         else ""
     )
     search_attr = html.escape(f"{f1_norm} {n1} {f2_norm} {n2}", quote=True)
-    badge_bg = "#ef4444" if sim >= 0.85 else "#f59e0b"
     return f"""
         <div class="clone-card" data-search="{search_attr}">
             <div class="card-header">
                 <span class="sim-badge" style="background: {badge_bg};">
-                    {sim:.1%} Match
+                    {html.escape(sim_label)}
                 </span>
                 <span class="card-title">#{idx}: {html.escape(n1)} &harr; {html.escape(n2)}</span>
             </div>
@@ -1356,6 +1415,8 @@ def _render_html_family_cards(families: Sequence[Dict[str, Any]]) -> str:
     """Renders HTML cards for clustered clone families."""
     families_html: List[str] = []
     for fam in families:
+        if not isinstance(fam, dict):
+            continue
         medoid_key = (
             unit_key(fam["medoid"])
             if isinstance(fam.get("medoid"), dict)
@@ -1363,16 +1424,22 @@ def _render_html_family_cards(families: Sequence[Dict[str, Any]]) -> str:
         )
         coherence_val = fam.get("coherence")
         coherence_str = (
-            f" &bull; {coherence_val:.1%} coherence"
-            if coherence_val is not None
+            f" &bull; {float(coherence_val):.1%} coherence"
+            if isinstance(coherence_val, (int, float))
+            and not isinstance(coherence_val, bool)
+            and math.isfinite(coherence_val)
             else ""
         )
         members_li_parts: List[str] = []
-        for m in fam.get("members", []):
+        raw_members = fam.get("members", [])
+        members_iter = raw_members if isinstance(raw_members, list) else []
+        for m in members_iter:
+            if not isinstance(m, dict):
+                continue
             m_file = html.escape(
                 normalize_path_string(unit_file_str(m), strip_anchor=False)
             )
-            m_start, m_end = _unit_line_bounds(m)
+            m_start, m_end = _safe_unit_line_bounds_fallback(m)
             raw_m_name = str(m.get("name") or "member")
             medoid_tag = (
                 " <strong>[medoid]</strong>"
@@ -1384,11 +1451,19 @@ def _render_html_family_cards(families: Sequence[Dict[str, Any]]) -> str:
                 f"({html.escape(raw_m_name)}){medoid_tag}</li>"
             )
         fam_id = html.escape(str(fam.get("family_id", "")))
-        member_count_str = html.escape(str(fam.get("member_count", 0)))
+        member_count_str = html.escape(str(fam.get("member_count", len(members_li_parts))))
+        raw_avg_sim = fam.get("avg_similarity", 0.0)
+        avg_sim_str = (
+            f"{float(raw_avg_sim):.1%}"
+            if isinstance(raw_avg_sim, (int, float))
+            and not isinstance(raw_avg_sim, bool)
+            and math.isfinite(raw_avg_sim)
+            else "N/A"
+        )
         families_html.append(
             f"""
             <div class="family-card">
-                <h3>{fam_id} &mdash; {member_count_str} Members ({fam['avg_similarity']:.1%} avg sim{coherence_str})</h3>
+                <h3>{fam_id} &mdash; {member_count_str} Members ({avg_sim_str} avg sim{coherence_str})</h3>
                 <ul>{"".join(members_li_parts)}</ul>
             </div>
             """
@@ -1420,12 +1495,13 @@ def generate_html_report(
             else (os.path.dirname(target_str) or None)
         )
     )
-    dry_score = stats["dry_score"] if stats else 100.0
-    grade = stats["grade"] if stats else "A+"
+    stats_dict = stats if isinstance(stats, dict) else {}
+    dry_score = float(stats_dict.get("dry_score", 100.0))
+    grade = stats_dict.get("grade", "A+")
     grade_esc = html.escape(str(grade))
-    sloc = stats["sloc"] if stats else 0
-    dloc = stats["dloc"] if stats else 0
-    duplication_pct = stats["duplication_pct"] if stats else 0.0
+    sloc = int(stats_dict.get("sloc", 0))
+    dloc = int(stats_dict.get("dloc", 0))
+    duplication_pct = float(stats_dict.get("duplication_pct", 0.0))
 
     meter_color = "#22c55e" if dry_score >= 90 else ("#eab308" if dry_score >= 80 else "#ef4444")
     circumference = 282.74  # 2 * pi * 45

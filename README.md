@@ -275,8 +275,8 @@ escaping callbacks across lexical scopes.
 - **Memoization, `AnalysisSession`, & Cache Invalidation**: Process-global memoization is
   restricted strictly to two immutable SHA-256 source-text caches: a parsed-AST cache keyed by
   full 256-bit source digest and character length, and a downstream-read liveness cache keyed by
-  full 256-bit source digest, unit line/column coordinates, candidate outputs, closure strictness,
-  non-suppressing context-manager allowlist, and enclosing unit inputs. All AST-keyed derived maps
+  full 256-bit source digest, unit line/column coordinates, candidate outputs, closure strictness
+  (`is_lenient`), enclosing unit inputs, subroutine classification, and unit source hash. All AST-keyed derived maps
   (parent maps, statement line indexes, closure/loop/try-with/cell-info tables, and registered
   tree source lines) live strictly inside a run-scoped `AnalysisSession` bound via
   `contextvars.ContextVar` (publicly exported as `AnalysisSession` and `analysis_session()` from
@@ -303,9 +303,10 @@ escaping callbacks across lexical scopes.
   in `pyproject.toml`, CLI flags, or per-unit `unit["closure_strictness"]` fields validated by
   `validate_unit_schema` (invoked automatically by `generate_refactoring_patch`,
   `synthesize_shared_helper_code`, and `synthesize_refactoring_suggestion`) raise `ValueError`, whereas passing an unrecognized string to the
-  `closure_strictness=` keyword parameter (in `resolve_closure_strictness_mode()`,
-  `generate_refactoring_patch()`, `synthesize_shared_helper_code()`, etc.) logs a deduplicated
-  warning and falls back monotonically to `max(unit_mode, entrypoint_default)` (`config.combine_closure_strictness`), so an unrecognized caller override never weakens the entrypoint default:
+  `closure_strictness=` keyword parameter logs a deduplicated warning and falls back to the
+  entrypoint default in `resolve_closure_strictness_mode()`, or monotonically to
+  `max(unit_mode, entrypoint_default)` in unit-aware APIs (`generate_refactoring_patch()`,
+  `synthesize_shared_helper_code()`, etc.), so an unrecognized caller override never weakens the entrypoint default:
   - `strict` (default for reporting, `--suggest`, and `--html`): **Heuristic context-manager safety mode** with conservative closure-cell
     analysis. Treats pre-unit closures capturing candidate outputs as live escaping callbacks and
     enforces all closure-cell hazard checks. For `with` / `async with` blocks, calls to standard
@@ -520,7 +521,7 @@ pydoppelgangerhunt --init
 
 | Flag | Argument | Description |
 | :--- | :--- | :--- |
-| `target` | `[path]` | Directory or package to scan (default: `.`) |
+| `target` | `[path]` | Directory or package to scan (default: `pyproject.toml` `target`, else `pydoppelgangerhunt/` or `src/` if present, else `.`) |
 | `--threshold` | `FLOAT` | Minimum similarity threshold between 0.0 and 1.0 (default: `0.90`) |
 | `--min-lines` | `INT` | Minimum line count per code block (default: `8`) |
 | `--min-tokens` | `INT` | Minimum normalized token count (default: `15`) |

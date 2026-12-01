@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from pydoppelgangerhunt.clustering import cluster_clone_families
 from pydoppelgangerhunt.config import canonical_path_key, find_python_files
 from pydoppelgangerhunt.source_lines import (
+    coerce_unit_file_str,
     extract_notebook_code_cell_text,
+    parse_notebook_cell_anchor,
     resolve_unit_line_bounds,
     split_source_lines,
     unit_file_str,
@@ -17,7 +20,7 @@ from pydoppelgangerhunt.source_lines import (
 
 
 def compute_repository_dry_stats(
-    target_dir: str,
+    target_dir: Union[str, os.PathLike[str]],
     clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
     excludes: Optional[List[str]] = None,
     include_notebooks: bool = False,
@@ -25,10 +28,18 @@ def compute_repository_dry_stats(
     """Calculates repository-wide DRY metrics: SLOC, DLOC, Duplication %, and DRY Grade."""
     total_sloc = 0
     package_sloc: Dict[str, int] = {}
-    target_path = Path(target_dir).resolve()
-    base_dir = target_path if target_path.is_dir() else target_path.parent
+    target_raw = Path(coerce_unit_file_str(target_dir))
+    try:
+        target_path = target_raw.resolve()
+    except (OSError, RuntimeError, ValueError):
+        target_path = target_raw
+    try:
+        base_dir = target_path if target_path.is_dir() else target_path.parent
+    except OSError:
+        base_dir = target_path.parent
+    raw_base_dir = target_raw if target_raw.is_dir() else target_raw.parent
     file_list = find_python_files(
-        target_dir, excludes=excludes, include_notebooks=include_notebooks
+        target_raw, excludes=excludes, include_notebooks=include_notebooks
     )
 
     for p in file_list:
@@ -63,8 +74,12 @@ def compute_repository_dry_stats(
             try:
                 rel = p.resolve().relative_to(base_dir)
                 top_pkg = rel.parts[0] if len(rel.parts) > 1 else rel.name
-            except ValueError:
-                top_pkg = p.parts[0] if len(p.parts) > 1 else str(p)
+            except (ValueError, OSError, RuntimeError):
+                try:
+                    lex_rel = p.relative_to(raw_base_dir)
+                    top_pkg = lex_rel.parts[0] if len(lex_rel.parts) > 1 else lex_rel.name
+                except ValueError:
+                    top_pkg = p.parent.name or p.name
             package_sloc[top_pkg] = package_sloc.get(top_pkg, 0) + count
         except OSError:
             continue
@@ -72,7 +87,13 @@ def compute_repository_dry_stats(
     duplicated_lines_by_file: Dict[str, Set[int]] = {}
     for _sim, u1, u2 in clones:
         for u in (u1, u2):
-            f_norm = canonical_path_key(unit_file_str(u), strip_anchor=False)
+            raw_u_file = unit_file_str(u)
+            parsed_nb = parse_notebook_cell_anchor(raw_u_file)
+            if parsed_nb is not None:
+                nb_base, nb_idx = parsed_nb
+                f_norm = f"{canonical_path_key(nb_base, strip_anchor=True)}#cell_{nb_idx + 1}"
+            else:
+                f_norm = canonical_path_key(raw_u_file, strip_anchor=False)
             s, e = resolve_unit_line_bounds(u)
             duplicated_lines_by_file.setdefault(f_norm, set()).update(
                 range(s, e + 1)

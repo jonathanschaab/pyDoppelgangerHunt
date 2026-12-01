@@ -109,7 +109,6 @@ import ast
 from typing import (
     AbstractSet,
     Dict,
-    Iterator,
     List,
     NamedTuple,
     Optional,
@@ -128,10 +127,15 @@ from pydoppelgangerhunt.fixer._df_cache import (
     _ephemeral_unit_ast_context,
     _mark_ephemeral_unit_ast,
 )
-from pydoppelgangerhunt.fixer._df_cell_carriers import (
+from pydoppelgangerhunt.fixer._df_cell_carriers import (  # pylint: disable=unused-import,useless-import-alias
     _IntraUnitMutator,
+    _STATIC_NON_DESCRIPTOR_VALUE_TYPES as _STATIC_NON_DESCRIPTOR_VALUE_TYPES,
     _collect_escaped_and_executed_intra_unit_defs,
     _collect_unit_nonlocal_mutators,
+    _is_literal_str_slots_value as _is_literal_str_slots_value,
+    _is_safe_non_descriptor_class_body_stmt as _is_safe_non_descriptor_class_body_stmt,
+    _iter_immediate_unit_exec_nodes as _iter_immediate_unit_exec_nodes,
+    _node_contains_named_expr as _node_contains_named_expr,
     _propagate_lexically_scoped_chain_closures,
 )
 from pydoppelgangerhunt.fixer._df_scope_ctx import (
@@ -142,7 +146,9 @@ from pydoppelgangerhunt.fixer._df_cell_traversal import (
     _build_enclosing_chain_cell_infos,
 )
 from pydoppelgangerhunt.fixer._df_cfg import (
+    _collect_scope_direct_bindings,
     _extract_import_bound_names,
+    _extract_target_bound_names,
     _extract_type_alias_or_pattern_name,
 )
 from pydoppelgangerhunt.fixer._df_closures import (
@@ -153,7 +159,6 @@ from pydoppelgangerhunt.fixer._df_closures import (
     _extract_single_node_local_names,
     _has_escaped_intra_unit_global_declarations,
     _has_wildcard_star_import,
-    _iter_shallow_scope_nodes,
     _resolve_immediate_scope_in_fn,
 )
 from pydoppelgangerhunt.fixer._df_span_index import (
@@ -164,7 +169,10 @@ from pydoppelgangerhunt.fixer._df_span_index import (
     _has_unresolved_span_bounds,
     _resolve_unit_col_bounds,
 )
-from pydoppelgangerhunt.fixer._df_visitors import _MAX_AST_RECURSION_DEPTH
+from pydoppelgangerhunt.fixer._df_visitors import (
+    _MAX_AST_RECURSION_DEPTH,
+    _collect_func_params as _extract_arg_names,
+)
 from pydoppelgangerhunt.fixer._df_suppress_prov import _SAFE_EXCEPTION_TYPE_NAMES
 from pydoppelgangerhunt.fixer._df_with_rules import _is_non_raising_store_target
 from pydoppelgangerhunt.parser import _node_is_effectively_async
@@ -308,7 +316,7 @@ class _UnshadowedChainClosureInfo(NamedTuple):
     concurrent_vars: Set[str]
     post_reads: Set[str]
     sib_closures: List[Tuple[Optional[str], Set[str], Set[str]]]
-    loop_mutated: Set[str] = set()
+    loop_mutated: AbstractSet[str] = frozenset()
 
 
 def _collect_unshadowed_chain_closure_info(
@@ -479,6 +487,7 @@ class _UnitClosureHazardFacts(NamedTuple):
     unit_closure_reads: Set[str]
     intra_closure_reads: Set[str]
     eff_input_set: Set[str]
+    base_closure_reads: frozenset[str] = frozenset()
 
 
 def _single_hazard_result(reason: str) -> _ClosureHazardResult:
@@ -553,6 +562,14 @@ def _resolve_unit_hazard_anchor(
     ):
         return _single_hazard_result("invalid_lexical_declaration")
     if not enclosing_chain:
+        if (
+            ctx.unit_kind in ("comprehension", "complex_expr")
+            and not ctx.is_subroutine
+            and _extract_comprehension_walrus_names(
+                ast.Module(body=list(ctx.candidate_stmts), type_ignores=[])
+            )
+        ):
+            return _single_hazard_result("cell_severing")
         span_idx = _get_span_line_index(ctx.mod_tree)
         overlap = span_idx.has_closure_overlap(ctx.u_start, ctx.u_end)
         has_unresolved = overlap.has_missing_end or (
@@ -636,6 +653,8 @@ def _collect_ephemeral_closure_facts(
             ctx.u_end,
             u_start_col=anchor.u_start_col,
             u_end_col=anchor.u_end_col,
+            mod_tree=ctx.mod_tree,
+            is_pedantic=ctx.is_pedantic,
         )
     )
     if _has_escaped_intra_unit_global_declarations(
@@ -662,6 +681,12 @@ def _collect_ephemeral_closure_facts(
         u_start_col=anchor.u_start_col,
         u_end_col=anchor.u_end_col,
     )
+    if (
+        isinstance(imm_scope, ast.ClassDef)
+        and mut.is_expr_unit
+        and bool(mut.escaping_unit_mutations)
+    ):
+        return _single_hazard_result("cell_severing")
     unit_enclosing_scopes: List[ast.AST] = [
         enc_fn for _, _, enc_fn in anchor.enclosing_chain
     ] + ([imm_scope] if isinstance(imm_scope, ast.ClassDef) else [])
@@ -707,8 +732,19 @@ def _check_global_and_closure_read_escapes(
     """Check global mutating calls and closure reads over escaping/mutated outer names."""
     mut = facts.mut_sets
     eff_input_set = facts.eff_input_set
-    unit_global_reads = (eff_input_set | set(ctx.loads)) & facts.enc_outer_globals
-    if mut.unit_stores_affect_enclosing and bool(unit_global_reads):
+    is_closure_unit = ctx.unit_kind == "closure" and not ctx.is_subroutine
+    closure_fn: Optional[Union[ast.FunctionDef, ast.AsyncFunctionDef]] = (
+        ctx.candidate_stmts[0]
+        if is_closure_unit
+        and len(ctx.candidate_stmts) == 1
+        and isinstance(ctx.candidate_stmts[0], (ast.FunctionDef, ast.AsyncFunctionDef))
+        else None
+    )
+    unit_declared_globals = set(_collect_scope_direct_bindings(unit_mod.body).globals)
+    unit_global_reads = (
+        (eff_input_set | set(ctx.loads)) - unit_declared_globals
+    ) & facts.enc_outer_globals
+    if (mut.unit_stores_affect_enclosing or is_closure_unit) and bool(unit_global_reads):
         shadowed: Set[str] = (
             set(eff_input_set)
             | mut.unit_mutated_names
@@ -719,14 +755,23 @@ def _check_global_and_closure_read_escapes(
             shadowed.update(_extract_single_node_local_names(ctx.mod_tree))
         for enc_scope_node in facts.unit_enclosing_scopes:
             shadowed.update(_extract_single_node_local_names(enc_scope_node))
+        if closure_fn is not None:
+            shadowed.update(_extract_single_node_local_names(closure_fn))
+            check_stmts: Sequence[ast.stmt] = closure_fn.body
+            star_scope: ast.AST = closure_fn
+            star_enclosing: Sequence[ast.AST] = (*facts.unit_enclosing_scopes, closure_fn)
+        else:
+            check_stmts = ctx.candidate_stmts
+            star_scope = unit_mod
+            star_enclosing = facts.unit_enclosing_scopes
         has_star = _has_wildcard_star_import(
-            unit_mod,
+            star_scope,
             module_tree=ctx.mod_tree,
             cache_scope_node=False,
-            enclosing_scopes=facts.unit_enclosing_scopes,
+            enclosing_scopes=star_enclosing,
         )
         if _unit_has_global_mutating_call(
-            ctx.candidate_stmts,
+            check_stmts,
             shadowed,
             has_star_import=has_star,
             allow_heuristic_builtins=not ctx.is_pedantic,
@@ -742,6 +787,24 @@ def _check_global_and_closure_read_escapes(
         return _global_or_cell_hazard_result(
             facts.unit_closure_reads, facts.enc_outer_globals
         )
+    if is_closure_unit and unit_global_reads:
+        if closure_fn is not None:
+            inner_closures = _collect_scope_closures_uncached(
+                closure_fn,
+                module_tree=ctx.mod_tree,
+                genexp_include_header=False,
+                cache_parent_map=False,
+                enclosing_scopes=(*facts.unit_enclosing_scopes, closure_fn),
+            )
+            inner_closure_reads: Set[str] = (
+                set().union(*(reads for _, reads in inner_closures))
+                if inner_closures
+                else set()
+            )
+        else:
+            inner_closure_reads = set(facts.base_closure_reads)
+        if inner_closure_reads & unit_global_reads:
+            return _single_hazard_result("global_escape")
     return None
 
 
@@ -782,6 +845,7 @@ def _collect_unit_closure_hazard_facts(
         unit_closure_reads=unit_closure_reads,
         intra_closure_reads=intra_closure_reads,
         eff_input_set=eff_input_set,
+        base_closure_reads=frozenset(eph_or_result.base_closure_reads),
     )
     escape_result = _check_global_and_closure_read_escapes(ctx, unit_mod, facts)
     if escape_result is not None:
@@ -899,7 +963,6 @@ def _has_unseeded_conditional_store_hazard(
     if (
         ctx.definite_stores is None
         or not ctx.is_subroutine
-        or ctx.has_yield
         or not chain_infos
     ):
         return False
@@ -907,25 +970,28 @@ def _has_unseeded_conditional_store_hazard(
     if not unseeded_cond_stores:
         return False
     imm_info = chain_infos[-1]
+    eff_post_reads = (
+        imm_info.direct_post_reads | (imm_info.post_reads - imm_info.pre_bound)
+        if (ctx.has_yield and ctx.is_lenient)
+        else imm_info.post_reads
+    )
     imm_sib_reads: Set[str] = (
         set().union(*(s_r for _, s_r, _ in imm_info.sibling_closures))
         if imm_info.sibling_closures
         else set()
     )
     eff_sib_reads = (
-        imm_sib_reads & imm_info.post_reads
+        imm_sib_reads & eff_post_reads
         if ctx.is_lenient
         else imm_sib_reads
     )
     cond_pre_post = (imm_info.pre_mutated - imm_info.pre_bound) & (
-        imm_info.post_reads | unit_closure_reads
+        eff_post_reads | unit_closure_reads
     )
     cond_exported_closure_capture = (
-        mut.output_set & set(imm_info.post_reads) & unit_closure_reads
+        mut.output_set & set(eff_post_reads) & unit_closure_reads
     )
-    unexported_pre_post = (
-        imm_info.pre_mutated & imm_info.post_reads
-    ) - mut.output_set
+    unexported_pre_post = imm_info.pre_mutated & eff_post_reads
     return bool(
         unseeded_cond_stores
         & imm_info.fn_locals
@@ -985,16 +1051,6 @@ _PURE_GLOBAL_SAFE_BUILTINS: frozenset[str] = (
 )
 
 
-def _iter_immediate_unit_exec_nodes(
-    stmts: Sequence[ast.AST],
-) -> Iterator[ast.AST]:
-    """Yields AST nodes executed immediately by stmts, visiting nested function/lambda headers without descending into deferred bodies."""
-    return _iter_shallow_scope_nodes(
-        stmts,
-        deferred_scope_types=(ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda),
-    )
-
-
 _PRIMITIVE_ACCUMULATOR_CONST_TYPES = (int, float, complex, str, bytes, bool)
 _PRIMITIVE_ACCUMULATOR_AUG_OPS = (
     ast.Add,
@@ -1010,77 +1066,6 @@ _PRIMITIVE_ACCUMULATOR_AUG_OPS = (
     ast.BitXor,
     ast.BitAnd,
 )
-_STATIC_NON_DESCRIPTOR_VALUE_TYPES = (
-    ast.Constant,
-    ast.JoinedStr,
-    ast.Tuple,
-    ast.List,
-    ast.Set,
-    ast.Dict,
-    ast.ListComp,
-    ast.SetComp,
-    ast.DictComp,
-    ast.GeneratorExp,
-    ast.Lambda,
-)
-
-
-def _node_contains_named_expr(node: ast.AST) -> bool:
-    """Returns True if node or any immediate sub-expression (excluding deferred scopes) contains a walrus operator."""
-    for sub in _iter_immediate_unit_exec_nodes((node,)):
-        if isinstance(sub, ast.NamedExpr):
-            return True
-    return False
-
-
-def _is_literal_str_slots_value(value: ast.AST) -> bool:
-    """Returns True only when a __slots__ value is a literal str or tuple/list of literal strs."""
-    if isinstance(value, ast.Constant):
-        return isinstance(value.value, str)
-    if isinstance(value, (ast.Tuple, ast.List)):
-        return all(
-            isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-            for elt in value.elts
-        )
-    return False
-
-
-def _is_safe_non_descriptor_class_body_stmt(stmt: ast.stmt) -> bool:
-    """Returns True when a class-body statement cannot bind a custom descriptor or non-literal __slots__."""
-    if isinstance(stmt, ast.Pass):
-        return True
-    if isinstance(stmt, ast.Expr):
-        return not _node_contains_named_expr(stmt.value)
-    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        return not stmt.decorator_list and not _node_contains_named_expr(stmt)
-    if isinstance(stmt, ast.ClassDef):
-        return (
-            not stmt.decorator_list
-            and not stmt.bases
-            and not stmt.keywords
-            and "__set_name__" not in _extract_single_node_local_names(stmt)
-        )
-    if isinstance(stmt, ast.Assign):
-        if not all(isinstance(t, ast.Name) for t in stmt.targets):
-            return False
-        if any(isinstance(t, ast.Name) and t.id == "__slots__" for t in stmt.targets):
-            return _is_literal_str_slots_value(stmt.value)
-        return (
-            isinstance(stmt.value, _STATIC_NON_DESCRIPTOR_VALUE_TYPES)
-            and not _node_contains_named_expr(stmt.value)
-        )
-    if isinstance(stmt, ast.AnnAssign):
-        if not isinstance(stmt.target, ast.Name) or _node_contains_named_expr(stmt.annotation):
-            return False
-        if stmt.value is None:
-            return True
-        if stmt.target.id == "__slots__":
-            return _is_literal_str_slots_value(stmt.value)
-        return (
-            isinstance(stmt.value, _STATIC_NON_DESCRIPTOR_VALUE_TYPES)
-            and not _node_contains_named_expr(stmt.value)
-        )
-    return False
 
 
 _IMMEDIATE_GLOBAL_HAZARD_NODES = (
@@ -1737,56 +1722,63 @@ def _collect_conditionally_evaluated_expr_inputs(
     if not eff_input_set:
         return set()
     cond_reads: Set[str] = set()
-    stack: List[Tuple[ast.AST, bool]] = [(stmt, False) for stmt in candidate_stmts]
+    stack: List[Tuple[ast.AST, bool, frozenset[str]]] = [
+        (stmt, False, frozenset()) for stmt in candidate_stmts
+    ]
     while stack:
-        curr, in_cond = stack.pop()
+        curr, in_cond, shadowed = stack.pop()
         if isinstance(curr, ast.Name) and isinstance(curr.ctx, ast.Load):
-            if in_cond and curr.id in eff_input_set:
+            if in_cond and curr.id in eff_input_set and curr.id not in shadowed:
                 cond_reads.add(curr.id)
             continue
         if isinstance(curr, ast.IfExp):
-            stack.append((curr.test, in_cond))
-            stack.append((curr.body, True))
-            stack.append((curr.orelse, True))
+            stack.append((curr.test, in_cond, shadowed))
+            stack.append((curr.body, True, shadowed))
+            stack.append((curr.orelse, True, shadowed))
             continue
         if isinstance(curr, ast.BoolOp):
             if curr.values:
-                stack.append((curr.values[0], in_cond))
+                stack.append((curr.values[0], in_cond, shadowed))
                 for val in curr.values[1:]:
-                    stack.append((val, True))
+                    stack.append((val, True, shadowed))
             continue
         if isinstance(curr, ast.Compare):
-            stack.append((curr.left, in_cond))
+            stack.append((curr.left, in_cond, shadowed))
             if curr.comparators:
-                stack.append((curr.comparators[0], in_cond))
+                stack.append((curr.comparators[0], in_cond, shadowed))
                 for comp in curr.comparators[1:]:
-                    stack.append((comp, True))
+                    stack.append((comp, True, shadowed))
             continue
         if isinstance(curr, _COMPREHENSION_TYPES):
+            comp_shadowed = set(shadowed)
             if curr.generators:
-                stack.append((curr.generators[0].iter, in_cond))
+                stack.append((curr.generators[0].iter, in_cond, shadowed))
                 for g_idx, gen in enumerate(curr.generators):
                     if g_idx > 0:
-                        stack.append((gen.iter, True))
-                    stack.append((gen.target, True))
+                        stack.append((gen.iter, True, frozenset(comp_shadowed)))
+                    stack.append((gen.target, True, frozenset(comp_shadowed)))
+                    comp_shadowed.update(_extract_target_bound_names(gen.target))
+                    gen_shad = frozenset(comp_shadowed)
                     for if_expr in gen.ifs:
-                        stack.append((if_expr, True))
+                        stack.append((if_expr, True, gen_shad))
+            body_shad = frozenset(comp_shadowed)
             if isinstance(curr, ast.DictComp):
-                stack.append((curr.key, True))
-                stack.append((curr.value, True))
+                stack.append((curr.key, True, body_shad))
+                stack.append((curr.value, True, body_shad))
             else:
-                stack.append((curr.elt, True))
+                stack.append((curr.elt, True, body_shad))
             continue
         if isinstance(curr, ast.Lambda):
             for default_expr in curr.args.defaults:
-                stack.append((default_expr, in_cond))
+                stack.append((default_expr, in_cond, shadowed))
             for kw_def in curr.args.kw_defaults:
                 if kw_def is not None:
-                    stack.append((kw_def, in_cond))
-            stack.append((curr.body, True))
+                    stack.append((kw_def, in_cond, shadowed))
+            lam_shadowed = shadowed | frozenset(_extract_arg_names(curr.args))
+            stack.append((curr.body, True, lam_shadowed))
             continue
         for child in ast.iter_child_nodes(curr):
-            stack.append((child, in_cond))
+            stack.append((child, in_cond, shadowed))
     return cond_reads
 
 

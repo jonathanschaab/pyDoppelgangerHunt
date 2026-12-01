@@ -38,7 +38,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install .[dev]
 
-      - name: Gate 1 — Type Safety (Mypy)
+      - name: Gate 1 — Type Safety (Mypy) & Python 3.9 Compatibility
         run: |
           python scripts/run_quality_gates.py --gate type-safety
 

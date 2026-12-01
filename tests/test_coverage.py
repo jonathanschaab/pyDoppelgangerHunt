@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 
 from pydoppelgangerhunt import (
@@ -135,7 +136,7 @@ def test_asymmetric_and_symmetric_coverage(tmp_path: Path) -> None:
     assert res[0] == 1.0
     assert res[1] == 0.1
 
-def test_batch_62_toml_inline_comments_and_coverage_cleanup(tmp_path: Path) -> None:
+def test_toml_inline_comments_and_coverage_cleanup(tmp_path: Path) -> None:
     """Verifies TOML inline comment parsing, coverage SQLite cleanup, and metrics single-file resolution."""
     import sqlite3
     from pydoppelgangerhunt.config import _strip_toml_inline_comment, load_toml_section
@@ -252,3 +253,38 @@ def test_read_coverage_data_handles_real_numbits_schema_pathlike_and_hash_dir(
         encoding="utf-8",
     )
     assert read_coverage_data(xml_file) == {"mod.py": {5}}
+
+
+def test_sqlite_coverage_handles_dynamic_column_types_and_no_rw_fallback(tmp_path: Path) -> None:
+    """Verifies malformed SQLite column types do not raise TypeError and corrupt DBs skip RW fallback."""
+    import sqlite3  # pylint: disable=import-outside-toplevel
+    from unittest import mock  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.coverage import read_coverage_data  # pylint: disable=import-outside-toplevel
+
+    db_file = tmp_path / "dynamic_types.coverage"
+    conn = sqlite3.connect(str(db_file))
+    conn.execute("CREATE TABLE file (id INTEGER PRIMARY KEY, path ANY)")
+    conn.execute("CREATE TABLE line_bits (file_id INTEGER, num_bits ANY, bits BLOB)")
+    conn.execute("INSERT INTO file VALUES (1, 12345)")
+    conn.execute("INSERT INTO file VALUES (2, 'valid.py')")
+    conn.execute("INSERT INTO line_bits VALUES (2, 'not_an_int', ?)", (b"\x03",))
+    conn.execute("INSERT INTO line_bits VALUES (2, 4, ?)", (b"\x01",))
+    conn.commit()
+    conn.close()
+
+    cov = read_coverage_data(db_file)
+    assert cov == {"valid.py": {1}}
+
+    corrupt_db = tmp_path / "corrupt.coverage"
+    corrupt_db.write_bytes(b"not a sqlite database")
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    real_connect: Any = sqlite3.connect
+
+    def _spy_connect(*args: object, **kwargs: object) -> Any:
+        calls.append((args, dict(kwargs)))
+        return real_connect(*args, **kwargs)
+
+    with mock.patch("pydoppelgangerhunt.coverage.sqlite3.connect", side_effect=_spy_connect):
+        assert read_coverage_data(corrupt_db) == {}
+    assert len(calls) == 1
+    assert calls[0][1].get("uri") is True

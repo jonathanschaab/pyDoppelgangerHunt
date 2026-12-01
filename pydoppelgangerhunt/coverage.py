@@ -18,13 +18,18 @@ from pydoppelgangerhunt.source_lines import (
 
 def _decode_numbits(bit_blob: bytes, covered_lines: Set[int], max_bits: Optional[int] = None, one_based: bool = False) -> None:
     """Decodes packed coverage bitfield bytes into covered_lines."""
+    valid_max = (
+        max_bits
+        if isinstance(max_bits, int) and not isinstance(max_bits, bool)
+        else None
+    )
     offset = 1 if one_based else 0
     for byte_idx, byte_val in enumerate(bit_blob):
         if not byte_val:
             continue
         for bit_idx in range(8):
             line_num = byte_idx * 8 + bit_idx + offset
-            if max_bits is not None and line_num > max_bits:
+            if valid_max is not None and line_num > valid_max:
                 return
             if line_num > 0 and ((byte_val >> bit_idx) & 1):
                 covered_lines.add(line_num)
@@ -39,8 +44,11 @@ def _read_sqlite_coverage(coverage_path: str) -> Dict[str, Set[int]]:
     try:
         try:
             ro_uri = f"{Path(coverage_path).resolve().as_uri()}?mode=ro"
+        except (OSError, ValueError):
+            ro_uri = None
+        if ro_uri is not None:
             conn = sqlite3.connect(ro_uri, uri=True)
-        except (sqlite3.Error, OSError, ValueError):
+        else:
             conn = sqlite3.connect(coverage_path)
         cursor = conn.cursor()
 
@@ -48,6 +56,7 @@ def _read_sqlite_coverage(coverage_path: str) -> Dict[str, Set[int]]:
         file_map = {
             row[0]: normalize_path_string(row[1], strip_anchor=False)
             for row in cursor.fetchall()
+            if isinstance(row[1], str) and row[1]
         }
 
         try:
@@ -63,6 +72,10 @@ def _read_sqlite_coverage(coverage_path: str) -> Dict[str, Set[int]]:
                 for file_id, num_bits, bit_blob in cursor.fetchall():
                     fpath = file_map.get(file_id)
                     if not fpath or not isinstance(bit_blob, (bytes, bytearray)):
+                        continue
+                    if num_bits is not None and (
+                        isinstance(num_bits, bool) or not isinstance(num_bits, int)
+                    ):
                         continue
                     _decode_numbits(
                         bytes(bit_blob),
@@ -82,13 +95,13 @@ def _read_sqlite_coverage(coverage_path: str) -> Dict[str, Set[int]]:
                     fpath = file_map.get(file_id)
                     if fpath:
                         lines = coverage_map.setdefault(fpath, set())
-                        if isinstance(fromno, int) and fromno > 0:
+                        if isinstance(fromno, int) and not isinstance(fromno, bool) and fromno > 0:
                             lines.add(fromno)
-                        if isinstance(tono, int) and tono > 0:
+                        if isinstance(tono, int) and not isinstance(tono, bool) and tono > 0:
                             lines.add(tono)
             except sqlite3.OperationalError:
                 pass
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError, TypeError, ValueError):
         pass
     finally:
         if conn is not None:

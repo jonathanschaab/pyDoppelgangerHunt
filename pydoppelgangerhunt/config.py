@@ -160,6 +160,7 @@ def normalize_wildcard_ctx_manager_matches(*sources: Any) -> List[Tuple[str, str
 
 
 _CONFIG_KEY_NAMES: Tuple[str, ...] = (
+    "target",
     "threshold",
     "min_lines",
     "min_tokens",
@@ -171,6 +172,7 @@ _CONFIG_KEY_NAMES: Tuple[str, ...] = (
     "idioms",
     "call_sequences",
     "notebooks",
+    "include_notebooks",
     "baseline",
     "sliding_window",
     "window_size",
@@ -178,8 +180,13 @@ _CONFIG_KEY_NAMES: Tuple[str, ...] = (
     "tfidf",
     "gapped_tolerance",
     "filter_stop_shingles",
+    "stop_shingles",
     "max_index_frequency",
     "min_corpus_size",
+    "min_corpus_units",
+    "min_expr_complexity",
+    "min_calibration_frequency",
+    "min_frequency",
     "cluster",
     "linkage",
     "min_cluster_similarity",
@@ -187,9 +194,35 @@ _CONFIG_KEY_NAMES: Tuple[str, ...] = (
     "merge_subtrees",
     "audit_tests",
     "min_diff_overlap",
+    "partial_hunk_policy",
     "novel_pair_budget",
+    "max_novel_shingle_pair_budget",
+    "novel_shingle_pair_budget",
     "type_merge_strategy",
     "cross_file_strategy",
+    "shared_module_name",
+    "method_binding",
+    "replace_clones",
+    "preserve_annotations",
+    "preserve_docstrings",
+    "strip_annotations",
+    "strip_docstrings",
+    "functions_only",
+    "nms",
+    "blind_literals",
+    "blind_indexing",
+    "harvest_closures",
+    "complex_expressions",
+    "clause_level",
+    "data_tables",
+    "class_level",
+    "commutative",
+    "comprehensions",
+    "abstract_expressions",
+    "filter_boilerplate",
+    "consistent_renaming",
+    "sort_by",
+    "format",
 )
 
 
@@ -369,22 +402,26 @@ def record_wildcard_ctx_manager_match(pattern: str, mgr_name: str) -> None:
     )
 
 
-def peek_heuristic_non_suppressing_ctx_managers() -> Tuple[str, ...]:
-    """Returns sorted unproven context managers recorded in the active session or current thread without clearing."""
+def _peek_thread_bucket_snapshot() -> Tuple[Tuple[str, ...], Tuple[Tuple[str, str], ...]]:
+    """Returns sorted (heuristic_names, wildcard_matches) from the active session or thread without clearing."""
     with _warned_closure_lock:
         bucket = _get_thread_bucket_locked()
-        if bucket is None or not bucket.names:
-            return ()
-        return tuple(sorted(bucket.names))
+        if bucket is None:
+            return ((), ())
+        return (
+            tuple(sorted(bucket.names)),
+            tuple(sorted(bucket.wildcard_matches)),
+        )
+
+
+def peek_heuristic_non_suppressing_ctx_managers() -> Tuple[str, ...]:
+    """Returns sorted unproven context managers recorded in the active session or current thread without clearing."""
+    return _peek_thread_bucket_snapshot()[0]
 
 
 def peek_wildcard_ctx_manager_matches() -> Tuple[Tuple[str, str], ...]:
     """Returns sorted (pattern, manager_name) wildcard matches recorded in the active session or thread without clearing."""
-    with _warned_closure_lock:
-        bucket = _get_thread_bucket_locked()
-        if bucket is None or not bucket.wildcard_matches:
-            return ()
-        return tuple(sorted(bucket.wildcard_matches))
+    return _peek_thread_bucket_snapshot()[1]
 
 
 def format_heuristic_ctx_manager_comment(names: Sequence[str]) -> str:
@@ -1054,6 +1091,22 @@ def _path_matches_exclude_patterns(
     return False
 
 
+def _is_test_exclude_pattern(ex: str) -> bool:
+    """Returns True when an exclude pattern targets test directories or test files."""
+    clean = ex.replace("\\", "/").strip("/")
+    while clean.startswith("./"):
+        clean = clean[2:].lstrip("/")
+    if not clean:
+        return False
+    for raw_seg in clean.split("/"):
+        seg = raw_seg.lower()
+        if seg in ("test", "tests", "test_*.py", "*_test.py", "*_tests.py"):
+            return True
+        if seg.startswith(("test_", "tests_")) or seg.endswith(("_test", "_tests")):
+            return True
+    return False
+
+
 def find_python_files(
     target: Union[str, Path],
     excludes: Optional[List[str]] = None,
@@ -1071,7 +1124,7 @@ def find_python_files(
 
     active_excludes = [ex for ex in exclude_patterns if isinstance(ex, str) and ex.strip()]
     if audit_tests:
-        active_excludes = [ex for ex in active_excludes if "test" not in ex]
+        active_excludes = [ex for ex in active_excludes if not _is_test_exclude_pattern(ex)]
 
     compiled_patterns: List[Tuple[str, Optional[Tuple[str, ...]]]] = []
     seen_patterns: Set[str] = set()
@@ -1126,6 +1179,33 @@ def find_python_files(
 # keys, ``[tool.<section>]`` headers, basic/literal strings, booleans, numbers,
 # and single/multiline arrays); per TOML 1.0, backslashes escape only inside
 # double-quoted basic strings, never inside single-quoted literal strings.
+def _consume_toml_single_quote_char(
+    text: str, idx: int, in_quote: str, out: List[str]
+) -> Tuple[int, Optional[str]]:
+    """Consumes one character (or double-quoted escape pair) inside a single-line TOML string."""
+    ch = text[idx]
+    if in_quote == '"' and ch == "\\":
+        out.append(text[idx : idx + 2])
+        return idx + 2, in_quote
+    out.append(ch)
+    return idx + 1, None if ch == in_quote else in_quote
+
+
+def _try_open_toml_quote(
+    text: str, idx: int, out: List[str]
+) -> Tuple[int, Optional[str]]:
+    """Opens a triple- or single-quoted TOML string at idx if present, returning (next_idx, delim)."""
+    if text.startswith('"""', idx) or text.startswith("'''", idx):
+        delim = text[idx : idx + 3]
+        out.append(delim)
+        return idx + 3, delim
+    ch = text[idx]
+    if ch in ('"', "'"):
+        out.append(ch)
+        return idx + 1, ch
+    return idx, None
+
+
 def _scan_toml_line(
     line: str,
     active_delim: Optional[str] = None,
@@ -1149,7 +1229,7 @@ def _scan_toml_line(
                 idx += 2
                 continue
             if line.startswith(in_quote, idx):
-                q_char = in_quote[0]
+                q_char = '"' if in_quote == '"""' else "'"
                 while idx + 3 < length and line[idx + 3] == q_char:
                     if not entering_from_ml:
                         out_chars.append(q_char)
@@ -1164,29 +1244,16 @@ def _scan_toml_line(
                 out_chars.append(line[idx])
             idx += 1
             continue
-        ch = line[idx]
         if in_quote is not None:
-            if in_quote == '"' and ch == "\\":
-                out_chars.append(line[idx : idx + 2])
-                idx += 2
-                continue
-            out_chars.append(ch)
-            if ch == in_quote:
-                in_quote = None
-            idx += 1
+            idx, in_quote = _consume_toml_single_quote_char(line, idx, in_quote, out_chars)
             continue
+        ch = line[idx]
         if ch == "#":
             break
-        if line.startswith('"""', idx) or line.startswith("'''", idx):
-            delim = line[idx : idx + 3]
-            in_quote = delim
-            out_chars.append(delim)
-            idx += 3
-            continue
-        if ch in ('"', "'"):
-            in_quote = ch
-            out_chars.append(ch)
-            idx += 1
+        next_idx, opened = _try_open_toml_quote(line, idx, out_chars)
+        if opened is not None:
+            in_quote = opened
+            idx = next_idx
             continue
         if ch == "[":
             depth += 1
@@ -1259,12 +1326,22 @@ def _advance_toml_multiline_str(line: str, active_delim: Optional[str]) -> Optio
     return _scan_toml_line(line, active_delim, 0)[0]
 
 
+def _strip_toml_multiline_leading_newline(inner: str) -> str:
+    """Trims a single immediate newline following an opening TOML triple-quote delimiter."""
+    if inner.startswith("\r\n"):
+        return inner[2:]
+    if inner.startswith("\n"):
+        return inner[1:]
+    return inner
+
+
 def _parse_toml_scalar_value(v_str: str) -> Tuple[bool, Any]:
     """Parses a TOML scalar literal, returning (parsed_ok, value)."""
     if v_str.startswith('"""') and v_str.endswith('"""') and len(v_str) >= 6:
-        return True, _unescape_toml_basic_string(v_str[3:-3])
+        inner = _strip_toml_multiline_leading_newline(v_str[3:-3])
+        return True, _unescape_toml_basic_string(inner)
     if v_str.startswith("'''") and v_str.endswith("'''") and len(v_str) >= 6:
-        return True, v_str[3:-3]
+        return True, _strip_toml_multiline_leading_newline(v_str[3:-3])
     if v_str.startswith('"') and v_str.endswith('"') and len(v_str) >= 2:
         return True, _unescape_toml_basic_string(v_str[1:-1])
     if v_str.startswith("'") and v_str.endswith("'") and len(v_str) >= 2:
@@ -1274,6 +1351,8 @@ def _parse_toml_scalar_value(v_str: str) -> Tuple[bool, Any]:
         return True, True
     if low == "false":
         return True, False
+    if low in ("nan", "+nan", "-nan", "inf", "+inf", "-inf"):
+        return True, float(low)
     if v_str.startswith("{"):
         return True, {"__inline_table__": v_str}
     try:
@@ -1292,34 +1371,55 @@ def _parse_toml_array_value(val_str: str) -> List[Any]:
     raw_tokens: List[str] = []
     curr: List[str] = []
     in_quote: Optional[str] = None
-    escaped = False
     bracket_depth = 0
-    for ch in inner:
-        if escaped:
-            curr.append(ch)
-            escaped = False
-            continue
-        if ch == "\\" and in_quote == '"':
-            curr.append(ch)
-            escaped = True
-            continue
-        if ch in ('"', "'"):
-            if in_quote is None:
-                in_quote = ch
-            elif in_quote == ch:
+    brace_depth = 0
+    idx = 0
+    length = len(inner)
+    while idx < length:
+        if in_quote in ('"""', "'''"):
+            if in_quote == '"""' and inner[idx] == "\\":
+                curr.append(inner[idx : idx + 2])
+                idx += 2
+                continue
+            if inner.startswith(in_quote, idx):
+                q_char = '"' if in_quote == '"""' else "'"
+                while idx + 3 < length and inner[idx + 3] == q_char:
+                    curr.append(q_char)
+                    idx += 1
+                curr.append(in_quote)
                 in_quote = None
-            curr.append(ch)
-        elif in_quote is None and ch == "[":
+                idx += 3
+                continue
+            curr.append(inner[idx])
+            idx += 1
+            continue
+        if in_quote is not None:
+            idx, in_quote = _consume_toml_single_quote_char(inner, idx, in_quote, curr)
+            continue
+        next_idx, opened = _try_open_toml_quote(inner, idx, curr)
+        if opened is not None:
+            in_quote = opened
+            idx = next_idx
+            continue
+        ch = inner[idx]
+        if ch == "[":
             bracket_depth += 1
             curr.append(ch)
-        elif in_quote is None and ch == "]":
+        elif ch == "]":
             bracket_depth = max(0, bracket_depth - 1)
             curr.append(ch)
-        elif ch == "," and in_quote is None and bracket_depth == 0:
+        elif ch == "{":
+            brace_depth += 1
+            curr.append(ch)
+        elif ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+            curr.append(ch)
+        elif ch == "," and bracket_depth == 0 and brace_depth == 0:
             raw_tokens.append("".join(curr).strip())
             curr = []
         else:
             curr.append(ch)
+        idx += 1
     if curr:
         raw_tokens.append("".join(curr).strip())
 
@@ -1362,6 +1462,50 @@ def _validate_loaded_tool_config(config: Dict[str, Any]) -> Dict[str, Any]:
     return config
 
 
+def _is_toml_tool_section_header(stripped: str, section_name: str) -> bool:
+    """Returns True when a TOML header line matches ``[tool.<section_name>]`` ignoring whitespace/quotes."""
+    if not (stripped.startswith("[") and stripped.endswith("]")):
+        return False
+    if stripped.startswith("[[") and stripped.endswith("]]"):
+        return False
+    body = stripped[1:-1].strip()
+    parts = [p.strip().strip("\"'") for p in body.split(".")]
+    return parts == ["tool", section_name]
+
+
+def _consume_toml_multiline_str_line(
+    line: str, active_delim: str, initial_depth: int
+) -> Tuple[Optional[str], str, str, int]:
+    """Consumes one line inside an open TOML triple-quoted string.
+
+    Returns ``(next_delim, consumed_with_delim, trailing_code_after_close, next_depth)``.
+    """
+    idx = 0
+    length = len(line)
+    consumed: List[str] = []
+    q_char = active_delim[0]
+    while idx < length:
+        if active_delim == '"""' and line[idx] == "\\":
+            consumed.append(line[idx : idx + 2])
+            idx += 2
+            continue
+        if line.startswith(active_delim, idx):
+            while idx + 3 < length and line[idx + 3] == q_char:
+                consumed.append(q_char)
+                idx += 1
+            consumed.append(active_delim)
+            rest = line[idx + 3 :]
+            next_delim, trailing_code, next_depth = _scan_toml_line(
+                rest, None, initial_depth
+            )
+            if next_delim is not None:
+                return next_delim, "".join(consumed), rest, next_depth
+            return None, "".join(consumed), trailing_code, next_depth
+        consumed.append(line[idx])
+        idx += 1
+    return active_delim, "".join(consumed), "", initial_depth
+
+
 def _load_raw_toml_section(target_path: Path, section_name: str) -> Dict[str, Any]:
     """Parses a specific tool configuration section from TOML using tomllib/tomli or line fallback."""
     if not target_path.is_file():
@@ -1398,7 +1542,8 @@ def _load_raw_toml_section(target_path: Path, section_name: str) -> Dict[str, An
         in_multiline_key: Optional[str] = None
         multiline_tokens: List[str] = []
         multiline_depth = 0
-        target_section = f"[tool.{section_name}]"
+        in_ml_scalar_key: Optional[str] = None
+        ml_scalar_parts: List[str] = []
         with open(target_path, "r", encoding="utf-8", errors="replace") as text_fh:
             lines = text_fh.readlines()
 
@@ -1429,13 +1574,26 @@ def _load_raw_toml_section(target_path: Path, section_name: str) -> Dict[str, An
 
         for line in lines:
             if in_ml_str is not None:
-                in_ml_str, ml_rem, multiline_depth = _scan_toml_line(
+                in_ml_str, consumed, ml_rem, multiline_depth = _consume_toml_multiline_str_line(
                     line, in_ml_str, multiline_depth
                 )
-                if in_ml_str is None and in_multiline_key is not None:
+                if in_ml_scalar_key is not None:
+                    ml_scalar_parts.append(consumed)
+                    if in_ml_str is None:
+                        ok, parsed_val = _parse_toml_scalar_value("".join(ml_scalar_parts).strip())
+                        if ok:
+                            config[in_ml_scalar_key] = parsed_val
+                        in_ml_scalar_key = None
+                        ml_scalar_parts = []
+                elif in_multiline_key is not None:
+                    if multiline_tokens:
+                        multiline_tokens[-1] += consumed
+                    else:
+                        multiline_tokens.append(consumed)
                     if ml_rem:
                         multiline_tokens.append(ml_rem)
-                    _flush_multiline_array()
+                    if in_ml_str is None:
+                        _flush_multiline_array()
                 continue
             next_ml_str, stripped, next_depth = _scan_toml_line(line, None, multiline_depth)
             if not stripped and next_ml_str is None:
@@ -1443,6 +1601,18 @@ def _load_raw_toml_section(target_path: Path, section_name: str) -> Dict[str, An
             if next_ml_str is not None:
                 in_ml_str = next_ml_str
                 multiline_depth = next_depth
+                if in_multiline_key is not None:
+                    multiline_tokens.append(line.lstrip(" \t"))
+                elif in_section and "=" in stripped:
+                    k_raw, _ = stripped.split("=", 1)
+                    k = k_raw.strip().strip("\"'")
+                    raw_rhs = line.split("=", 1)[1].lstrip(" \t")
+                    if raw_rhs.startswith("["):
+                        in_multiline_key = k
+                        multiline_tokens = [raw_rhs]
+                    else:
+                        in_ml_scalar_key = k
+                        ml_scalar_parts = [raw_rhs]
                 continue
             if in_multiline_key is not None:
                 multiline_tokens.append(stripped)
@@ -1452,7 +1622,7 @@ def _load_raw_toml_section(target_path: Path, section_name: str) -> Dict[str, An
             if multiline_depth > 0:
                 multiline_depth = next_depth
                 continue
-            if stripped == target_section:
+            if _is_toml_tool_section_header(stripped, section_name):
                 in_section = True
                 continue
             if stripped.startswith("[") and stripped.endswith("]") and in_section:

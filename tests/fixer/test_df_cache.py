@@ -647,3 +647,22 @@ def test_has_unresolved_span_bounds_detects_multiline_semicolon_stmt_at_u_end() 
     src = "def outer():\n    f = 1\n    f; a = (\n        f,\n        2,\n    )\n"
     fn = ast.parse(src).body[0]
     assert _has_unresolved_span_bounds(fn, 2, 3, None, None) is True
+
+
+def test_get_or_parse_tree_indexes_descendant_source_lines_and_guards_unhashable_nodes() -> None:
+    """Verifies _get_or_parse_tree indexes child nodes for source-line lookup and tolerates unhashable ASTs."""
+    clear_dataflow_cache()
+    src = "def sample(a):\n    return a + 1\n"
+    with analysis_session() as sess:
+        mod = _get_or_parse_tree(src)
+        assert isinstance(mod, ast.Module)
+        fn = mod.body[0]
+        # Must resolve immediately without calling _get_scope_parent_map first
+        assert _get_cached_tree_source_lines(fn) == ("def sample(a):", "    return a + 1")
+
+        class _UnhashableNode(ast.AST):
+            __hash__ = None  # type: ignore[assignment]
+
+        bad = _UnhashableNode()
+        assert sess.register_tree_source_lines(bad, ("x = 1",)) == ("x = 1",)
+        assert sess.get_tree_source_lines(bad) is None

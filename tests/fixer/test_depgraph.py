@@ -1544,3 +1544,23 @@ def test_has_symlink_component_ignores_symlink_ancestors_above_root(
 
     monkeypatch.setattr(Path, "is_symlink", mock_above_root_symlink)
     assert _has_symlink_component(mod, root=repo) is False
+
+
+def test_build_module_graph_retains_import_root_init_and_preserves_normcase_keys(
+    tmp_path: Path,
+) -> None:
+    """Verifies build_module_graph registers import_root/__init__.py via alias_name and uses os.path.normcase."""
+    import os
+
+    root = tmp_path / "repo"
+    imp_root = root / "pkgroot"
+    imp_root.mkdir(parents=True)
+    init_file = imp_root / "__init__.py"
+    init_file.write_text("from . import sub\n", encoding="utf-8")
+    sub_file = imp_root / "SubMod.py"
+    sub_file.write_text("x = 1\n", encoding="utf-8")
+
+    graph = build_module_graph(root, import_root=imp_root)
+    assert "pkgroot" in graph.mod_to_file
+    expected_key = os.path.normcase(str(sub_file.resolve())).replace("\\", "/")
+    assert expected_key in graph.file_to_mod

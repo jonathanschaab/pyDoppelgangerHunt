@@ -144,9 +144,18 @@ def _match_extra_non_suppressing_symbol(
         alias == base_id and qual.startswith(".")
         for alias, qual in prov.imported_symbols
     )
+    has_imported_base_override = (
+        any(alias == base_id for alias, _ in prov.imported_symbols)
+        if tail_parts
+        else any(
+            alias == base_id and qual.rsplit(".", 1)[-1] != base_id
+            for alias, qual in prov.imported_symbols
+        )
+    )
     candidate = ".".join((base_id, *tail_parts))
     if (
         not prov.has_star_import
+        and not has_imported_base_override
         and (not has_relative_base or not tail_parts)
         and candidate in extra_non_suppressing_ctx_managers
     ):
@@ -179,7 +188,11 @@ def _match_extra_non_suppressing_symbol(
         )
         if prefix_pat is not None:
             return _ExtraAllowlistMatch(True, prefix_pat)
-    if not prov.has_star_import and not has_relative_base:
+    if (
+        not prov.has_star_import
+        and not has_relative_base
+        and not has_imported_base_override
+    ):
         cand_prefix_pat = _match_prefix_wildcard_pattern(
             candidate, extra_non_suppressing_ctx_managers
         )
@@ -373,7 +386,9 @@ def _receiver_chain_has_unsafe_root(
             worklist.append(curr.func)
         else:
             worklist.extend(
-                _extract_compound_expr_subnodes(curr, include_lambda_body=True)
+                _extract_compound_expr_subnodes(
+                    curr, include_lambda_body=True, include_container_elts=True
+                )
             )
     return steps >= 64
 
@@ -498,11 +513,15 @@ def _is_builtin_or_io_open_target(
             for qual in matched_quals:
                 imp_mod = qual.rsplit(".", 1)[0]
                 is_io = imp_mod == "io"
-                if prov.is_factory_rebound(
-                    prov.module_aliases_for(imp_mod),
-                    "open",
-                    include_untargeted=is_io,
-                ) or (is_io and _has_rebound_parent_package(imp_mod, prov)):
+                if (
+                    (is_io and prov.has_exit_patch)
+                    or prov.is_factory_rebound(
+                        prov.module_aliases_for(imp_mod),
+                        "open",
+                        include_untargeted=is_io,
+                    )
+                    or (is_io and _has_rebound_parent_package(imp_mod, prov))
+                ):
                     return False
             return True
         return False
@@ -543,10 +562,40 @@ def _is_builtin_or_io_open_target(
                     if not is_io
                     else prov.module_aliases_for("io")
                 ) | {base_id}
-                if not prov.is_factory_rebound(
-                    check_names, "open", include_untargeted=is_io
-                ) and not (is_io and _has_rebound_parent_package(mod_name, prov)):
+                if (
+                    not (is_io and prov.has_exit_patch)
+                    and not prov.is_factory_rebound(
+                        check_names, "open", include_untargeted=is_io
+                    )
+                    and not (is_io and _has_rebound_parent_package(mod_name, prov))
+                ):
                     return True
+    return False
+
+
+def _is_condition_default_lock_call(expr: ast.Call) -> bool:
+    """Returns True when threading/asyncio Condition() uses its default lock (no args or lock=None)."""
+    if any(isinstance(a, ast.Starred) for a in expr.args) or any(
+        kw.arg is None for kw in expr.keywords
+    ):
+        return False
+    if not expr.args and not expr.keywords:
+        return True
+    if (
+        len(expr.args) == 1
+        and not expr.keywords
+        and isinstance(expr.args[0], ast.Constant)
+        and expr.args[0].value is None
+    ):
+        return True
+    if (
+        not expr.args
+        and len(expr.keywords) == 1
+        and expr.keywords[0].arg == "lock"
+        and isinstance(expr.keywords[0].value, ast.Constant)
+        and expr.keywords[0].value.value is None
+    ):
+        return True
     return False
 
 
@@ -570,6 +619,16 @@ def _is_proven_non_suppressing_call(
         return False
     if _is_builtin_or_io_open_target(expr.func, prov):
         return bool(expr.args or expr.keywords)
+    qual = _resolve_tracked_factory_qualname(expr.func, prov)
+    if qual in ("threading.Condition", "asyncio.Condition"):
+        return _is_condition_default_lock_call(expr)
+    if qual == "sqlite3.connect":
+        if (
+            any(isinstance(a, ast.Starred) for a in expr.args)
+            or len(expr.args) >= 6
+            or any(kw.arg in ("factory", None) for kw in expr.keywords)
+        ):
+            return False
     return True
 
 
@@ -1001,9 +1060,16 @@ def _class_def_may_suppress_in_exit(
     cls_node: ast.ClassDef,
     prov: _SuppressProvenance = _EMPTY_SUPPRESS_PROVENANCE,
 ) -> bool:
-    """Returns True if a ClassDef inherits from a suppressor or defines/binds an __exit__/__aexit__ that may return truthy."""
+    """Returns True if a ClassDef inherits from a suppressor, uses a suspicious decorator, or binds a truthy exit."""
     if _class_def_has_dynamic_exit_mutation(cls_node):
         return True
+    for dec in cls_node.decorator_list:
+        if (
+            _is_suppress_alias_target_expr(dec, prov)
+            or (isinstance(dec, ast.Call) and _is_suppress_alias_target_expr(dec.func, prov))
+            or _looks_like_suppressing_ctx_manager(dec, prov)
+        ):
+            return True
     for b in cls_node.bases:
         base_target = b.value if isinstance(b, ast.Subscript) else b
         if _is_suppress_alias_target_expr(base_target, prov) or (
@@ -1057,6 +1123,8 @@ def _is_safe_context_manager_base_expr(
     if prov.has_star_import or prov.has_exit_patch:
         return False
     if isinstance(base, ast.Subscript):
+        if not _annotation_is_call_free(base.slice):
+            return False
         base = base.value
     if isinstance(base, ast.Name):
         return _is_unshadowed_exit_base_name(base.id, prov)
@@ -1319,8 +1387,6 @@ def _resolve_tracked_factory_qualname(
             and not prov.has_star_import
             and not any(alias == fn_id for alias, _ in prov.stdlib_modules)
         ):
-            if fn_id == "nullcontext" and fn_id in prov.non_suppressors:
-                return "contextlib.nullcontext"
             if fn_id == "open" and "open" not in prov.shadowed_builtins:
                 return "builtins.open"
     elif isinstance(expr, ast.Attribute):
@@ -1482,6 +1548,34 @@ _PURE_STDLIB_NON_MUTATING_CTX_QUALS: frozenset[str] = frozenset(
 )
 
 
+_PATH_TAKING_PURE_CTX_QUALS: frozenset[str] = frozenset(
+    {
+        "contextlib.chdir",
+        "tempfile.TemporaryDirectory",
+        "tempfile.NamedTemporaryFile",
+        "tempfile.SpooledTemporaryFile",
+        "tempfile.TemporaryFile",
+    }
+)
+
+
+def _call_args_are_literal_primitives(expr: ast.Call) -> bool:
+    """Returns True when all positional and keyword arguments are literal primitive constants."""
+    for arg in expr.args:
+        if isinstance(arg, ast.Starred) or not (
+            isinstance(arg, ast.Constant)
+            and isinstance(arg.value, (str, bytes, int, float, bool, type(None)))
+        ):
+            return False
+    for kw in expr.keywords:
+        if kw.arg is None or not (
+            isinstance(kw.value, ast.Constant)
+            and isinstance(kw.value.value, (str, bytes, int, float, bool, type(None)))
+        ):
+            return False
+    return True
+
+
 def _is_pure_non_mutating_ctx_call(
     expr: ast.AST,
     prov: _SuppressProvenance,
@@ -1496,7 +1590,7 @@ def _is_pure_non_mutating_ctx_call(
             return False
         if any(kw.arg in ("opener", None) for kw in expr.keywords):
             return False
-        return True
+        return _call_args_are_literal_primitives(expr)
     if prov.has_exit_patch:
         return False
     qual = _resolve_tracked_factory_qualname(expr.func, prov)
@@ -1506,6 +1600,7 @@ def _is_pure_non_mutating_ctx_call(
             or any(isinstance(a, ast.Starred) for a in expr.args)
             or len(expr.args) >= 4
             or any(kw.arg in ("opener", None) for kw in expr.keywords)
+            or not _call_args_are_literal_primitives(expr)
         ):
             return False
         return not (
@@ -1514,6 +1609,12 @@ def _is_pure_non_mutating_ctx_call(
         )
     if qual is None or qual not in _PURE_STDLIB_NON_MUTATING_CTX_QUALS:
         return False
+    if qual == "warnings.catch_warnings":
+        if expr.args or any(kw.arg in ("module", None) for kw in expr.keywords):
+            return False
+    elif qual in _PATH_TAKING_PURE_CTX_QUALS:
+        if not _call_args_are_literal_primitives(expr):
+            return False
     imp_mod, imp_attr = qual.rsplit(".", 1)
     if prov.is_factory_rebound(
         prov.module_aliases_for(imp_mod), imp_attr
@@ -1546,17 +1647,81 @@ def _is_pure_non_mutating_ctx_expr(
     return False
 
 
+def _is_pure_literal_iter_expr(iter_expr: ast.AST) -> bool:
+    """Returns True when iterating iter_expr cannot invoke user __iter__/__aiter__."""
+    while isinstance(iter_expr, ast.NamedExpr):
+        iter_expr = iter_expr.value
+    if isinstance(iter_expr, ast.Constant) and isinstance(
+        iter_expr.value, (str, bytes)
+    ):
+        return True
+    if isinstance(iter_expr, (ast.Tuple, ast.List)) and not any(
+        isinstance(e, ast.Starred) for e in iter_expr.elts
+    ):
+        return True
+    return False
+
+
 def _has_shallow_unproven_call_or_await(
     nodes: Iterable[ast.AST],
     prov: _SuppressProvenance,
     extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),  # pylint: disable=unused-argument
 ) -> bool:
-    """Returns True if any node in nodes is an Await/Yield or a Call that may invoke cross-scope mutators."""
+    """Returns True if any node in nodes may synchronously invoke a cross-scope mutator."""
     for sub in nodes:
-        if isinstance(sub, (ast.Await, ast.Yield, ast.YieldFrom)):
+        if isinstance(sub, (ast.Await, ast.Yield, ast.YieldFrom, ast.AsyncFor)):
             return True
         if isinstance(sub, ast.Call) and not _is_pure_non_mutating_ctx_call(sub, prov):
             return True
+        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if any(
+                not (
+                    isinstance(dec, ast.Name)
+                    and _is_unshadowed_builtin_symbol(
+                        dec.id, _SAFE_METHOD_DECORATORS, prov
+                    )
+                )
+                for dec in sub.decorator_list
+            ):
+                return True
+        elif isinstance(sub, ast.ClassDef):
+            if (
+                bool(sub.decorator_list)
+                or bool(sub.keywords)
+                or any(
+                    not (
+                        isinstance(b, ast.Name)
+                        and _is_unshadowed_builtin_symbol(
+                            b.id, frozenset({"object"}), prov
+                        )
+                    )
+                    for b in sub.bases
+                )
+            ):
+                return True
+        elif isinstance(sub, (ast.With, ast.AsyncWith)):
+            for item in sub.items:
+                expr_head: ast.AST = item.context_expr
+                while isinstance(expr_head, ast.NamedExpr):
+                    expr_head = expr_head.value
+                if not _is_pure_non_mutating_ctx_expr(expr_head, prov):
+                    return True
+        elif isinstance(sub, ast.For):
+            if not _is_pure_literal_iter_expr(sub.iter):
+                return True
+        elif isinstance(
+            sub, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+        ):
+            check_gens = (
+                sub.generators[:1]
+                if isinstance(sub, ast.GeneratorExp)
+                else sub.generators
+            )
+            if any(
+                gen.is_async or not _is_pure_literal_iter_expr(gen.iter)
+                for gen in check_gens
+            ):
+                return True
     return False
 
 
@@ -1617,6 +1782,21 @@ def _classify_with_item_suppression(
     return "unknown"
 
 
+def _is_shadowed_open_name(ident: str, prov: _SuppressProvenance) -> bool:
+    """Returns True when bare 'open' is shadowed, star-imported, or rebound on builtins."""
+    return ident == "open" and (
+        "open" in prov.shadowed_builtins
+        or "open" in prov.shadowed_names
+        or prov.has_star_import
+        or prov.is_factory_rebound(
+            prov.module_aliases_for("builtins")
+            | prov.module_aliases_for("__builtins__"),
+            "open",
+            include_untargeted=False,
+        )
+    )
+
+
 def _looks_like_suppressing_ctx_manager(
     expr: ast.AST,
     suppress_aliases: Union[
@@ -1632,17 +1812,7 @@ def _looks_like_suppressing_ctx_manager(
     """
     prov = _coerce_suppress_provenance(suppress_aliases)
     call_name = _extract_ctx_manager_call_name(expr)
-    if call_name == "open" and (
-        "open" in prov.shadowed_builtins
-        or "open" in prov.shadowed_names
-        or prov.has_star_import
-        or prov.is_factory_rebound(
-            prov.module_aliases_for("builtins")
-            | prov.module_aliases_for("__builtins__"),
-            "open",
-            include_untargeted=False,
-        )
-    ):
+    if call_name is not None and _is_shadowed_open_name(call_name, prov):
         return True
     stack: List[ast.AST] = [expr]
     while stack:
@@ -1651,6 +1821,12 @@ def _looks_like_suppressing_ctx_manager(
         if isinstance(sub, ast.Name):
             ident = sub.id
             if ident in prov.suppressors or ident in prov.suspicious_aliases:
+                return True
+            if (
+                _is_shadowed_open_name(ident, prov)
+                and ident not in prov.non_suppressors
+                and not _is_builtin_or_io_open_target(sub, prov)
+            ):
                 return True
             if _has_rebound_imported_factory(ident, prov):
                 return True

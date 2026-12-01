@@ -40,6 +40,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterable,
     Iterator,
     List,
     Mapping,
@@ -82,6 +83,16 @@ _FuncT = TypeVar("_FuncT", bound=Callable[..., Any])
 _MAX_DOWNSTREAM_CACHE_SIZE: int = 1024
 _MAX_SCOPE_CACHE_SIZE: int = 2048
 _MAX_PARSED_TREE_CACHE_SIZE: int = 128
+
+_CALLABLE_UNIT_KINDS: frozenset[str] = frozenset(
+    {
+        "function",
+        "method",
+        "async_function",
+        "async_method",
+        "closure",
+    }
+)
 
 _NESTED_UNIT_KINDS: frozenset[str] = frozenset(
     {
@@ -158,6 +169,8 @@ class AnalysisSession:
         self.node_to_roots: Dict[ast.AST, List[ast.AST]] = {}
         self.buckets: Dict[_SessionBucket, OrderedDict[Any, Any]] = {}
         self.tree_source_lines: OrderedDict[ast.AST, Tuple[str, ...]] = OrderedDict()
+        self.tree_source_children: Dict[ast.AST, List[ast.AST]] = {}
+        self.source_node_to_roots: Dict[ast.AST, List[ast.AST]] = {}
         self.ephemeral_asts: weakref.WeakSet[ast.AST] = weakref.WeakSet()
 
     def clear(self) -> None:
@@ -167,6 +180,8 @@ class AnalysisSession:
             self.node_to_roots.clear()
             self.buckets.clear()
             self.tree_source_lines.clear()
+            self.tree_source_children.clear()
+            self.source_node_to_roots.clear()
             self.ephemeral_asts.clear()
 
     def get_bucket(self, bucket: _SessionBucket) -> OrderedDict[Any, Any]:
@@ -232,19 +247,36 @@ class AnalysisSession:
         """Looks up or computes a session-local memoized value under bucket."""
         return self.get_or_compute_with_hit(bucket, key, compute_fn)[0]
 
+    @staticmethod
+    def _detach_root_links_unlocked(
+        index: Dict[ast.AST, List[ast.AST]],
+        root: ast.AST,
+        children: Iterable[ast.AST],
+    ) -> None:
+        """Removes root from each child's reverse-lookup list in index."""
+        for child in children:
+            roots = index.get(child)
+            if not roots:
+                continue
+            remaining = [r for r in roots if r is not root]
+            if remaining:
+                index[child] = remaining
+            else:
+                index.pop(child, None)
+
+    def _remove_tree_source_lines_unlocked(self, root: ast.AST) -> None:
+        """Removes root and its descendant source-line links while holding self._lock."""
+        self.tree_source_lines.pop(root, None)
+        evicted_children = self.tree_source_children.pop(root, ())
+        self._detach_root_links_unlocked(
+            self.source_node_to_roots, root, evicted_children
+        )
+
     def _evict_oldest_parent_map_unlocked(self) -> None:
         """Evicts the least-recently-used parent map and prunes its node_to_roots and source-line links."""
         evicted_root, evicted_map = self.parent_maps.popitem(last=False)
-        self.tree_source_lines.pop(evicted_root, None)
-        for child in evicted_map:
-            roots = self.node_to_roots.get(child)
-            if not roots:
-                continue
-            remaining = [r for r in roots if r is not evicted_root]
-            if remaining:
-                self.node_to_roots[child] = remaining
-            else:
-                self.node_to_roots.pop(child, None)
+        self._remove_tree_source_lines_unlocked(evicted_root)
+        self._detach_root_links_unlocked(self.node_to_roots, evicted_root, evicted_map)
 
     def get_or_build_parent_map(
         self, scope_node: ast.AST
@@ -282,23 +314,50 @@ class AnalysisSession:
     def register_tree_source_lines(
         self, tree: ast.AST, norm_lines: Tuple[str, ...]
     ) -> Tuple[str, ...]:
-        """Associates stripped source lines with tree in a bounded LRU map for this session."""
+        """Associates stripped source lines with tree and its descendants in a bounded LRU map."""
+        try:
+            hash(tree)
+        except TypeError:
+            return norm_lines
         with self._lock:
             if tree in self.tree_source_lines:
                 self.tree_source_lines.move_to_end(tree)
-            else:
-                while (
-                    len(self.tree_source_lines) >= self._max_bucket_entries
-                    and self.tree_source_lines
-                ):
-                    self.tree_source_lines.popitem(last=False)
+                self.tree_source_lines[tree] = norm_lines
+                return norm_lines
+        children: List[ast.AST] = []
+        for sub in ast.walk(tree):
+            if sub is tree or isinstance(sub, _SINGLETON_AST_TYPES):
+                continue
+            try:
+                hash(sub)
+            except TypeError:
+                continue
+            children.append(sub)
+        with self._lock:
+            if tree in self.tree_source_lines:
+                self.tree_source_lines.move_to_end(tree)
+                self.tree_source_lines[tree] = norm_lines
+                return norm_lines
+            while (
+                len(self.tree_source_lines) >= self._max_bucket_entries
+                and self.tree_source_lines
+            ):
+                oldest_root = next(iter(self.tree_source_lines))
+                self._remove_tree_source_lines_unlocked(oldest_root)
             self.tree_source_lines[tree] = norm_lines
+            self.tree_source_children[tree] = children
+            for child in children:
+                self.source_node_to_roots.setdefault(child, []).append(tree)
         return norm_lines
 
     def get_tree_source_lines(
         self, node: ast.AST
     ) -> Optional[Tuple[str, ...]]:
         """Retrieves stripped source lines for node or an indexed enclosing root in this session."""
+        try:
+            hash(node)
+        except TypeError:
+            return None
         with self._lock:
             direct = self.tree_source_lines.get(node)
             if direct is not None:
@@ -306,13 +365,14 @@ class AnalysisSession:
                 if node in self.parent_maps:
                     self.parent_maps.move_to_end(node)
                 return direct
-            for root in self.node_to_roots.get(node, ()):
-                found = self.tree_source_lines.get(root)
-                if found is not None:
-                    self.tree_source_lines.move_to_end(root)
-                    if root in self.parent_maps:
-                        self.parent_maps.move_to_end(root)
-                    return found
+            for index in (self.source_node_to_roots, self.node_to_roots):
+                for root in index.get(node, ()):
+                    found = self.tree_source_lines.get(root)
+                    if found is not None:
+                        self.tree_source_lines.move_to_end(root)
+                        if root in self.parent_maps:
+                            self.parent_maps.move_to_end(root)
+                        return found
             if not isinstance(node, ast.Module) and self.tree_source_lines:
                 for root, lines in reversed(list(self.tree_source_lines.items())):
                     pmap = self.parent_maps.get(root)
@@ -806,7 +866,7 @@ def _build_downstream_cache_key(
     if unit_inputs_val is None and "inputs" in unit and unit["inputs"] is not None:
         unit_inputs_val = unit["inputs"]
     unit_inputs_key = _coerce_string_frozenset(unit_inputs_val)
-    is_sub_key = bool(unit.get("is_subroutine")) or unit.get("kind") in _NESTED_UNIT_KINDS
+    is_sub_key = unit.get("kind") not in _CALLABLE_UNIT_KINDS
     raw_src_code = unit.get("source_code")
     unit_source_hash: Optional[str] = None
     if (

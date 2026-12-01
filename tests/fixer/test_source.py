@@ -1920,3 +1920,32 @@ def test_analysis_session_tree_source_lines_enforces_lru_eviction() -> None:
     assert trees[1] not in sess.tree_source_lines
     assert trees[0] in sess.tree_source_lines
     assert trees[-1] in sess.tree_source_lines
+
+
+def test_dedent_form_feeds_pep701_fstrings_body_lines_and_import_newline() -> None:
+    """Verifies trailing/multiple form feeds, PEP 701 f-strings, keepends body lines, and newline-less headers."""
+    import sys
+    from pydoppelgangerhunt.fixer.source import (
+        _extract_unit_body_lines,
+        _insert_imports_into_module,
+        dedent_source_text,
+    )
+
+    # Trailing lone form feed and multiple leading form feeds preserved
+    assert dedent_source_text("    x = 1\n\x0c") == "x = 1\n\x0c"
+    assert dedent_source_text("\x0c\x0c    x = 1\n") == "\x0c\x0cx = 1\n"
+
+    # PEP 701 single-quoted multiline f-string continuation line preserved
+    if sys.version_info >= (3, 12):
+        fstr_src = '    s = f"a{1 +\n  2}b"\n    y = 3\n'
+        ded_f = dedent_source_text(fstr_src)
+        assert ded_f.splitlines()[1] == '  2}b"'
+
+    # keepends=True lines do not double newlines in _extract_unit_body_lines
+    fn_lines = ["def f(x):\n", "    y = x + 1\n", "    return y\n"]
+    body = _extract_unit_body_lines({"kind": "function"}, fn_lines)
+    assert body == ["y = x + 1", "return y"]
+
+    # _insert_imports_into_module terminates a newline-less docstring header before inserting imports
+    inserted = _insert_imports_into_module(['"""Doc"""'], ["from typing import Any"])
+    assert "".join(inserted) == '"""Doc"""\nfrom typing import Any\n\n'

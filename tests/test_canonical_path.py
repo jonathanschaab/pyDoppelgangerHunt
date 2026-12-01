@@ -442,12 +442,29 @@ def test_matches_diff_has_tagged_caching() -> None:
     # Subsequent call reuses cached value
     assert resolver.matches_diff("mod.py", diff_keys)
 
-    # Simulated memory ID reuse: same id & len but sample key not in new set causes safe cache miss
+    # Switching from tagged set to untagged set of identical length re-evaluates cleanly
     untagged_keys = {"mod.py", "other.py"}
-    resolver._tagged_keys_cache = (id(untagged_keys), len(untagged_keys), "stale_key", True)  # pylint: disable=protected-access
-    # Because "stale_key" not in untagged_keys, cache is invalidated and recomputed to False
     assert resolver.matches_diff("mod.py", untagged_keys)
-    assert resolver._tagged_keys_cache[3] is False  # pylint: disable=protected-access
+    assert resolver.matches_diff("other.py", untagged_keys)
+    assert not resolver.matches_diff("missing.py", untagged_keys)
+
+    # In-place mutation of standard mutable set is observed immediately
+    mut_keys = {"target:mod.py", "repo:src/mod.py"}
+    assert resolver.matches_diff("mod.py", mut_keys)
+    mut_keys.remove("target:mod.py")
+    mut_keys.remove("repo:src/mod.py")
+    mut_keys.update({"mod.py", "other.py"})
+    assert resolver.matches_diff("other.py", mut_keys)
+
+    # DiffPathKeySet uses O(1) has_tagged attribute without populating _tagged_keys_cache
+    resolver.clear_cache()
+    dp_keys = build_diff_path_keys(["src/mod.py"], resolver)
+    assert dp_keys.has_tagged is True
+    assert resolver.matches_diff("mod.py", dp_keys)
+    assert resolver._tagged_keys_cache is None  # pylint: disable=protected-access
+    dp_keys.clear()
+    assert dp_keys.has_tagged is False
+    assert not resolver.matches_diff("mod.py", dp_keys)
 
     # Explicit parameter overrides/bypasses cache check
     assert resolver.matches_diff("mod.py", diff_keys, has_tagged=True)

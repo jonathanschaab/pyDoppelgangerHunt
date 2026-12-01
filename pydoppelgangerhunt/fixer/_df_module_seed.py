@@ -70,6 +70,9 @@ from pydoppelgangerhunt.fixer._df_provenance_walk import (
     _ProvenanceWalkContext,
     _advance_prov_through_with_items,
     _apply_class_def_external_effects,
+    _class_def_has_external_header_effects,
+    _has_unsafe_cross_scope_decorators,
+    _merge_conservative_expr_prov,
     _run_loop_body_prov_fixpoint,
     _update_prov_and_term_from_stmt,
     _update_prov_and_term_from_stmts,
@@ -92,6 +95,7 @@ from pydoppelgangerhunt.fixer._df_with_rules import (
     _scope_has_direct_star_import,
     _stmts_have_shallow_star_import,
 )
+from pydoppelgangerhunt.parser import iter_nested_scope_header_nodes
 
 
 def _extract_stmt_referenced_and_bound_names_and_with(
@@ -711,7 +715,38 @@ class _ModuleSeedAccumulator:
             strict_with_suppression=self.strict_with,
             extra_non_suppressing_ctx_managers=self.extra_non_sup,
         )
-        rebound_existing = (local_all_sup | local_all_susp) & b_delta.shadowed_names
+        if local_shad_n or local_shad_b:
+            empty_shad_seed = _with_patch_scan_state(
+                _SuppressProvenance(
+                    suppressors=local_all_sup,
+                    suspicious_aliases=local_all_susp,
+                    imported_symbols=local_all_imps,
+                    stdlib_modules=local_mods,
+                    has_star_import=self.cur_star,
+                )
+                if (
+                    local_all_sup
+                    or local_all_susp
+                    or local_all_imps
+                    or local_mods
+                    or self.cur_star
+                )
+                else _EMPTY_SUPPRESS_PROVENANCE,
+                self.patch_scan,
+            )
+            shad_delta = _update_suppress_provenance_from_stmt(
+                m_stmt,
+                empty_shad_seed,
+                in_branch=True,
+                strict_with_suppression=self.strict_with,
+                extra_non_suppressing_ctx_managers=self.extra_non_sup,
+            )
+            branch_shad_b = shad_delta.shadowed_builtins
+            branch_shad_n = shad_delta.shadowed_names
+        else:
+            branch_shad_b = b_delta.shadowed_builtins
+            branch_shad_n = b_delta.shadowed_names
+        rebound_existing = (local_all_sup | local_all_susp) & branch_shad_n
         if rebound_existing:
             b_without_rebound = _update_suppress_provenance_from_stmt(
                 m_stmt,
@@ -756,8 +791,6 @@ class _ModuleSeedAccumulator:
             self.all_cs_mut.update(b_delta.cross_scope_mutated)
             self.all_cs_sup.update(b_delta.cross_scope_suppressors)
             self.all_cs_susp.update(b_delta.cross_scope_suspicious)
-        branch_shad_b = b_delta.shadowed_builtins - local_shad_b
-        branch_shad_n = b_delta.shadowed_names - local_shad_n
         return new_sup, new_susp, branch_shad_b, branch_shad_n, stmt_star
 
     def step_stmt(
@@ -1145,6 +1178,31 @@ def _merge_enclosing_prior_clause_effects(
     return prov
 
 
+def _advance_prov_through_scope_header(
+    node: ast.AST,
+    prov: _SuppressProvenance,
+    *,
+    extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
+) -> _SuppressProvenance:
+    """Conservatively advances enclosing provenance through a FunctionDef/ClassDef header."""
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return prov
+    prov = _merge_conservative_expr_prov(
+        tuple(iter_nested_scope_header_nodes(node, include_annotations=True)),
+        prov,
+        extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+    )
+    if prov.cross_scope_mutated:
+        has_external = (
+            _class_def_has_external_header_effects(node, prov)
+            if isinstance(node, ast.ClassDef)
+            else _has_unsafe_cross_scope_decorators(node.decorator_list, prov)
+        )
+        if has_external:
+            prov = prov.apply_cross_scope_invalidation()
+    return prov
+
+
 # INVARIANT (SHARED CFG LOWERING CONTRACT — ENCLOSING-ANCESTOR SEEDER):
 # This walker seeds suppression provenance strictly along the ancestor chain
 # enclosing `target_node` / `target_lineno` using `_df_cfg._lower_compound_clauses`,
@@ -1178,7 +1236,14 @@ def _advance_enclosing_compound_stmt_seed(
             stmt.name
         )
     is_loop = isinstance(stmt, (ast.While, ast.For, ast.AsyncFor))
-    if isinstance(stmt, (ast.If, ast.While)):
+    for_post_iter: Optional[_SuppressProvenance] = None
+    if isinstance(stmt, ast.ClassDef):
+        prov = _advance_prov_through_scope_header(
+            stmt,
+            prov,
+            extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+        )
+    elif isinstance(stmt, (ast.If, ast.While)):
         prov = _advance_prov_through_opt_expr(
             stmt.test,
             prov,
@@ -1186,7 +1251,7 @@ def _advance_enclosing_compound_stmt_seed(
             extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
         )
     elif isinstance(stmt, (ast.For, ast.AsyncFor)):
-        _, prov = _advance_prov_through_for_header(
+        for_post_iter, prov = _advance_prov_through_for_header(
             stmt,
             prov,
             allow_positive=True,
@@ -1258,12 +1323,24 @@ def _advance_enclosing_compound_stmt_seed(
             extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
             depth=_depth + 1,
         )
+        recheck_expr: Optional[ast.AST] = (
+            stmt.test
+            if isinstance(stmt, ast.While)
+            else (
+                stmt.target
+                if isinstance(stmt, (ast.For, ast.AsyncFor))
+                and not isinstance(stmt.target, ast.Name)
+                else None
+            )
+        )
         prov, _ = _run_loop_body_prov_fixpoint(
             clauses[0].body,
             prov,
             loop_ctx,
-            recheck_test=stmt.test if isinstance(stmt, ast.While) else None,
+            recheck_test=recheck_expr,
         )
+        if for_post_iter is not None and enclosing_clause_idx == 1:
+            prov = for_post_iter.merge_branch_conservative(prov)
 
     prov = _advance_prov_across_stmts_until_target(
         target_clause.body,
@@ -1501,6 +1578,11 @@ def _seed_scope_suppress_aliases_uncached(
                 enc.name
             )
             continue
+        prov = _advance_prov_through_scope_header(
+            enc,
+            prov,
+            extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+        )
         prov = _clear_callable_scope_locals_and_invalidate(prov, enc)
         enc_body = getattr(enc, "body", None)
         if isinstance(enc_body, (list, tuple)):
@@ -1520,6 +1602,11 @@ def _seed_scope_suppress_aliases_uncached(
             )
 
     if fn_node is not eff_mod:
+        prov = _advance_prov_through_scope_header(
+            fn_node,
+            prov,
+            extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+        )
         prov = _clear_callable_scope_locals_and_invalidate(
             prov,
             fn_node,

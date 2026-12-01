@@ -29,6 +29,7 @@ from pydoppelgangerhunt.fixer._df_cache import (
     _extract_unit_start_col,
     _get_or_parse_tree,
     _get_valid_unit_bounds,
+    analysis_session,
 )
 from pydoppelgangerhunt.fixer._df_span_index import _resolve_unit_ast_end_col
 from pydoppelgangerhunt.fixer._df_closures import (
@@ -534,176 +535,152 @@ def resolve_clone_generator_subroutine_outputs(
     Ensures necessity by analyzing downstream reads and enforces definite assignment
     before unit exit to prevent runtime UnboundLocalError at exhaustion.
     """
-    for u_chk, side_lbl in ((u1, "u1"), (u2, "u2")):
-        if any(k in u_chk for k in (*_START_LINE_KEYS, *_END_LINE_KEYS)):
-            if _get_valid_unit_bounds(u_chk) is None:
-                logger.debug(
-                    "Rejecting generator subroutine pair: invalid unit bounds on %s: %r",
-                    side_lbl,
-                    u_chk,
-                )
-                return (
-                    CloneOutputResolution(None, INVALID_UNIT_BOUNDS_REASON)
-                    if return_details
-                    else None
-                )
-
-    scope1, scope2, effective_strictness = _ensure_pair_scopes_closure_mode(
-        u1,
-        u2,
-        scope1,
-        scope2,
-        closure_strictness=closure_strictness,
-        non_suppressing_ctx_managers=non_suppressing_ctx_managers,
-        source_text1=source_text1,
-        source_text2=source_text2,
-        tree1=tree1,
-        tree2=tree2,
-        repo_root=repo_root,
-    )
-
-    def _reject_gen_pair(
-        reason: str, log_msg: str
-    ) -> Optional[CloneOutputResolution]:
-        logger.debug("Rejecting generator subroutine pair: %s", log_msg)
-        return CloneOutputResolution(None, reason) if return_details else None
-
-    for u_chk, s_chk, side_lbl in ((u1, scope1, "u1"), (u2, scope2, "u2")):
-        if _has_unordered_multiset_outputs(u_chk):
-            return _reject_gen_pair(
-                PairSkipReason.UNPAIRED_OUTPUTS,
-                "set-valued outputs lack positional ordering",
-            )
-        if s_chk.get("outputs_ambiguous"):
-            return _reject_gen_pair(
-                PairSkipReason.AMBIGUOUS_OUTPUTS,
-                "ambiguous scope outputs lack positional ordering",
-            )
-        for hazard_key, reason_str in _BLOCKING_SCOPE_HAZARDS:
-            if hazard_key in s_chk.get("control_flow_hazards", ()):
-                return _reject_gen_pair(
-                    reason_str, f"{reason_str} on {side_lbl}"
-                )
-
-    outs1 = _extract_effective_unit_outputs(u1, scope1)
-    outs2 = _extract_effective_unit_outputs(u2, scope2)
-    if _has_deleted_output_hazard(scope1, scope2, outs1, outs2):
-        return _reject_gen_pair(
-            DELETED_OUTPUT_HAZARD_REASON, DELETED_OUTPUT_HAZARD_REASON
-        )
-
-    u1_cond = set(scope1.get("conditional_outputs", [])) | set(
-        scope1.get("deleted_names", [])
-    )
-    u2_cond = set(scope2.get("conditional_outputs", [])) | set(
-        scope2.get("deleted_names", [])
-    )
-    u1_def = (
-        set(scope1.get("definite_stores", []))
-        | (set(scope1.get("inputs", [])) - u1_cond)
-        if "definite_stores" in scope1 or "inputs" in scope1
-        else set()
-    )
-    u2_def = (
-        set(scope2.get("definite_stores", []))
-        | (set(scope2.get("inputs", [])) - u2_cond)
-        if "definite_stores" in scope2 or "inputs" in scope2
-        else set()
-    )
-
-    cands1 = set(outs1)
-    cands2 = set(outs2)
-
-    targets = [
-        (u1, cands1, source_text1, tree1, source_digest1, scope1),
-        (u2, cands2, source_text2, tree2, source_digest2, scope2),
-    ]
-    target_srcs: List[Optional[str]] = []
-    target_trees: List[Optional[ast.AST]] = []
-    downstream_reads: List[Optional[Set[str]]] = []
-    for u_item, cands, s_text, tr, s_digest, sc in targets:
-        src = (
-            s_text
-            if s_text is not None
-            else _load_unit_file_text(u_item, repo_root=repo_root)
-        )
-        target_srcs.append(src)
-        eff_tr = tr if tr is not None else (
-            _get_or_parse_tree(src, source_digest=s_digest) if src is not None else None
-        )
-        target_trees.append(eff_tr)
-        if src is not None:
-            unit_inps = (
-                set(sc["inputs"])
-                if "inputs" in sc and sc["inputs"] is not None
-                else None
-            )
-            reads = collect_downstream_read_names(
-                src,
-                u_item,
-                candidates=cands,
-                tree=eff_tr,
-                closure_strictness=effective_strictness,
-                source_digest=s_digest,
-                unit_inputs=unit_inps,
-            )
-        else:
-            reads = None
-        downstream_reads.append(reads)
-
-    side1 = GeneratorCloneSideData(outs1, downstream_reads[0], u1_def)
-    side2 = GeneratorCloneSideData(outs2, downstream_reads[1], u2_def)
-    resolved = resolve_generator_subroutine_outputs(
-        side1, side2, allow_permuted_outputs=allow_permuted_outputs
-    )
-    if resolved is None:
-        return (
-            CloneOutputResolution(None, PairSkipReason.GENERATOR_OUTPUT_CONFLICT)
-            if return_details
-            else None
-        )
-
-    out1, out2 = resolved
-    try:
-        for side_idx, (u_item, needed_outs, s_text, eff_tr) in enumerate([
-            (u1, out1, target_srcs[0], target_trees[0]),
-            (u2, out2, target_srcs[1], target_trees[1]),
-        ]):
-            if needed_outs:
-                hazard_res = _validate_try_cleanup_hazard(
-                    u_item, needed_outs, s_text, eff_tr,
-                    side_idx=side_idx, context="generator subroutine pair",
-                )
-                if hazard_res is not None:
-                    return hazard_res if return_details else None
-                scope_node = _resolve_downstream_scope_node(s_text or "", u_item, eff_tr)
-                bounds = _get_valid_unit_bounds(u_item)
-                if scope_node is None or bounds is None:
+    with analysis_session():
+        for u_chk, side_lbl in ((u1, "u1"), (u2, "u2")):
+            if any(k in u_chk for k in (*_START_LINE_KEYS, *_END_LINE_KEYS)):
+                if _get_valid_unit_bounds(u_chk) is None:
+                    logger.debug(
+                        "Rejecting generator subroutine pair: invalid unit bounds on %s: %r",
+                        side_lbl,
+                        u_chk,
+                    )
                     return (
-                        CloneOutputResolution(
-                            None, PairSkipReason.GENERATOR_CLOSURE_CONFLICT
-                        )
+                        CloneOutputResolution(None, INVALID_UNIT_BOUNDS_REASON)
                         if return_details
                         else None
                     )
-                u_s, u_e = bounds
-                u_start_col = _extract_unit_start_col(u_item)
-                u_end_col = _extract_unit_end_col(u_item)
-                if u_end_col is None:
-                    u_end_col = _resolve_unit_ast_end_col(scope_node, u_item)
-                for c_pos, c_reads in _collect_scope_closures(scope_node, module_tree=eff_tr):
-                    _, is_intra, _ = _classify_closure_position(
-                        c_pos, u_s, u_e, u_start_col=u_start_col, u_end_col=u_end_col
+
+        scope1, scope2, effective_strictness = _ensure_pair_scopes_closure_mode(
+            u1,
+            u2,
+            scope1,
+            scope2,
+            closure_strictness=closure_strictness,
+            non_suppressing_ctx_managers=non_suppressing_ctx_managers,
+            source_text1=source_text1,
+            source_text2=source_text2,
+            tree1=tree1,
+            tree2=tree2,
+            repo_root=repo_root,
+        )
+
+        def _reject_gen_pair(
+            reason: str, log_msg: str
+        ) -> Optional[CloneOutputResolution]:
+            logger.debug("Rejecting generator subroutine pair: %s", log_msg)
+            return CloneOutputResolution(None, reason) if return_details else None
+
+        for u_chk, s_chk, side_lbl in ((u1, scope1, "u1"), (u2, scope2, "u2")):
+            if _has_unordered_multiset_outputs(u_chk):
+                return _reject_gen_pair(
+                    PairSkipReason.UNPAIRED_OUTPUTS,
+                    "set-valued outputs lack positional ordering",
+                )
+            if s_chk.get("outputs_ambiguous"):
+                return _reject_gen_pair(
+                    PairSkipReason.AMBIGUOUS_OUTPUTS,
+                    "ambiguous scope outputs lack positional ordering",
+                )
+            for hazard_key, reason_str in _BLOCKING_SCOPE_HAZARDS:
+                if hazard_key in s_chk.get("control_flow_hazards", ()):
+                    return _reject_gen_pair(
+                        reason_str, f"{reason_str} on {side_lbl}"
                     )
-                    if is_intra and bool(c_reads & set(needed_outs)):
-                        c_line, _ = _normalize_closure_position(c_pos)
-                        logger.debug(
-                            "Rejecting generator subroutine pair: intra-unit closure at line %d "
-                            "captures needed output(s) %r for unit %s",
-                            c_line,
-                            c_reads & set(needed_outs),
-                            side_idx + 1,
-                        )
+
+        outs1 = _extract_effective_unit_outputs(u1, scope1)
+        outs2 = _extract_effective_unit_outputs(u2, scope2)
+        if _has_deleted_output_hazard(scope1, scope2, outs1, outs2):
+            return _reject_gen_pair(
+                DELETED_OUTPUT_HAZARD_REASON, DELETED_OUTPUT_HAZARD_REASON
+            )
+
+        u1_cond = set(scope1.get("conditional_outputs", [])) | set(
+            scope1.get("deleted_names", [])
+        )
+        u2_cond = set(scope2.get("conditional_outputs", [])) | set(
+            scope2.get("deleted_names", [])
+        )
+        u1_def = (
+            set(scope1.get("definite_stores", []))
+            | (set(scope1.get("inputs", [])) - u1_cond)
+            if "definite_stores" in scope1 or "inputs" in scope1
+            else set()
+        )
+        u2_def = (
+            set(scope2.get("definite_stores", []))
+            | (set(scope2.get("inputs", [])) - u2_cond)
+            if "definite_stores" in scope2 or "inputs" in scope2
+            else set()
+        )
+
+        cands1 = set(outs1)
+        cands2 = set(outs2)
+
+        targets = [
+            (u1, cands1, source_text1, tree1, source_digest1, scope1),
+            (u2, cands2, source_text2, tree2, source_digest2, scope2),
+        ]
+        target_srcs: List[Optional[str]] = []
+        target_trees: List[Optional[ast.AST]] = []
+        downstream_reads: List[Optional[Set[str]]] = []
+        for u_item, cands, s_text, tr, s_digest, sc in targets:
+            src = (
+                s_text
+                if s_text is not None
+                else _load_unit_file_text(u_item, repo_root=repo_root)
+            )
+            target_srcs.append(src)
+            eff_tr = tr if tr is not None else (
+                _get_or_parse_tree(src, source_digest=s_digest) if src is not None else None
+            )
+            target_trees.append(eff_tr)
+            if src is not None or eff_tr is not None:
+                unit_inps = (
+                    set(sc["inputs"])
+                    if "inputs" in sc and sc["inputs"] is not None
+                    else None
+                )
+                reads = collect_downstream_read_names(
+                    src or "",
+                    u_item,
+                    candidates=cands,
+                    tree=eff_tr,
+                    closure_strictness=effective_strictness,
+                    source_digest=s_digest,
+                    unit_inputs=unit_inps,
+                )
+            else:
+                reads = None
+            downstream_reads.append(reads)
+
+        side1 = GeneratorCloneSideData(outs1, downstream_reads[0], u1_def)
+        side2 = GeneratorCloneSideData(outs2, downstream_reads[1], u2_def)
+        resolved = resolve_generator_subroutine_outputs(
+            side1, side2, allow_permuted_outputs=allow_permuted_outputs
+        )
+        if resolved is None:
+            return (
+                CloneOutputResolution(None, PairSkipReason.GENERATOR_OUTPUT_CONFLICT)
+                if return_details
+                else None
+            )
+
+        out1, out2 = resolved
+        try:
+            for side_idx, (u_item, needed_outs, s_text, eff_tr) in enumerate([
+                (u1, out1, target_srcs[0], target_trees[0]),
+                (u2, out2, target_srcs[1], target_trees[1]),
+            ]):
+                if needed_outs:
+                    hazard_res = _validate_try_cleanup_hazard(
+                        u_item, needed_outs, s_text, eff_tr,
+                        side_idx=side_idx, context="generator subroutine pair",
+                    )
+                    if hazard_res is not None:
+                        return hazard_res if return_details else None
+                    scope_node = _resolve_downstream_scope_node(s_text or "", u_item, eff_tr)
+                    bounds = _get_valid_unit_bounds(u_item)
+                    if scope_node is None or bounds is None:
                         return (
                             CloneOutputResolution(
                                 None, PairSkipReason.GENERATOR_CLOSURE_CONFLICT
@@ -711,14 +688,39 @@ def resolve_clone_generator_subroutine_outputs(
                             if return_details
                             else None
                         )
-    except RecursionError:
-        return (
-            CloneOutputResolution(None, PairSkipReason.PATHOLOGICAL_AST)
-            if return_details
-            else None
-        )
+                    u_s, u_e = bounds
+                    u_start_col = _extract_unit_start_col(u_item)
+                    u_end_col = _extract_unit_end_col(u_item)
+                    if u_end_col is None:
+                        u_end_col = _resolve_unit_ast_end_col(scope_node, u_item)
+                    for c_pos, c_reads in _collect_scope_closures(scope_node, module_tree=eff_tr):
+                        _, is_intra, _ = _classify_closure_position(
+                            c_pos, u_s, u_e, u_start_col=u_start_col, u_end_col=u_end_col
+                        )
+                        if is_intra and bool(c_reads & set(needed_outs)):
+                            c_line, _ = _normalize_closure_position(c_pos)
+                            logger.debug(
+                                "Rejecting generator subroutine pair: intra-unit closure at line %d "
+                                "captures needed output(s) %r for unit %s",
+                                c_line,
+                                c_reads & set(needed_outs),
+                                side_idx + 1,
+                            )
+                            return (
+                                CloneOutputResolution(
+                                    None, PairSkipReason.GENERATOR_CLOSURE_CONFLICT
+                                )
+                                if return_details
+                                else None
+                            )
+        except RecursionError:
+            return (
+                CloneOutputResolution(None, PairSkipReason.PATHOLOGICAL_AST)
+                if return_details
+                else None
+            )
 
-    return CloneOutputResolution(resolved, None) if return_details else resolved
+        return CloneOutputResolution(resolved, None) if return_details else resolved
 
 
 @overload
@@ -810,177 +812,178 @@ def resolve_clone_pair_outputs(
         (outputs1, outputs2) tuple of paired output names, or None if pairing
         fails or safety invariants are violated (or CloneOutputResolution if return_details=True).
     """
-    is_sub1 = is_subroutine_unit(u1, source_text=source_text1, tree=tree1)
-    is_sub2 = is_subroutine_unit(u2, source_text=source_text2, tree=tree2)
-    if is_sub1 != is_sub2:
-        logger.debug(
-            "Rejecting clone pair output resolution: mismatched subroutine kinds "
-            "(is_sub1=%s, is_sub2=%s)",
-            is_sub1,
-            is_sub2,
-        )
-        return (
-            CloneOutputResolution(None, PairSkipReason.MISMATCHED_SUBROUTINE_KINDS)
-            if return_details
-            else None
-        )
-    is_sub = is_sub1
+    with analysis_session():
+        is_sub1 = is_subroutine_unit(u1, source_text=source_text1, tree=tree1)
+        is_sub2 = is_subroutine_unit(u2, source_text=source_text2, tree=tree2)
+        if is_sub1 != is_sub2:
+            logger.debug(
+                "Rejecting clone pair output resolution: mismatched subroutine kinds "
+                "(is_sub1=%s, is_sub2=%s)",
+                is_sub1,
+                is_sub2,
+            )
+            return (
+                CloneOutputResolution(None, PairSkipReason.MISMATCHED_SUBROUTINE_KINDS)
+                if return_details
+                else None
+            )
+        is_sub = is_sub1
 
-    decl_out1 = resolve_unit_declared_outputs(u1)
-    decl_out2 = resolve_unit_declared_outputs(u2)
-    has_precomputed = isinstance(
-        decl_out1, (list, tuple, set, frozenset)
-    ) and isinstance(decl_out2, (list, tuple, set, frozenset))
-    strict_pairing = (is_sub or has_precomputed) if require_pairing is None else require_pairing
-    requires_u2_edit = is_sub if require_pairing is None else bool(require_pairing)
+        decl_out1 = resolve_unit_declared_outputs(u1)
+        decl_out2 = resolve_unit_declared_outputs(u2)
+        has_precomputed = isinstance(
+            decl_out1, (list, tuple, set, frozenset)
+        ) and isinstance(decl_out2, (list, tuple, set, frozenset))
+        strict_pairing = (is_sub or has_precomputed) if require_pairing is None else require_pairing
+        requires_u2_edit = is_sub if require_pairing is None else bool(require_pairing)
 
-    if any(_has_unordered_multiset_outputs(u) for u in (u1, u2)):
-        logger.debug(
-            "Rejecting clone pair output resolution: set-valued outputs "
-            "lack positional ordering"
-        )
-        return (
-            CloneOutputResolution(None, PairSkipReason.UNPAIRED_OUTPUTS)
-            if return_details
-            else None
-        )
+        if any(_has_unordered_multiset_outputs(u) for u in (u1, u2)):
+            logger.debug(
+                "Rejecting clone pair output resolution: set-valued outputs "
+                "lack positional ordering"
+            )
+            return (
+                CloneOutputResolution(None, PairSkipReason.UNPAIRED_OUTPUTS)
+                if return_details
+                else None
+            )
 
-    scope1, scope2, effective_strictness = _ensure_pair_scopes_closure_mode(
-        u1,
-        u2,
-        scope1,
-        scope2,
-        closure_strictness=closure_strictness,
-        non_suppressing_ctx_managers=non_suppressing_ctx_managers,
-        source_text1=source_text1,
-        source_text2=source_text2,
-        tree1=tree1,
-        tree2=tree2,
-        repo_root=repo_root,
-    )
-
-    if scope1.get("outputs_ambiguous") or scope2.get("outputs_ambiguous"):
-        logger.debug(
-            "Rejecting clone pair output resolution: ambiguous scope outputs "
-            "lack positional ordering"
-        )
-        return (
-            CloneOutputResolution(None, PairSkipReason.AMBIGUOUS_OUTPUTS)
-            if return_details
-            else None
-        )
-
-    has_yield = bool(scope1.get("has_yield") or scope2.get("has_yield"))
-    if is_sub and has_yield:
-        return resolve_clone_generator_subroutine_outputs(
-            u1=u1,
-            u2=u2,
-            scope1=scope1,
-            scope2=scope2,
+        scope1, scope2, effective_strictness = _ensure_pair_scopes_closure_mode(
+            u1,
+            u2,
+            scope1,
+            scope2,
+            closure_strictness=closure_strictness,
+            non_suppressing_ctx_managers=non_suppressing_ctx_managers,
             source_text1=source_text1,
             source_text2=source_text2,
             tree1=tree1,
             tree2=tree2,
             repo_root=repo_root,
-            source_digest1=source_digest1,
-            source_digest2=source_digest2,
-            closure_strictness=effective_strictness,
-            non_suppressing_ctx_managers=non_suppressing_ctx_managers,
-            allow_permuted_outputs=allow_permuted_outputs,
-            return_details=return_details,
         )
 
-    outs1 = _extract_effective_unit_outputs(u1, scope1)
-    outs2 = _extract_effective_unit_outputs(u2, scope2)
-    hazards1 = scope1.get("control_flow_hazards", ())
-    hazards2 = scope2.get("control_flow_hazards", ())
-    for hazard_key, reason_str in _BLOCKING_SCOPE_HAZARDS:
-        blocked = hazard_key in hazards1 or (
-            hazard_key in hazards2
-            and (
-                hazard_key != "unavailable_source_placeholder"
-                or not allows_u2_source_placeholder(
-                    is_subroutine=is_sub,
-                    requires_u2_edit=requires_u2_edit,
-                    source_text2=source_text2,
-                    u2=u2,
-                    repo_root=repo_root,
-                )
-            )
-        )
-        if blocked:
+        if scope1.get("outputs_ambiguous") or scope2.get("outputs_ambiguous"):
             logger.debug(
-                "Rejecting clone pair output resolution: %s", reason_str
+                "Rejecting clone pair output resolution: ambiguous scope outputs "
+                "lack positional ordering"
             )
             return (
-                CloneOutputResolution(None, reason_str)
+                CloneOutputResolution(None, PairSkipReason.AMBIGUOUS_OUTPUTS)
                 if return_details
                 else None
             )
-    if is_sub and _has_deleted_output_hazard(scope1, scope2, outs1, outs2):
-        logger.debug(
-            "Rejecting clone pair output resolution: %s",
-            DELETED_OUTPUT_HAZARD_REASON,
-        )
-        return (
-            CloneOutputResolution(None, DELETED_OUTPUT_HAZARD_REASON)
-            if return_details
-            else None
-        )
-    if not outs1 and not outs2:
-        res: Tuple[List[str], List[str]] = ([], [])
-        return CloneOutputResolution(res, None) if return_details else res
 
-    if is_sub:
-        for side_idx, (u_item, s_text, tr, s_digest, outs) in enumerate([
-            (u1, source_text1, tree1, source_digest1, outs1),
-            (u2, source_text2, tree2, source_digest2, outs2),
-        ]):
-            if not outs:
-                continue
-            eff_src = (
-                s_text
-                if s_text is not None
-                else _load_unit_file_text(u_item, repo_root=repo_root)
+        has_yield = bool(scope1.get("has_yield") or scope2.get("has_yield"))
+        if is_sub and has_yield:
+            return resolve_clone_generator_subroutine_outputs(
+                u1=u1,
+                u2=u2,
+                scope1=scope1,
+                scope2=scope2,
+                source_text1=source_text1,
+                source_text2=source_text2,
+                tree1=tree1,
+                tree2=tree2,
+                repo_root=repo_root,
+                source_digest1=source_digest1,
+                source_digest2=source_digest2,
+                closure_strictness=effective_strictness,
+                non_suppressing_ctx_managers=non_suppressing_ctx_managers,
+                allow_permuted_outputs=allow_permuted_outputs,
+                return_details=return_details,
             )
-            eff_tr = tr if tr is not None else (
-                _get_or_parse_tree(eff_src, source_digest=s_digest)
-                if eff_src is not None
+
+        outs1 = _extract_effective_unit_outputs(u1, scope1)
+        outs2 = _extract_effective_unit_outputs(u2, scope2)
+        hazards1 = scope1.get("control_flow_hazards", ())
+        hazards2 = scope2.get("control_flow_hazards", ())
+        for hazard_key, reason_str in _BLOCKING_SCOPE_HAZARDS:
+            blocked = hazard_key in hazards1 or (
+                hazard_key in hazards2
+                and (
+                    hazard_key != "unavailable_source_placeholder"
+                    or not allows_u2_source_placeholder(
+                        is_subroutine=is_sub,
+                        requires_u2_edit=requires_u2_edit,
+                        source_text2=source_text2,
+                        u2=u2,
+                        repo_root=repo_root,
+                    )
+                )
+            )
+            if blocked:
+                logger.debug(
+                    "Rejecting clone pair output resolution: %s", reason_str
+                )
+                return (
+                    CloneOutputResolution(None, reason_str)
+                    if return_details
+                    else None
+                )
+        if is_sub and _has_deleted_output_hazard(scope1, scope2, outs1, outs2):
+            logger.debug(
+                "Rejecting clone pair output resolution: %s",
+                DELETED_OUTPUT_HAZARD_REASON,
+            )
+            return (
+                CloneOutputResolution(None, DELETED_OUTPUT_HAZARD_REASON)
+                if return_details
                 else None
             )
-            hazard_res = _validate_try_cleanup_hazard(
-                u_item, outs, eff_src, eff_tr,
-                side_idx=side_idx, context="clone pair output resolution",
-            )
-            if hazard_res is not None:
-                return hazard_res if return_details else None
+        if not outs1 and not outs2:
+            res: Tuple[List[str], List[str]] = ([], [])
+            return CloneOutputResolution(res, None) if return_details else res
 
-    pairs = _pair_clone_outputs(
-        outs1, outs2, allow_permuted_outputs=allow_permuted_outputs
-    )
-    if len(pairs) == len(outs1) == len(outs2):
-        paired_res = ([p[0] for p in pairs], [p[1] for p in pairs])
-        return CloneOutputResolution(paired_res, None) if return_details else paired_res
+        if is_sub:
+            for side_idx, (u_item, s_text, tr, s_digest, outs) in enumerate([
+                (u1, source_text1, tree1, source_digest1, outs1),
+                (u2, source_text2, tree2, source_digest2, outs2),
+            ]):
+                if not outs:
+                    continue
+                eff_src = (
+                    s_text
+                    if s_text is not None
+                    else _load_unit_file_text(u_item, repo_root=repo_root)
+                )
+                eff_tr = tr if tr is not None else (
+                    _get_or_parse_tree(eff_src, source_digest=s_digest)
+                    if eff_src is not None
+                    else None
+                )
+                hazard_res = _validate_try_cleanup_hazard(
+                    u_item, outs, eff_src, eff_tr,
+                    side_idx=side_idx, context="clone pair output resolution",
+                )
+                if hazard_res is not None:
+                    return hazard_res if return_details else None
 
-    if not strict_pairing:
-        unpaired_res = (outs1, outs2)
-        return CloneOutputResolution(unpaired_res, None) if return_details else unpaired_res
+        pairs = _pair_clone_outputs(
+            outs1, outs2, allow_permuted_outputs=allow_permuted_outputs
+        )
+        if len(pairs) == len(outs1) == len(outs2):
+            paired_res = ([p[0] for p in pairs], [p[1] for p in pairs])
+            return CloneOutputResolution(paired_res, None) if return_details else paired_res
 
-    if len(outs1) != len(outs2):
-        skip_reason = PairSkipReason.OUTPUT_ARITY_MISMATCH
-    elif not allow_permuted_outputs and any(
-        outs1.index(n) != outs2.index(n) for n in (set(outs1) & set(outs2))
-    ):
-        skip_reason = PairSkipReason.PERMUTED_OUTPUTS
-    else:
-        skip_reason = PairSkipReason.UNPAIRED_OUTPUTS
+        if not strict_pairing:
+            unpaired_res = (outs1, outs2)
+            return CloneOutputResolution(unpaired_res, None) if return_details else unpaired_res
 
-    logger.debug(
-        "Rejecting clone pair output resolution: outputs could not be paired "
-        "(outs1=%s, outs2=%s, pairs=%s, reason=%s)",
-        outs1,
-        outs2,
-        pairs,
-        skip_reason,
-    )
-    return CloneOutputResolution(None, skip_reason) if return_details else None
+        if len(outs1) != len(outs2):
+            skip_reason = PairSkipReason.OUTPUT_ARITY_MISMATCH
+        elif not allow_permuted_outputs and any(
+            outs1.index(n) != outs2.index(n) for n in (set(outs1) & set(outs2))
+        ):
+            skip_reason = PairSkipReason.PERMUTED_OUTPUTS
+        else:
+            skip_reason = PairSkipReason.UNPAIRED_OUTPUTS
+
+        logger.debug(
+            "Rejecting clone pair output resolution: outputs could not be paired "
+            "(outs1=%s, outs2=%s, pairs=%s, reason=%s)",
+            outs1,
+            outs2,
+            pairs,
+            skip_reason,
+        )
+        return CloneOutputResolution(None, skip_reason) if return_details else None

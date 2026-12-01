@@ -790,16 +790,36 @@ def test_stop_shingle_filtering_and_candidate_pruning(tmp_path: Path) -> None:
     )
     assert len(clones_filtered) == 0
 
-    # Test with custom stop-shingles
+    # Test with custom stop-shingles on a genuine clone pair: non-matching preserves, matching suppresses
+    dup_pkg = tmp_path / "stop_dup_pkg"
+    dup_pkg.mkdir()
+    dup_src = (
+        "def compute_total(items, scale):\n"
+        "    total = 0\n"
+        "    for item in items:\n"
+        "        total += item * scale\n"
+        "    return total\n"
+    )
+    (dup_pkg / "d1.py").write_text(dup_src, encoding="utf-8")
+    (dup_pkg / "d2.py").write_text(dup_src, encoding="utf-8")
     custom_stop = {("Custom", "Token", "Shingle")}
     clones_custom = scan_target(
-        str(pkg),
+        str(dup_pkg),
         min_lines=3,
         min_tokens=10,
         threshold=0.80,
         stop_shingles=custom_stop,
     )
-    assert isinstance(clones_custom, list)
+    assert len(clones_custom) >= 1
+    matching_stops = set(clones_custom[0][1]["shingles"])
+    clones_suppressed_custom = scan_target(
+        str(dup_pkg),
+        min_lines=3,
+        min_tokens=10,
+        threshold=0.80,
+        stop_shingles=matching_stops,
+    )
+    assert len(clones_suppressed_custom) == 0
 
 
 def test_matcher_similarity_and_subclones(tmp_path: Path) -> None:
@@ -1014,7 +1034,7 @@ def test_matcher_defensive_bounds_and_raw_set_baseline(tmp_path: Path) -> None:
     assert res_prune.pruned_count == 0
 
 
-def test_batch_59_scan_target_repo_root_and_diff_hunk_prefixes(tmp_path: Path) -> None:
+def test_scan_target_repo_root_and_diff_hunk_prefixes(tmp_path: Path) -> None:
     """Test scan_target repo_root propagation, auto-derivation, and parse_git_diff_hunks multi-prefix parsing."""
     from pydoppelgangerhunt.git_diff import parse_git_diff_hunks
 
@@ -1202,27 +1222,20 @@ def test_corpus_sensitivity_stop_shingle_pruning_on_differential_runs(tmp_path: 
     )
     assert len(clones_pruned) == 0
 
-def test_batch_82_matcher_sloc_and_priority_score_bounds() -> None:
-    """Verifies that compute_priority_score and SLOC sorting handle inverted or synthetic line bounds defensively."""
-    from pydoppelgangerhunt.matcher import compute_priority_score  # pylint: disable=import-outside-toplevel
+def test_matcher_sloc_and_priority_score_bounds() -> None:
+    """Verifies that compute_priority_score and _unit_sloc handle inverted or synthetic bounds defensively."""
+    from pydoppelgangerhunt.matcher import (  # pylint: disable=import-outside-toplevel
+        _unit_sloc,
+        compute_priority_score,
+    )
 
     u1 = {"start": 20, "end": 10, "complexity": -5, "token_count": 50, "name": "bad1", "file": "f1.py"}
     u2 = {"start": 30, "end": 15, "complexity": 0, "token_count": 50, "name": "bad2", "file": "f2.py"}
     score = compute_priority_score(0.9, u1, u2)
     assert score == 0.0
-
-    clone_pairs: List[Tuple[float, Dict[str, Any], Dict[str, Any]]] = [
-        (0.9, u1, u2),
-        (0.8, {"start": 1, "end": 5}, {"start": 1, "end": 5}),
-    ]
-    clone_pairs.sort(
-        key=lambda x: (
-            max(0, int(x[1].get("end") or int(x[1].get("start") or 1)) - int(x[1].get("start") or 1) + 1)
-            + max(0, int(x[2].get("end") or int(x[2].get("start") or 1)) - int(x[2].get("start") or 1) + 1)
-        ),
-        reverse=True,
-    )
-    assert len(clone_pairs) == 2
+    assert _unit_sloc(u1) == 1
+    assert _unit_sloc({"start": 1, "end": 5}) == 5
+    assert _unit_sloc({"start": 1, "end": 10}) > _unit_sloc(u1)
 
 
 def test_compute_priority_score_malformed_string_coordinates() -> None:
@@ -2383,3 +2396,269 @@ def test_scan_target_detects_disjoint_same_line_comprehensions(tmp_path: Path) -
         threshold=0.90,
     )
     assert len(clones) >= 1
+
+
+def test_merge_adjacent_clones_scope_isolation_overlap_guard_and_dedup() -> None:
+    """Verifies adjacent merging isolates nested owners, blocks self-overlap, and deduplicates overlap."""
+    from unittest import mock  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.matcher import merge_adjacent_clones  # pylint: disable=import-outside-toplevel
+
+    # 1. Distinct nested closures under same outer function must not merge
+    p_inner_a = (
+        1.0,
+        {"file": "a.py", "name": "outer:inner_a:stmts_1-4", "start": 1, "end": 4, "shingles": {"s1"}},
+        {"file": "b.py", "name": "outer:inner_a:stmts_1-4", "start": 1, "end": 4, "shingles": {"s1"}},
+    )
+    p_inner_b = (
+        1.0,
+        {"file": "a.py", "name": "outer:inner_b:stmts_5-8", "start": 5, "end": 8, "shingles": {"s2"}},
+        {"file": "b.py", "name": "outer:inner_b:stmts_5-8", "start": 5, "end": 8, "shingles": {"s2"}},
+    )
+    assert len(merge_adjacent_clones([p_inner_a, p_inner_b], line_tolerance=2)) == 2
+
+    # 2. Standalone complex_expr units must not merge across expr: lines
+    e1 = (
+        1.0,
+        {"file": "a.py", "name": "expr:10", "kind": "complex_expr", "start": 10, "end": 10, "shingles": {"e1"}},
+        {"file": "b.py", "name": "expr:10", "kind": "complex_expr", "start": 10, "end": 10, "shingles": {"e1"}},
+    )
+    e2 = (
+        1.0,
+        {"file": "a.py", "name": "expr:11", "kind": "complex_expr", "start": 11, "end": 11, "shingles": {"e2"}},
+        {"file": "b.py", "name": "expr:11", "kind": "complex_expr", "start": 11, "end": 11, "shingles": {"e2"}},
+    )
+    assert len(merge_adjacent_clones([e1, e2], line_tolerance=2)) == 2
+
+    # 3. Same-file merge that would cause u1 and u2 to overlap must be rejected
+    sf1 = (
+        1.0,
+        {"file": "same.py", "name": "fn:stmts_1-5", "start": 1, "end": 5, "shingles": {"a"}},
+        {"file": "same.py", "name": "fn:stmts_6-10", "start": 6, "end": 10, "shingles": {"a"}},
+    )
+    sf2 = (
+        1.0,
+        {"file": "same.py", "name": "fn:stmts_4-8", "start": 4, "end": 8, "shingles": {"b"}},
+        {"file": "same.py", "name": "fn:stmts_9-13", "start": 9, "end": 13, "shingles": {"b"}},
+    )
+    res_sf = merge_adjacent_clones([sf1, sf2], line_tolerance=2)
+    assert len(res_sf) == 2
+
+    # 4. Overlapping windows deduplicate suffix-prefix tokens, calls, and token vectors
+    ov_a = (
+        1.0,
+        {
+            "file": "a.py",
+            "name": "f:stmts_1-3",
+            "start": 1,
+            "end": 3,
+            "tokens": ["A", "B", "C"],
+            "calls": ["c1", "c2"],
+            "vector": {"A": 1, "B": 1, "C": 1},
+            "shingles": {("A", "B", "C")},
+        },
+        {
+            "file": "b.py",
+            "name": "g:stmts_1-3",
+            "start": 1,
+            "end": 3,
+            "tokens": ["A", "B", "C"],
+            "calls": ["c1", "c2"],
+            "vector": {"A": 1, "B": 1, "C": 1},
+            "shingles": {("A", "B", "C")},
+        },
+    )
+    ov_b = (
+        1.0,
+        {
+            "file": "a.py",
+            "name": "f:stmts_2-4",
+            "start": 2,
+            "end": 4,
+            "tokens": ["B", "C", "D"],
+            "calls": ["c2", "c3"],
+            "vector": {"B": 1, "C": 1, "D": 1},
+            "shingles": {("B", "C", "D")},
+        },
+        {
+            "file": "b.py",
+            "name": "g:stmts_2-4",
+            "start": 2,
+            "end": 4,
+            "tokens": ["B", "C", "D"],
+            "calls": ["c2", "c3"],
+            "vector": {"B": 1, "C": 1, "D": 1},
+            "shingles": {("B", "C", "D")},
+        },
+    )
+    merged_ov = merge_adjacent_clones([ov_a, ov_b], line_tolerance=2)
+    assert len(merged_ov) == 1
+    assert merged_ov[0][1]["tokens"] == ["A", "B", "C", "D"]
+    assert merged_ov[0][1]["calls"] == ["c1", "c2", "c3"]
+    assert merged_ov[0][1]["vector"] == {"A": 1, "B": 1, "C": 1, "D": 1}
+
+    # 5. Unmerged pairs do not invoke compute_pair_similarity
+    with mock.patch("pydoppelgangerhunt.matcher.compute_pair_similarity") as mock_sim:
+        out_unmerged = merge_adjacent_clones([p_inner_a], line_tolerance=2)
+        assert len(out_unmerged) == 1
+        assert out_unmerged[0][0] == 1.0
+        mock_sim.assert_not_called()
+
+
+def test_calibration_mismatch_bool_df_same_file_overlap_and_exemption_prefix(
+    tmp_path: Path,
+) -> None:
+    """Verifies calibration min_corpus_size derivation, bool df rejection, partial overlap, and exemptions."""
+    from pydoppelgangerhunt.matcher import (  # pylint: disable=import-outside-toplevel
+        _collect_candidate_pairs_from_index,
+        _compute_scan_idf_weights,
+        _find_calibration_mode_mismatch,
+        _score_and_filter_candidate_pairs,
+    )
+
+    # 1. Calibration min_corpus_size derives default from calibration's own filter_stop_shingles
+    calib_no_stops = {"filter_stop_shingles": False, "min_corpus_size": None}
+    assert (
+        _find_calibration_mode_mismatch(
+            calib_no_stops,
+            filter_stop_shingles=True,
+            min_corpus_size=30,
+            max_index_frequency=0.25,
+            bag_of_tokens=False,
+            call_sequences=False,
+            audit_tests=False,
+            include_notebooks=False,
+            clean_active_ex=[],
+        )
+        is None
+    )
+    assert (
+        _find_calibration_mode_mismatch(
+            calib_no_stops,
+            filter_stop_shingles=True,
+            min_corpus_size=4,
+            max_index_frequency=0.25,
+            bag_of_tokens=False,
+            call_sequences=False,
+            audit_tests=False,
+            include_notebooks=False,
+            clean_active_ex=[],
+        )
+        is not None
+    )
+
+    # 2. Boolean calibration df values must be ignored instead of treated as df=1
+    sh = ("Assign", "Name", "Constant")
+    u_a = {"file": "a.py", "name": "f1", "start": 1, "end": 5, "shingles": {sh}, "token_count": 10}
+    u_b = {"file": "b.py", "name": "f2", "start": 1, "end": 5, "shingles": {sh}, "token_count": 10}
+    calib_bool = {"total_units": 10, "shingle_frequencies": {sh: True}}
+    calib_none = {"total_units": 10, "shingle_frequencies": {}}
+    w_bool = _compute_scan_idf_weights(
+        [u_a, u_b], {(0, 1)}, None, calib_bool, set(), call_sequences=False, bag_of_tokens=False
+    )
+    w_none = _compute_scan_idf_weights(
+        [u_a, u_b], {(0, 1)}, None, calib_none, set(), call_sequences=False, bag_of_tokens=False
+    )
+    assert w_bool == w_none
+    pairs = _collect_candidate_pairs_from_index(
+        [u_a, u_b],
+        {sh: [0, 1]},
+        None,
+        {"total_units": 1, "shingle_frequencies": {sh: True}},
+        max_index_frequency=0.25,
+        min_corpus_size=1,
+        filter_stop_shingles=False,
+        effective_novel_budget=100,
+    )
+    assert (0, 1) in pairs
+
+    # 3. Same-file partial overlap between outer sliding window and nested def is suppressed
+    outer_win = {
+        "file": "mod.py",
+        "name": "outer:stmts_1-8",
+        "start": 2,
+        "end": 10,
+        "shingles": {("A", "B", "C")},
+        "token_count": 10,
+    }
+    nested_def = {
+        "file": "mod.py",
+        "name": "inner",
+        "start": 6,
+        "end": 14,
+        "shingles": {("A", "B", "C")},
+        "token_count": 10,
+    }
+    filtered = _score_and_filter_candidate_pairs(
+        [outer_win, nested_def],
+        {(0, 1)},
+        target_dir=tmp_path,
+        effective_repo_root=tmp_path,
+        exemptions=None,
+        audit_tests=False,
+        call_sequences=False,
+        bag_of_tokens=False,
+        tfidf=False,
+        gapped_tolerance=False,
+        idf_weights={},
+        threshold=0.5,
+    )
+    assert filtered == []
+
+    # 4. Hardcoded 'src/' prefix stripping does not conflate src/mod.py with mod.py exemptions
+    class _CustomPathLike:
+        def __init__(self, real_path: Path) -> None:
+            self._real_path = real_path
+
+        def __fspath__(self) -> str:
+            return str(self._real_path)
+
+        def __str__(self) -> str:
+            return "<display-only-path>"
+
+    u_src = {
+        "file": "src/a.py",
+        "name": "f1",
+        "start": 1,
+        "end": 5,
+        "shingles": {("A", "B", "C")},
+        "token_count": 10,
+    }
+    u_other = {
+        "file": "other.py",
+        "name": "f2",
+        "start": 1,
+        "end": 5,
+        "shingles": {("A", "B", "C")},
+        "token_count": 10,
+    }
+    kept_non_exempt = _score_and_filter_candidate_pairs(
+        [u_src, u_other],
+        {(0, 1)},
+        target_dir=_CustomPathLike(tmp_path),
+        effective_repo_root=tmp_path,
+        exemptions=[("a.py:f1", "other.py:f2")],
+        audit_tests=False,
+        call_sequences=False,
+        bag_of_tokens=False,
+        tfidf=False,
+        gapped_tolerance=False,
+        idf_weights={},
+        threshold=0.5,
+    )
+    # Basename-only exemptions still apply; directory-qualified exemption for unrelated root must not match src/a.py
+    assert kept_non_exempt == []
+    kept_dir_mismatch = _score_and_filter_candidate_pairs(
+        [u_src, u_other],
+        {(0, 1)},
+        target_dir=_CustomPathLike(tmp_path),
+        effective_repo_root=tmp_path,
+        exemptions=[("pkg/a.py:f1", "other.py:f2")],
+        audit_tests=False,
+        call_sequences=False,
+        bag_of_tokens=False,
+        tfidf=False,
+        gapped_tolerance=False,
+        idf_weights={},
+        threshold=0.5,
+    )
+    assert len(kept_dir_mismatch) == 1

@@ -4726,14 +4726,14 @@ def test_direct_setattr_closure_carrier_propagation(
         pytest.param(
             "",
             "",
-            "            len(self.callbacks, lambda: total)\n",
+            "            len(self.callbacks)\n            _ = lambda: total\n",
             False,
             id="control_unshadowed_builtin_len_direct_attr_call_stays_clean",
         ),
         pytest.param(
             "",
             "",
-            "            alias = self.callbacks\n            len(alias, lambda: total)\n",
+            "            alias = self.callbacks\n            len(alias)\n            _ = lambda: total\n",
             False,
             id="control_unshadowed_builtin_len_aliased_attr_call_stays_clean",
         ),
@@ -4786,3 +4786,438 @@ def test_enclosing_shadowed_readonly_builtin_taints_receiver_attribute_mutation(
         tree=ast.parse(src),
     )
     assert ("severed_closure_cell" in sc["control_flow_hazards"]) is expect_severed, sc
+
+
+@pytest.mark.parametrize(
+    ("src", "start_marker", "end_marker", "expect_severed"),
+    [
+        pytest.param(
+            (
+                "def outer(items):\n"
+                "    scale = 1\n"
+                "    box = []\n"
+                "    class C:\n"
+                "        cb = lambda: scale\n"
+                "        box.append(cb)\n"
+                "    for x in items:\n"
+                "        scale = x\n"
+                "        res = box[0]()\n"
+                "    return res\n"
+            ),
+            "for x in items:",
+            "res = box[0]()",
+            True,
+            id="class_body_closure_stored_in_outer_container_taints_loop",
+        ),
+        pytest.param(
+            (
+                "def outer(items):\n"
+                "    scale = 1\n"
+                "    other = 2\n"
+                "    box = []\n"
+                "    class C:\n"
+                "        cb = lambda: other\n"
+                "        box.append(cb)\n"
+                "    for x in items:\n"
+                "        scale = x\n"
+                "        res = scale + 1\n"
+                "    return res\n"
+            ),
+            "for x in items:",
+            "res = scale + 1",
+            False,
+            id="control_class_body_closure_capturing_unrelated_var_stays_clean",
+        ),
+        pytest.param(
+            (
+                "def outer(hook):\n"
+                "    count = 0\n"
+                "    def unit_host():\n"
+                "        nonlocal count\n"
+                "        class Helper:\n"
+                "            d = hook\n"
+                "            def m(self):\n"
+                "                nonlocal count\n"
+                "                count += 1\n"
+                "        count = count + 1\n"
+                "    return unit_host\n"
+            ),
+            "class Helper:",
+            "count = count + 1",
+            True,
+            id="intra_unit_classdef_descriptor_set_name_escape_rejected",
+        ),
+        pytest.param(
+            (
+                "exported_fn = None\n"
+                "def outer():\n"
+                "    count = 0\n"
+                "    def unit_host():\n"
+                "        nonlocal count\n"
+                "        class Helper:\n"
+                "            global exported_fn\n"
+                "            def exported_fn():\n"
+                "                nonlocal count\n"
+                "                count += 1\n"
+                "        count = count + 1\n"
+                "    return unit_host\n"
+            ),
+            "class Helper:",
+            "count = count + 1",
+            True,
+            id="intra_unit_classdef_global_def_escape_rejected",
+        ),
+        pytest.param(
+            (
+                "def outer(items):\n"
+                "    acc = 0\n"
+                "    def bump():\n"
+                "        nonlocal acc\n"
+                "        acc += 1\n"
+                "    def mid():\n"
+                "        class Box:\n"
+                "            def work(self):\n"
+                "                for x in items:\n"
+                "                    self.cb()\n"
+                "                    y = acc + x\n"
+                "                return y\n"
+                "        inst = Box()\n"
+                "        inst.cb = bump\n"
+                "        return inst\n"
+                "    return mid()\n"
+            ),
+            "for x in items:",
+            "y = acc + x",
+            True,
+            id="cross_level_same_scope_ctor_instance_attr_closure_propagates_to_method",
+        ),
+        pytest.param(
+            (
+                "def outer(items):\n"
+                "    acc = 0\n"
+                "    def bump():\n"
+                "        nonlocal acc\n"
+                "        acc += 1\n"
+                "    def mid():\n"
+                "        class Box:\n"
+                "            def work(self):\n"
+                "                for x in items:\n"
+                "                    self.cb()\n"
+                "                    y = acc + x\n"
+                "                return y\n"
+                "        return Box\n"
+                "    BoxCls = mid()\n"
+                "    inst = BoxCls()\n"
+                "    inst.cb = bump\n"
+                "    return inst\n"
+            ),
+            "for x in items:",
+            "y = acc + x",
+            True,
+            id="cross_level_factory_returned_ctor_instance_attr_closure_propagates",
+        ),
+        pytest.param(
+            (
+                "def outer(items):\n"
+                "    acc = 0\n"
+                "    def bump():\n"
+                "        nonlocal acc\n"
+                "        acc += 1\n"
+                "    class Box:\n"
+                "        def work(self):\n"
+                "            for x in items:\n"
+                "                self.cb()\n"
+                "                y = acc + x\n"
+                "            return y\n"
+                "    Box.cb = bump\n"
+                "    return Box\n"
+            ),
+            "for x in items:",
+            "y = acc + x",
+            True,
+            id="class_attr_assigned_closure_propagates_to_instance_method",
+        ),
+        pytest.param(
+            (
+                "def outer(items):\n"
+                "    acc = 0\n"
+                "    def bump():\n"
+                "        nonlocal acc\n"
+                "        acc += 1\n"
+                "    class Outer:\n"
+                "        class Inner:\n"
+                "            def work(self):\n"
+                "                for x in items:\n"
+                "                    self.bump()\n"
+                "                    y = acc + x\n"
+                "                return y\n"
+                "    inst = Outer.Inner()\n"
+                "    inst.bump = bump\n"
+                "    return inst\n"
+            ),
+            "for x in items:",
+            "y = acc + x",
+            True,
+            id="nested_class_qualified_ctor_attr_closure_propagates",
+        ),
+        pytest.param(
+            (
+                "def outer(items):\n"
+                "    acc = 0\n"
+                "    def bump():\n"
+                "        nonlocal acc\n"
+                "        acc += 1\n"
+                "    def mid1(cb1):\n"
+                "        def mid2(cb2):\n"
+                "            def work(cb3):\n"
+                "                for x in items:\n"
+                "                    cb3()\n"
+                "                    y = acc + x\n"
+                "                return y\n"
+                "            return work(cb2)\n"
+                "        return mid2(cb1)\n"
+                "    return mid1(bump)\n"
+            ),
+            "for x in items:",
+            "y = acc + x",
+            True,
+            id="four_level_forwarded_closure_argument_propagates_in_ascending_order",
+        ),
+        pytest.param(
+            (
+                "def outer(items):\n"
+                "    acc = 0\n"
+                "    def bump():\n"
+                "        nonlocal acc\n"
+                "        acc += 1\n"
+                "    class Box:\n"
+                "        def work(self, cb):\n"
+                "            for x in items:\n"
+                "                cb()\n"
+                "                y = acc + x\n"
+                "            return y\n"
+                "    inst = Box()\n"
+                "    Box.work(inst, bump)\n"
+                "    return inst\n"
+            ),
+            "for x in items:",
+            "y = acc + x",
+            True,
+            id="unbound_method_call_forwards_closure_argument",
+        ),
+        pytest.param(
+            (
+                "def outer(items):\n"
+                "    acc = 0\n"
+                "    def bump():\n"
+                "        nonlocal acc\n"
+                "        acc += 1\n"
+                "    def work(cb):\n"
+                "        for x in items:\n"
+                "            cb()\n"
+                "            y = acc + x\n"
+                "        return y\n"
+                "    fns = [work]\n"
+                "    return fns[0](bump)\n"
+            ),
+            "for x in items:",
+            "y = acc + x",
+            True,
+            id="container_indexed_callee_forwards_closure_argument",
+        ),
+        pytest.param(
+            (
+                "def outer(items):\n"
+                "    acc = 0\n"
+                "    def bump():\n"
+                "        nonlocal acc\n"
+                "        acc += 1\n"
+                "    class Box:\n"
+                "        def work(self, cb):\n"
+                "            for x in items:\n"
+                "                cb()\n"
+                "                y = acc + x\n"
+                "            return y\n"
+                "    inst = Box()\n"
+                "    fn = inst.work\n"
+                "    return fn(bump)\n"
+            ),
+            "for x in items:",
+            "y = acc + x",
+            True,
+            id="bound_method_alias_forwards_closure_argument",
+        ),
+        pytest.param(
+            (
+                "def outer(items):\n"
+                "    acc = 0\n"
+                "    def bump():\n"
+                "        nonlocal acc\n"
+                "        acc += 1\n"
+                "    def work(cb, depth):\n"
+                "        if depth == 0:\n"
+                "            return work(bump, 1)\n"
+                "        for x in items:\n"
+                "            cb()\n"
+                "            y = acc + x\n"
+                "        return y\n"
+                "    return work(lambda: None, 0)\n"
+            ),
+            "for x in items:",
+            "y = acc + x",
+            True,
+            id="recursive_self_call_forwards_closure_argument",
+        ),
+        pytest.param(
+            (
+                "def outer(items, add_hook):\n"
+                "    acc = 0\n"
+                "    @add_hook\n"
+                "    class Box:\n"
+                "        def _secret_hook(self):\n"
+                "            nonlocal acc\n"
+                "            acc += 1\n"
+                "        def work(self):\n"
+                "            for x in items:\n"
+                "                self.trigger()\n"
+                "                y = acc + x\n"
+                "            return y\n"
+                "    return Box\n"
+            ),
+            "for x in items:",
+            "y = acc + x",
+            True,
+            id="decorated_class_bails_out_conservatively_for_sibling_methods",
+        ),
+        pytest.param(
+            (
+                "def outer(items, register):\n"
+                "    acc = 0\n"
+                "    class Box:\n"
+                "        def __init__(self):\n"
+                "            self.cbs = []\n"
+                "        def setup(self):\n"
+                "            (a, _), _ = (self.cbs, 0), 0\n"
+                "            register([a], lambda: acc)\n"
+                "        def work(self):\n"
+                "            nonlocal acc\n"
+                "            for x in items:\n"
+                "                acc = x + 1\n"
+                "                y = self.cbs[0]()\n"
+                "            return y\n"
+                "    return Box\n"
+            ),
+            "for x in items:",
+            "y = self.cbs[0]()",
+            True,
+            id="nested_unpacking_alias_and_compound_call_arg_taint_receiver_attr",
+        ),
+        pytest.param(
+            (
+                "def outer(items, register):\n"
+                "    acc = 0\n"
+                "    class Box:\n"
+                "        def __init__(self):\n"
+                "            self.cbs = []\n"
+                "        def setup(self):\n"
+                "            register([self.cbs], lambda: acc)\n"
+                "        def work(self):\n"
+                "            nonlocal acc\n"
+                "            for x in items:\n"
+                "                acc = x + 1\n"
+                "                y = self.cbs[0]()\n"
+                "            return y\n"
+                "    return Box\n"
+            ),
+            "for x in items:",
+            "y = self.cbs[0]()",
+            True,
+            id="direct_receiver_attr_in_compound_call_arg_taints_receiver_attr",
+        ),
+        pytest.param(
+            (
+                "def outer(items):\n"
+                "    acc = 0\n"
+                "    class Box:\n"
+                "        _ = (trigger := lambda self: acc)\n"
+                "        def work(self):\n"
+                "            nonlocal acc\n"
+                "            for x in items:\n"
+                "                acc = x + 1\n"
+                "                y = self.trigger()\n"
+                "            return y\n"
+                "    return Box\n"
+            ),
+            "for x in items:",
+            "y = self.trigger()",
+            True,
+            id="class_body_walrus_assigned_closure_propagates_to_method_receiver",
+        ),
+        pytest.param(
+            (
+                "def outer(items):\n"
+                "    acc = 0\n"
+                "    def bump():\n"
+                "        nonlocal acc\n"
+                "        acc += 1\n"
+                "    class Box:\n"
+                "        def work(self):\n"
+                "            class Inner:\n"
+                "                self = 123\n"
+                "                cb = lambda: self.bump()\n"
+                "            for x in items:\n"
+                "                Inner.cb()\n"
+                "                y = acc + x\n"
+                "            return y\n"
+                "    inst = Box()\n"
+                "    inst.bump = bump\n"
+                "    return inst\n"
+            ),
+            "for x in items:",
+            "y = acc + x",
+            True,
+            id="nested_class_binding_receiver_name_retains_method_receiver_in_lambda",
+        ),
+    ],
+)
+def test_receiver_carrier_and_cross_level_closure_propagation_invariants(
+    src: str,
+    start_marker: str,
+    end_marker: str,
+    expect_severed: bool,
+) -> None:
+    """Verifies class carriers, cross-level receivers, call forwarding, aliases, and nested ClassDef rules."""
+    compile(src, "<closure_carrier_case>", "exec")
+    lines = src.splitlines()
+    u_start = next(i for i, ln in enumerate(lines, start=1) if start_marker in ln)
+    u_end = next(
+        i for i, ln in enumerate(lines[u_start - 1 :], start=u_start) if end_marker in ln
+    )
+    clear_dataflow_cache()
+    sc = inspect_single_unit_scope(
+        {
+            "name": "closure_carrier_case",
+            "kind": "compound_block",
+            "start": u_start,
+            "end": u_end,
+            "source_text": src,
+            "closure_strictness": "pedantic",
+        },
+        tree=ast.parse(src),
+    )
+    assert ("severed_closure_cell" in sc["control_flow_hazards"]) is expect_severed, sc
+
+
+def test_staticmethod_decorator_respects_stacked_decorators_and_shadowing() -> None:
+    """Verifies _has_staticmethod_decorator rejects stacked decorators and shadowed staticmethod."""
+    from pydoppelgangerhunt.fixer._df_cell_receivers import _has_staticmethod_decorator
+
+    mod_plain = ast.parse("class C:\n    @staticmethod\n    def f(x):\n        return x\n")
+    mod_stacked = ast.parse(
+        "class C:\n    @wrap\n    @staticmethod\n    def f(x):\n        return x\n"
+    )
+    fn_plain = mod_plain.body[0].body[0]  # type: ignore[attr-defined]
+    fn_stacked = mod_stacked.body[0].body[0]  # type: ignore[attr-defined]
+    assert _has_staticmethod_decorator(fn_plain) is True
+    assert _has_staticmethod_decorator(fn_plain, shadowed_builtins=frozenset({"staticmethod"})) is False
+    assert _has_staticmethod_decorator(fn_stacked) is False

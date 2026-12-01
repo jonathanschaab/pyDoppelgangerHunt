@@ -55,6 +55,7 @@ from pydoppelgangerhunt.fixer.source import (
     dedent_source_text,
     detect_line_ending,
     extract_unit_comments_and_pragmas,
+    is_subroutine_unit,
     is_valid_unit_coordinates,
     lines_end_with_unconditional_return,
     parse_unit_coord,
@@ -62,6 +63,7 @@ from pydoppelgangerhunt.fixer.source import (
     split_source_lines,
 )
 from pydoppelgangerhunt.fixer.synthesis import (
+    _compile_source_safely,
     _extract_unreferenced_lhs_loads,
     _format_call_arguments,
     _is_subline_unit,
@@ -738,7 +740,33 @@ def _has_unconditional_terminal_return(
     u_end = min(len(orig_lines), parse_unit_coord(unit, "end", default=u_start))
     if u_start > len(orig_lines) or u_start > u_end:
         return False
-    return lines_end_with_unconditional_return(orig_lines[u_start - 1 : u_end])
+    sliced = list(orig_lines[u_start - 1 : u_end])
+    raw_sc = next((unit.get(k) for k in START_COL_KEYS if unit.get(k) is not None), None)
+    raw_ec = next((unit.get(k) for k in END_COL_KEYS if unit.get(k) is not None), None)
+    if raw_sc is not None or raw_ec is not None:
+        s_col = (
+            parse_unit_coord(unit, "start_col", default=None)
+            if raw_sc is not None
+            else None
+        )
+        e_col = (
+            parse_unit_coord(unit, "end_col", default=None)
+            if raw_ec is not None
+            else None
+        )
+        if len(sliced) == 1:
+            ln = sliced[0]
+            sc = col_offset_to_char_offset(ln, s_col) if s_col is not None else 0
+            ec = col_offset_to_char_offset(ln, e_col) if e_col is not None else len(ln)
+            sliced = [ln[sc:ec]]
+        else:
+            if s_col is not None:
+                sc = col_offset_to_char_offset(sliced[0], s_col)
+                sliced[0] = sliced[0][sc:]
+            if e_col is not None:
+                ec = col_offset_to_char_offset(sliced[-1], e_col)
+                sliced[-1] = sliced[-1][:ec]
+    return lines_end_with_unconditional_return(sliced)
 
 
 _AUGASSIGN_OPS: Dict[type, str] = {
@@ -828,8 +856,8 @@ def _build_unit_delegation_call(
                 break
     indent = lead[: len(lead) - len(lead.lstrip())]
 
-    t_fn = find_enclosing_function(orig_text, target_unit)
-    t_enc = find_enclosing_class(orig_text, target_unit)
+    t_fn = find_enclosing_function(orig_text, target_unit, tree=parsed_tree)
+    t_enc = find_enclosing_class(orig_text, target_unit, tree=parsed_tree)
     if not _is_method_of_class(t_fn, t_enc):
         t_fn = None
     t_kind = _get_enclosing_receiver_kind(t_fn) if t_fn else "none"
@@ -891,13 +919,36 @@ def _build_unit_delegation_call(
         primary_receiver=call_primary_receiver,
     )
 
-    is_whole_method = target_unit.get("kind") in (
+    unit_kind = target_unit.get("kind")
+    is_whole_method = unit_kind in (
         "function",
         "closure",
         "method",
         "async_function",
         "async_method",
     )
+    if not is_whole_method and not unit_kind:
+        is_inferred_whole = (
+            target_unit.get("is_subroutine") is False
+            or (
+                target_unit.get("is_subroutine") is None
+                and not is_subroutine_unit(
+                    target_unit, source_text=orig_text, tree=parsed_tree
+                )
+            )
+        )
+        if is_inferred_whole:
+            enc_fn_match = _find_innermost_enclosing_node(
+                orig_text,
+                target_unit,
+                (ast.FunctionDef, ast.AsyncFunctionDef),
+                tree=parsed_tree,
+            )
+            if enc_fn_match is not None:
+                matched_fn, fn_start, fn_end = enc_fn_match
+                fn_def_start = getattr(matched_fn, "lineno", fn_start)
+                if u_start in (fn_def_start, fn_start) and u_end_coord == fn_end:
+                    is_whole_method = True
     if is_whole_method:
         is_init = bool(
             target_unit.get("name") == "__init__"
@@ -1612,6 +1663,7 @@ def _find_safe_module_helper_insertion_index(
         return base_idx
     has_future_ann = any(
         isinstance(stmt, ast.ImportFrom)
+        and stmt.level == 0
         and stmt.module == "__future__"
         and any(alias.name == "annotations" for alias in stmt.names)
         for stmt in mod_tree.body
@@ -1656,12 +1708,12 @@ def _find_safe_module_helper_insertion_index(
     return min(max(safe_idx, base_idx), len(lines))
 
 
-def _render_file_patch_plan(
+def _assemble_file_patch_lines(
     plan: _FilePatchPlan,
     replace_clones: bool,
     repo_root: Optional[str] = None,
-) -> str:
-    """Renders a single cumulative unified diff for all modifications in a file plan."""
+) -> List[str]:
+    """Assembles the patched output lines for a file plan without rendering a diff."""
     if plan.is_new_file:
         deduped_imports = list(dict.fromkeys(plan.missing_imports))
         future_imports = [
@@ -1685,19 +1737,7 @@ def _render_file_patch_plan(
         new_lines.extend(new_h_lines)
         while new_lines and not new_lines[0].strip():
             new_lines.pop(0)
-        diff = difflib.unified_diff(
-            [],
-            new_lines,
-            fromfile="/dev/null",
-            tofile=f"b/{plan.rel_path}",
-            n=3,
-        )
-        diff_str = "".join(diff)
-        if not diff_str:
-            return ""
-        git_header = f"diff --git a/{plan.rel_path} b/{plan.rel_path}\nnew file mode 100644\n"
-        deduped_comments = list(dict.fromkeys(plan.comments))
-        return "".join(deduped_comments) + git_header + diff_str
+        return new_lines
     coord_valid_reps: List[Tuple[Dict[str, Any], str]] = []
     for u, rep in plan.replacements:
         if not is_valid_unit_coordinates(u, strict=True):
@@ -1871,8 +1911,45 @@ def _render_file_patch_plan(
             modified_lines = (
                 modified_lines[:ins_idx] + block_lines + modified_lines[ins_idx:]
             )
-    else:
-        modified_lines = lines_with_imports
+        return modified_lines
+    return lines_with_imports
+
+
+def _verify_file_plan_syntax(
+    plan: _FilePatchPlan,
+    replace_clones: bool,
+    repo_root: Optional[str] = None,
+) -> bool:
+    """Compiles the assembled output of a file plan, returning False on SyntaxError."""
+    modified_lines = _assemble_file_patch_lines(
+        plan, replace_clones=replace_clones, repo_root=repo_root
+    )
+    return _compile_source_safely("".join(modified_lines), plan.rel_path)
+
+
+def _render_file_patch_plan(
+    plan: _FilePatchPlan,
+    replace_clones: bool,
+    repo_root: Optional[str] = None,
+) -> str:
+    """Renders a single cumulative unified diff for all modifications in a file plan."""
+    modified_lines = _assemble_file_patch_lines(
+        plan, replace_clones=replace_clones, repo_root=repo_root
+    )
+    if plan.is_new_file:
+        diff = difflib.unified_diff(
+            [],
+            modified_lines,
+            fromfile="/dev/null",
+            tofile=f"b/{plan.rel_path}",
+            n=3,
+        )
+        diff_str = "".join(diff)
+        if not diff_str:
+            return ""
+        git_header = f"diff --git a/{plan.rel_path} b/{plan.rel_path}\nnew file mode 100644\n"
+        deduped_comments = list(dict.fromkeys(plan.comments))
+        return "".join(deduped_comments) + git_header + diff_str
 
     diff = difflib.unified_diff(
         plan.orig_lines,

@@ -598,13 +598,19 @@ def _scan_stmts_shallow_exits(stmts: Sequence[ast.AST]) -> _ShallowExitSummary:
                 has_cont = True
         if has_ret and has_brk and has_cont:
             break
-        next_depth = (
-            loop_depth + 1
-            if isinstance(curr, (ast.For, ast.AsyncFor, ast.While))
-            else loop_depth
-        )
-        for child in ast.iter_child_nodes(curr):
-            stack.append((child, next_depth))
+        if isinstance(curr, (ast.For, ast.AsyncFor, ast.While)):
+            for child in curr.body:
+                stack.append((child, loop_depth + 1))
+            for child in curr.orelse:
+                stack.append((child, loop_depth))
+            if isinstance(curr, ast.While):
+                stack.append((curr.test, loop_depth))
+            else:
+                stack.append((curr.target, loop_depth))
+                stack.append((curr.iter, loop_depth))
+        else:
+            for sub_node in ast.iter_child_nodes(curr):
+                stack.append((sub_node, loop_depth))
     return _ShallowExitSummary(has_ret, has_brk, has_cont)
 
 

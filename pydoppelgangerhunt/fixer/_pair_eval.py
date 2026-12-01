@@ -12,14 +12,13 @@
 from __future__ import annotations
 
 import ast
-from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from pydoppelgangerhunt.config import (
     PairClosurePolicy,
     collect_heuristic_ctx_managers,
     collect_wildcard_ctx_managers,
     normalize_heuristic_ctx_managers,
-    normalize_path_string,
     normalize_wildcard_ctx_manager_matches,
     resolve_pair_closure_policy,
 )
@@ -27,6 +26,7 @@ from pydoppelgangerhunt.fixer._df_hazards import (
     has_async_generator_delegation_hazard,
 )
 from pydoppelgangerhunt.fixer._df_pairing import SAFETY_PAIR_SKIP_REASONS
+from pydoppelgangerhunt.fixer.binding import _is_same_file_path
 from pydoppelgangerhunt.fixer.scope import (
     BLOCKING_CONTROL_FLOW_HAZARDS,
     _normalize_receiver_attrs,
@@ -119,15 +119,21 @@ def evaluate_clone_pair_scopes(
         if non_sup2 or "non_suppressing_ctx_managers" in u2:
             u2["non_suppressing_ctx_managers"] = list(non_sup2)
 
-    pre_sc1 = (
-        scope1
-        if scope1 is not None
-        else (u1.get("scope") if isinstance(u1.get("scope"), dict) else None)
+    raw_sc1 = scope1 if scope1 is not None else u1.get("scope")
+    pre_sc1: Optional[Dict[str, Any]] = (
+        dict(raw_sc1)
+        if isinstance(raw_sc1, Mapping) and not isinstance(raw_sc1, dict)
+        else raw_sc1
+        if isinstance(raw_sc1, dict)
+        else None
     )
-    pre_sc2 = (
-        scope2
-        if scope2 is not None
-        else (u2.get("scope") if isinstance(u2.get("scope"), dict) else None)
+    raw_sc2 = scope2 if scope2 is not None else u2.get("scope")
+    pre_sc2: Optional[Dict[str, Any]] = (
+        dict(raw_sc2)
+        if isinstance(raw_sc2, Mapping) and not isinstance(raw_sc2, dict)
+        else raw_sc2
+        if isinstance(raw_sc2, dict)
+        else None
     )
     with collect_heuristic_ctx_managers(isolate=isolate_telemetry) as heuristics:
         with collect_wildcard_ctx_managers(isolate=isolate_telemetry) as wildcards:
@@ -224,6 +230,12 @@ def check_pair_core_hazards(
             )
         ):
             return PairCoreHazardCheck("cross-file global variables", None, combined)
+        if is_same_file and (
+            set(scope1.get("globals", ())) != set(scope2.get("globals", ()))
+            or set(scope1.get("nested_globals", ()))
+            != set(scope2.get("nested_globals", ()))
+        ):
+            return PairCoreHazardCheck("mismatched global variables", None, combined)
 
     if check_stage in ("all", "post_compat"):
         if "type_param_closure_capture" in combined:
@@ -233,10 +245,14 @@ def check_pair_core_hazards(
         if "deleted_output" in combined:
             return PairCoreHazardCheck("deleted output hazard", None, combined)
         if "severed_closure_cell" in combined:
+            sc2_reasons = [
+                r
+                for r in scope2.get("closure_hazard_reasons", ())
+                if not (allow_u2_placeholder and r == "unavailable_source_placeholder")
+            ]
             sub_reasons = list(
                 dict.fromkeys(
-                    list(scope1.get("closure_hazard_reasons", ()))
-                    + list(scope2.get("closure_hazard_reasons", ()))
+                    list(scope1.get("closure_hazard_reasons", ())) + sc2_reasons
                 )
             )
             detail = (
@@ -261,6 +277,7 @@ def classify_pair_rejection_reasons(
     synthesis_failure_reason: Optional[str] = None,
     kinds_aligned: Optional[bool] = None,
     u2_allows_placeholder: bool = False,
+    repo_root: Optional[str] = None,
 ) -> PairRejectionInfo:
     """Classifies per-unit safety hazards and pair-level structural incompatibilities."""
     safety_reasons: List[str] = []
@@ -315,15 +332,21 @@ def classify_pair_rejection_reasons(
     )
     if expr_kind_mismatch:
         _add_unique(structural_reasons, "mismatched expression kinds")
-    f1 = normalize_path_string(norm1.file_path, strip_anchor=False)
-    f2 = normalize_path_string(norm2.file_path, strip_anchor=False)
-    if f1 and f2 and f1 != f2 and (
+    f1 = norm1.file_path
+    f2 = norm2.file_path
+    is_same_f = not (f1 and f2) or _is_same_file_path(f1, f2, repo_root=repo_root)
+    if not is_same_f and (
         sc1.get("globals")
         or sc2.get("globals")
         or sc1.get("nested_globals")
         or sc2.get("nested_globals")
     ):
         _add_unique(structural_reasons, "cross-file global access")
+    elif is_same_f and (
+        set(sc1.get("globals", ())) != set(sc2.get("globals", ()))
+        or set(sc1.get("nested_globals", ())) != set(sc2.get("nested_globals", ()))
+    ):
+        _add_unique(structural_reasons, "mismatched global access")
     if not safety_reasons and not structural_reasons:
         r1 = u1.get("receiver_param")
         r2 = u2.get("receiver_param")

@@ -1192,7 +1192,8 @@ def test_class_scope_headers_comprehensions_helper_symbols_and_global_depth() ->
 
     # 3.1: Single-line f-string with multi-line or unclosed interpolation expression
     fstr_src = 'msg = f"val: {\n    compute(x)\n}"\n'
-    assert _find_multiline_string_continuation_lines(fstr_src) == set()
+    expected_fstr_lines = {2, 3} if sys.version_info >= (3, 12) else set()
+    assert _find_multiline_string_continuation_lines(fstr_src) == expected_fstr_lines
     unclosed_single_fstr = 'msg = f"val: {x\ny = 1\n'
     assert _find_multiline_string_continuation_lines(unclosed_single_fstr) == set()
 
