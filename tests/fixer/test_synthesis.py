@@ -5548,3 +5548,115 @@ def test_type_utilities_empty_tuple_union_flattening_and_scoped_typing_imports()
             )
             is True
         )
+
+
+def test_helper_signature_kwonly_free_var_posonly_kwargs_and_zero_input_global_args(
+    tmp_path: Path,
+) -> None:
+    """Verifies kwonly/free-var alignment, PEP 570 '/' with **kwargs, aliased Literal/Annotated, and 0-input global args."""
+    from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=import-outside-toplevel
+        _normalize_pipe_unions,
+    )
+    from pydoppelgangerhunt.fixer.synthesis import (  # pylint: disable=import-outside-toplevel
+        _resolve_pair_input_mapping,
+    )
+
+    # 1. Free variable in u1 paired with kwonly param in u2 stays positional in helper signature
+    kw_file = tmp_path / "kw_free.py"
+    kw_file.write_text(
+        "b = 10\n\n"
+        "def f1(x: int) -> int:\n    res = x - b\n    return res * 2\n\n"
+        "def f2(x: int, *, b: int) -> int:\n    res = x - b\n    return res * 2\n",
+        encoding="utf-8",
+    )
+    kw_patch = generate_refactoring_patch(
+        [(
+            1.0,
+            {"file": str(kw_file), "name": "f1", "kind": "function", "start": 3, "end": 5},
+            {"file": str(kw_file), "name": "f2", "kind": "function", "start": 7, "end": 9},
+        )],
+        repo_root=str(tmp_path),
+        replace_clones=True,
+    )
+    assert "def _shared_f1_f2(x: int, b: int) -> int:" in kw_patch
+    assert "_shared_f1_f2(x, b)" in kw_patch
+
+    # 2. PEP 570 positional-only `/` and alpha-renamed positional + **kwargs preserve `/`
+    for fname, src_code in (
+        (
+            "posonly_kw.py",
+            "def f1(x: int, /, **kwargs: int) -> int:\n    res = x + kwargs.get('x', 0)\n    return res * 2\n\n"
+            "def f2(x: int, /, **kwargs: int) -> int:\n    res = x + kwargs.get('x', 0)\n    return res * 2\n",
+        ),
+        (
+            "renamed_kw.py",
+            "def f1(x: int, **kwargs: int) -> int:\n    res = x + len(kwargs)\n    return res * 2\n\n"
+            "def f2(y: int, **kwargs: int) -> int:\n    res = y + len(kwargs)\n    return res * 2\n",
+        ),
+    ):
+        f_kw = tmp_path / fname
+        f_kw.write_text(src_code, encoding="utf-8")
+        p_kw = generate_refactoring_patch(
+            [(
+                1.0,
+                {"file": str(f_kw), "name": "f1", "kind": "function", "start": 1, "end": 3},
+                {"file": str(f_kw), "name": "f2", "kind": "function", "start": 5, "end": 7},
+            )],
+            repo_root=str(tmp_path),
+            replace_clones=True,
+        )
+        assert "def _shared_f1_f2(x: int, /, **kwargs: int) -> int:" in p_kw
+
+    # Renamed keyword-only parameter alongside **kwargs fails closed to prevent keyword collision
+    rk_src = (
+        "def f1(*, a: int, **kwargs: int) -> int:\n    return a + len(kwargs)\n\n"
+        "def f2(*, b: int, **kwargs: int) -> int:\n    return b + len(kwargs)\n"
+    )
+    assert (
+        synthesize_shared_helper_code(
+            {"file": "rk.py", "name": "f1", "kind": "function", "start": 1, "end": 2, "source_text": rk_src},
+            {"file": "rk.py", "name": "f2", "kind": "function", "start": 4, "end": 5, "source_text": rk_src},
+        )
+        == ""
+    )
+
+    # 3. Aliased typing.Literal and typing.Annotated preserve inner pipes/metadata
+    assert _normalize_pipe_unions('t.Literal["a | b"]') == 't.Literal["a | b"]'
+    assert _normalize_pipe_unions("t.Annotated[int | str, 1 | 2]") == "t.Annotated[Union[int, str], 1 | 2]"
+
+    # 4. Zero-input functions referencing `global args` synthesize clean 0-arg helpers without SyntaxError
+    g_src = (
+        "args = []\n\n"
+        "def f1() -> int:\n    global args\n    args.append(1)\n    return len(args)\n\n"
+        "def f2() -> int:\n    global args\n    args.append(1)\n    return len(args)\n"
+    )
+    h_zero = synthesize_shared_helper_code(
+        {"file": "g.py", "name": "f1", "kind": "function", "start": 3, "end": 6, "source_text": g_src},
+        {"file": "g.py", "name": "f2", "kind": "function", "start": 8, "end": 11, "source_text": g_src},
+    )
+    assert "def _shared_f1_f2() -> int:" in h_zero
+    assert "*args" not in h_zero
+
+    # 5. Canonical rename skips class scope on nonlocal and alpha-renames lambda walrus locals
+    nl1 = "def f1(a, b):\n    x = a\n    class C:\n        x = 999\n        def bump(self):\n            nonlocal x\n            x = x + b\n            return x\n    return C().bump()\n"
+    nl2 = "def f2(b, a):\n    y = b\n    class C:\n        x = 999\n        def bump(self):\n            nonlocal y\n            y = y + a\n            return y\n    return C().bump()\n"
+    assert (
+        _resolve_pair_input_mapping(
+            {"file": "a.py", "name": "f1", "kind": "function", "start": 1, "end": 9, "source_text": nl1},
+            {"file": "b.py", "name": "f2", "kind": "function", "start": 1, "end": 9, "source_text": nl2},
+            ["a", "b"],
+            ["b", "a"],
+        )
+        is True
+    )
+    lam1 = "def f1(a, b):\n    fn = lambda x: (t := x + 1) + t\n    return fn(a) - b\n"
+    lam2 = "def f2(b, a):\n    fn = lambda x: (u := x + 1) + u\n    return fn(b) - a\n"
+    assert (
+        _resolve_pair_input_mapping(
+            {"file": "a.py", "name": "f1", "kind": "function", "start": 1, "end": 3, "source_text": lam1},
+            {"file": "b.py", "name": "f2", "kind": "function", "start": 1, "end": 3, "source_text": lam2},
+            ["a", "b"],
+            ["b", "a"],
+        )
+        is True
+    )

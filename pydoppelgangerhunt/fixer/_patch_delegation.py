@@ -42,11 +42,14 @@ from pydoppelgangerhunt.fixer.source import (
     ReplacementItem,
     UnitDict,
     _detect_indent_step,
+    _extract_module_docstring_end_line,
+    _find_header_cookie_boundary,
     _find_innermost_enclosing_node,
     _find_module_helper_insertion_index,
     _find_sig_colon,
     _insert_imports_into_module,
     _is_docstring_node,
+    _is_future_import_line,
     _scan_sig_line_with_state,
     _validate_and_parse_unit_bound,
     col_offset_to_char_offset,
@@ -762,7 +765,11 @@ def _has_unconditional_terminal_return(
         else:
             if s_col is not None:
                 sc = col_offset_to_char_offset(sliced[0], s_col)
-                sliced[0] = sliced[0][sc:]
+                if sliced[0][:sc].strip():
+                    leading_ws = sliced[0][
+                        : len(sliced[0]) - len(sliced[0].lstrip(" \t"))
+                    ]
+                    sliced[0] = leading_ws + sliced[0][sc:].lstrip(" \t")
             if e_col is not None:
                 ec = col_offset_to_char_offset(sliced[-1], e_col)
                 sliced[-1] = sliced[-1][:ec]
@@ -1661,6 +1668,25 @@ def _find_safe_module_helper_insertion_index(
     mod_tree = safe_parse_ast("".join(lines))
     if mod_tree is None:
         return base_idx
+    if max_line is not None and base_idx > max_line - 1:
+        min_header_idx = _find_header_cookie_boundary(lines)
+        doc_end = _extract_module_docstring_end_line(mod_tree)
+        future_end = max(
+            (
+                int(
+                    getattr(node, "end_lineno", None)
+                    or getattr(node, "lineno", 0)
+                    or 0
+                )
+                for node in mod_tree.body
+                if isinstance(node, ast.ImportFrom)
+                and node.level == 0
+                and node.module == "__future__"
+            ),
+            default=0,
+        )
+        floor_idx = max(min_header_idx, doc_end, future_end)
+        base_idx = max(floor_idx, max_line - 1)
     has_future_ann = any(
         isinstance(stmt, ast.ImportFrom)
         and stmt.level == 0
@@ -1717,10 +1743,10 @@ def _assemble_file_patch_lines(
     if plan.is_new_file:
         deduped_imports = list(dict.fromkeys(plan.missing_imports))
         future_imports = [
-            imp for imp in deduped_imports if imp.strip().startswith("from __future__")
+            imp for imp in deduped_imports if _is_future_import_line(imp)
         ]
         other_imports = [
-            imp for imp in deduped_imports if not imp.strip().startswith("from __future__")
+            imp for imp in deduped_imports if not _is_future_import_line(imp)
         ]
         ordered_imports = future_imports + other_imports
         formatted_imports = [imp.rstrip("\r\n") + "\n" for imp in ordered_imports]

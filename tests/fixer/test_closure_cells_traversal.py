@@ -3890,3 +3890,110 @@ def test_nested_scope_builtin_shadowing_propagates_to_aliased_receiver_mutations
     assert "callbacks" in loaded
     assert bare_escape is False
     assert ("callbacks" in stored) is expect_callbacks_stored, (loaded, stored)
+
+
+@pytest.mark.parametrize(
+    ("src", "unit_kind", "start_marker", "end_marker", "expect_safe"),
+    [
+        pytest.param(
+            "x = 1\nclass C:\n    x = 2\n    vals = [x + i for i in range(3)]\n",
+            "comprehension",
+            "vals = ",
+            "vals = ",
+            False,
+            id="pep227_class_body_shadowed_comprehension_free_var_rejected",
+        ),
+        pytest.param(
+            "def f(flag):\n    y = (x + 1) if (x := 10 if flag else 0) else 99\n    return y\n",
+            "complex_expr",
+            "x := 10 if flag else 0",
+            "x := 10 if flag else 0",
+            False,
+            id="ifexp_test_before_body_evaluation_order_detects_post_span_read",
+        ),
+        pytest.param(
+            "def f(flag):\n    y = 1 if (x := 10 if flag else 0) else 99\n    return y\n",
+            "complex_expr",
+            "x := 10 if flag else 0",
+            "x := 10 if flag else 0",
+            True,
+            id="ifexp_test_walrus_unread_in_body_remains_safe",
+        ),
+        pytest.param(
+            "def outer(items):\n"
+            "    cbs = []\n"
+            "    def register(fn):\n        cbs.append(fn)\n"
+            "    x = 0\n"
+            "    register(lambda: x)\n"
+            "    x = 1\n"
+            "    res = cbs[0]()\n"
+            "    return res\n",
+            "subroutine",
+            "x = 1",
+            "res = cbs[0]()",
+            False,
+            id="local_helper_param_carrier_escape_detects_severed_cell",
+        ),
+        pytest.param(
+            "def outer():\n"
+            "    x = 0\n"
+            "    def make_cb():\n        return lambda: x\n"
+            "    def mid():\n"
+            "        def target(cb):\n            return cb\n"
+            "        return target\n"
+            "    tgt = mid()\n"
+            "    saved = tgt(make_cb())\n"
+            "    x = 1\n"
+            "    res = saved()\n"
+            "    return res\n",
+            "subroutine",
+            "x = 1",
+            "res = saved()",
+            False,
+            id="outer_returned_factory_callee_alias_propagates_arg_closures",
+        ),
+        pytest.param(
+            "def outer(flag):\n    x = 1\n    y = x + 1\n    return y\n",
+            "subroutine",
+            "y = x + 1",
+            "y = x + 1",
+            True,
+            id="control_simple_local_read_without_closure_remains_safe",
+        ),
+    ],
+)
+def test_closure_cell_pep227_eval_order_and_carrier_propagation_invariants(
+    src: str,
+    unit_kind: str,
+    start_marker: str,
+    end_marker: str,
+    expect_safe: bool,
+) -> None:
+    """Verifies PEP 227 class shadowing, IfExp eval order, helper-param carriers, and outer factory aliases."""
+    from pydoppelgangerhunt.fixer import (  # pylint: disable=import-outside-toplevel
+        clear_dataflow_cache,
+        inspect_single_unit_scope,
+    )
+
+    lines = src.splitlines()
+    start_line = next(i + 1 for i, ln in enumerate(lines) if start_marker in ln)
+    end_line = next(i + 1 for i, ln in enumerate(lines) if end_marker in ln)
+    unit: dict[str, Any] = {
+        "file": "m.py",
+        "kind": unit_kind,
+        "start": start_line,
+        "end": end_line,
+        "source_lines": src.splitlines(keepends=True),
+        "closure_strictness": "pedantic",
+    }
+    if unit_kind == "comprehension":
+        ln = lines[start_line - 1]
+        unit["start_col"] = ln.index("[")
+        unit["end_col"] = ln.rindex("]") + 1
+    elif unit_kind == "complex_expr":
+        ln = lines[start_line - 1]
+        unit["start_col"] = ln.index(start_marker)
+        unit["end_col"] = ln.index(start_marker) + len(start_marker)
+    clear_dataflow_cache()
+    sc = inspect_single_unit_scope(unit)
+    assert sc["is_control_flow_safe"] is expect_safe, sc

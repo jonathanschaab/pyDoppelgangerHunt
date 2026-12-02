@@ -122,6 +122,7 @@ from pydoppelgangerhunt._ast_compat import (
     is_match_case_node,
     is_match_class_node,
     is_match_node,
+    is_type_alias_node,
 )
 from pydoppelgangerhunt.fixer._df_cache import (
     _ephemeral_unit_ast_context,
@@ -172,6 +173,8 @@ from pydoppelgangerhunt.fixer._df_span_index import (
 from pydoppelgangerhunt.fixer._df_visitors import (
     _MAX_AST_RECURSION_DEPTH,
     _collect_func_params as _extract_arg_names,
+    _extract_nested_scope_free_reads,
+    _extract_type_alias_free_reads,
 )
 from pydoppelgangerhunt.fixer._df_suppress_prov import _SAFE_EXCEPTION_TYPE_NAMES
 from pydoppelgangerhunt.fixer._df_with_rules import _is_non_raising_store_target
@@ -524,6 +527,50 @@ def _unit_is_suspended_async_or_generator(ctx: _UnitClosureHazardContext) -> boo
     return _node_is_effectively_async(target, True)
 
 
+def _extract_pep227_class_skipping_free_reads(
+    candidate_stmts: Sequence[ast.stmt],
+) -> Set[str]:
+    """Collects free reads inside nested scopes in candidate_stmts that skip an enclosing class body per PEP 227."""
+    reads: Set[str] = set()
+    stack: List[ast.AST] = list(candidate_stmts)
+    while stack:
+        curr = stack.pop()
+        if isinstance(
+            curr,
+            (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, *_COMPREHENSION_TYPES),
+        ):
+            reads.update(
+                _extract_nested_scope_free_reads(
+                    curr, include_header=False, include_body=True
+                )
+            )
+            if isinstance(curr, _COMPREHENSION_TYPES) and curr.generators:
+                stack.append(curr.generators[0].iter)
+            continue
+        if is_type_alias_node(curr):
+            reads.update(_extract_type_alias_free_reads(curr))
+            continue
+        stack.extend(ast.iter_child_nodes(curr))
+    return reads
+
+
+def _has_pep227_class_shadowed_input(
+    imm_scope: Optional[ast.AST],
+    candidate_stmts: Sequence[ast.stmt],
+    eff_input_set: AbstractSet[str],
+) -> bool:
+    """Returns True when a nested scope in candidate_stmts reads an outer input shadowed by imm_scope's class body."""
+    if not isinstance(imm_scope, ast.ClassDef) or not eff_input_set:
+        return False
+    class_bindings = _collect_scope_direct_bindings(
+        imm_scope.body, include_bare_annassign=False
+    ).locals
+    if not class_bindings & eff_input_set:
+        return False
+    class_skipping_reads = _extract_pep227_class_skipping_free_reads(candidate_stmts)
+    return bool(class_skipping_reads & class_bindings & eff_input_set)
+
+
 def _resolve_unit_hazard_anchor(
     ctx: _UnitClosureHazardContext,
 ) -> Union[_ClosureHazardResult, _ResolvedHazardAnchor]:
@@ -562,6 +609,16 @@ def _resolve_unit_hazard_anchor(
     ):
         return _single_hazard_result("invalid_lexical_declaration")
     if not enclosing_chain:
+        eff_in = set(ctx.inputs) | set(ctx.free_vars)
+        imm_top_scope = _resolve_immediate_scope_in_fn(
+            ctx.mod_tree,
+            ctx.u_start,
+            ctx.u_end,
+            u_start_col=u_start_col,
+            u_end_col=u_end_col,
+        )
+        if _has_pep227_class_shadowed_input(imm_top_scope, ctx.candidate_stmts, eff_in):
+            return _single_hazard_result("cell_severing")
         if (
             ctx.unit_kind in ("comprehension", "complex_expr")
             and not ctx.is_subroutine
@@ -681,6 +738,10 @@ def _collect_ephemeral_closure_facts(
         u_start_col=anchor.u_start_col,
         u_end_col=anchor.u_end_col,
     )
+    if _has_pep227_class_shadowed_input(
+        imm_scope, ctx.candidate_stmts, set(ctx.inputs) | set(ctx.free_vars)
+    ):
+        return _single_hazard_result("cell_severing")
     if (
         isinstance(imm_scope, ast.ClassDef)
         and mut.is_expr_unit
@@ -740,7 +801,11 @@ def _check_global_and_closure_read_escapes(
         and isinstance(ctx.candidate_stmts[0], (ast.FunctionDef, ast.AsyncFunctionDef))
         else None
     )
-    unit_declared_globals = set(_collect_scope_direct_bindings(unit_mod.body).globals)
+    unit_declared_globals = set(
+        _collect_scope_direct_bindings(
+            closure_fn.body if closure_fn is not None else unit_mod.body
+        ).globals
+    )
     unit_global_reads = (
         (eff_input_set | set(ctx.loads)) - unit_declared_globals
     ) & facts.enc_outer_globals
@@ -1714,11 +1779,43 @@ def _append_global_or_cell_hazard(
     )
 
 
+def _expr_can_raise_before_later_eval(expr: ast.AST) -> bool:
+    """Returns True when evaluating expr can raise or execute arbitrary code before later sibling expressions."""
+    if isinstance(expr, (ast.Constant, ast.Name)):
+        return False
+    if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+        return any(_expr_can_raise_before_later_eval(e) for e in expr.elts)
+    if isinstance(expr, ast.Dict):
+        return any(
+            (k is not None and _expr_can_raise_before_later_eval(k))
+            or _expr_can_raise_before_later_eval(v)
+            for k, v in zip(expr.keys, expr.values)
+        )
+    return True
+
+
+def _push_ordered_expr_children(
+    stack: List[Tuple[ast.AST, bool, frozenset[str]]],
+    ordered_children: Sequence[ast.AST],
+    in_cond: bool,
+    shadowed: frozenset[str],
+) -> None:
+    """Pushes left-to-right ordered expression children, marking children after any raising sibling conditional."""
+    cur_cond = in_cond
+    entries: List[Tuple[ast.AST, bool, frozenset[str]]] = []
+    for child in ordered_children:
+        entries.append((child, cur_cond, shadowed))
+        if not cur_cond and _expr_can_raise_before_later_eval(child):
+            cur_cond = True
+    for entry in reversed(entries):
+        stack.append(entry)
+
+
 def _collect_conditionally_evaluated_expr_inputs(
     candidate_stmts: Sequence[ast.stmt],
     eff_input_set: AbstractSet[str],
 ) -> Set[str]:
-    """Collects eff_input_set names loaded inside short-circuited or conditionally executed expression branches."""
+    """Collects eff_input_set names loaded inside short-circuited or post-raising expression branches."""
     if not eff_input_set:
         return set()
     cond_reads: Set[str] = set()
@@ -1732,22 +1829,50 @@ def _collect_conditionally_evaluated_expr_inputs(
                 cond_reads.add(curr.id)
             continue
         if isinstance(curr, ast.IfExp):
-            stack.append((curr.test, in_cond, shadowed))
-            stack.append((curr.body, True, shadowed))
             stack.append((curr.orelse, True, shadowed))
+            stack.append((curr.body, True, shadowed))
+            stack.append((curr.test, in_cond, shadowed))
             continue
         if isinstance(curr, ast.BoolOp):
             if curr.values:
-                stack.append((curr.values[0], in_cond, shadowed))
-                for val in curr.values[1:]:
+                for val in reversed(curr.values[1:]):
                     stack.append((val, True, shadowed))
+                stack.append((curr.values[0], in_cond, shadowed))
             continue
         if isinstance(curr, ast.Compare):
-            stack.append((curr.left, in_cond, shadowed))
             if curr.comparators:
-                stack.append((curr.comparators[0], in_cond, shadowed))
-                for comp in curr.comparators[1:]:
+                for comp in reversed(curr.comparators[1:]):
                     stack.append((comp, True, shadowed))
+                comp0_cond = in_cond or _expr_can_raise_before_later_eval(curr.left)
+                stack.append((curr.comparators[0], comp0_cond, shadowed))
+            stack.append((curr.left, in_cond, shadowed))
+            continue
+        if isinstance(curr, ast.BinOp):
+            _push_ordered_expr_children(stack, (curr.left, curr.right), in_cond, shadowed)
+            continue
+        if isinstance(curr, ast.Subscript):
+            _push_ordered_expr_children(stack, (curr.value, curr.slice), in_cond, shadowed)
+            continue
+        if isinstance(curr, ast.Call):
+            call_children: List[ast.AST] = [curr.func, *curr.args]
+            for kw in curr.keywords:
+                if kw.value is not None:
+                    call_children.append(kw.value)
+            _push_ordered_expr_children(stack, call_children, in_cond, shadowed)
+            continue
+        if isinstance(curr, (ast.Tuple, ast.List, ast.Set)):
+            _push_ordered_expr_children(stack, curr.elts, in_cond, shadowed)
+            continue
+        if isinstance(curr, ast.Dict):
+            dict_children: List[ast.AST] = []
+            for k, v in zip(curr.keys, curr.values):
+                if k is not None:
+                    dict_children.append(k)
+                dict_children.append(v)
+            _push_ordered_expr_children(stack, dict_children, in_cond, shadowed)
+            continue
+        if isinstance(curr, ast.JoinedStr):
+            _push_ordered_expr_children(stack, curr.values, in_cond, shadowed)
             continue
         if isinstance(curr, _COMPREHENSION_TYPES):
             comp_shadowed = set(shadowed)
@@ -1769,13 +1894,13 @@ def _collect_conditionally_evaluated_expr_inputs(
                 stack.append((curr.elt, True, body_shad))
             continue
         if isinstance(curr, ast.Lambda):
-            for default_expr in curr.args.defaults:
-                stack.append((default_expr, in_cond, shadowed))
-            for kw_def in curr.args.kw_defaults:
-                if kw_def is not None:
-                    stack.append((kw_def, in_cond, shadowed))
+            lam_defaults: List[ast.AST] = [
+                *curr.args.defaults,
+                *(kw_def for kw_def in curr.args.kw_defaults if kw_def is not None),
+            ]
             lam_shadowed = shadowed | frozenset(_extract_arg_names(curr.args))
             stack.append((curr.body, True, lam_shadowed))
+            _push_ordered_expr_children(stack, lam_defaults, in_cond, shadowed)
             continue
         for child in ast.iter_child_nodes(curr):
             stack.append((child, in_cond, shadowed))

@@ -333,8 +333,24 @@ def _extract_compound_expr_subnodes(
         return (node.body, node.orelse)
     if isinstance(node, ast.BoolOp):
         return tuple(node.values)
-    if include_container_elts and isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-        return tuple(node.elts)
+    if include_container_elts:
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            return tuple(node.elts)
+        if isinstance(node, ast.Dict):
+            return tuple(k for k in node.keys if k is not None) + tuple(
+                v for v in node.values if v is not None
+            )
+        if isinstance(node, ast.Starred):
+            return (node.value,)
+        if isinstance(node, ast.BinOp):
+            return (node.left, node.right)
+        if isinstance(node, _COMPREHENSION_TYPES):
+            comp_parts: List[ast.AST] = (
+                [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+            )
+            for gen in node.generators:
+                comp_parts.append(gen.iter)
+            return tuple(comp_parts)
     if include_lambda_body and isinstance(node, ast.Lambda):
         return (node.body,)
     return ()
@@ -1072,9 +1088,13 @@ def _class_def_may_suppress_in_exit(
             return True
     for b in cls_node.bases:
         base_target = b.value if isinstance(b, ast.Subscript) else b
-        if _is_suppress_alias_target_expr(base_target, prov) or (
-            isinstance(base_target, ast.Call)
-            and _is_suppress_alias_target_expr(base_target.func, prov)
+        if (
+            _is_suppress_alias_target_expr(base_target, prov)
+            or (
+                isinstance(base_target, ast.Call)
+                and _is_suppress_alias_target_expr(base_target.func, prov)
+            )
+            or _looks_like_suppressing_ctx_manager(base_target, prov)
         ):
             return True
     for sub in _iter_shallow_scope_body_nodes(cls_node):
@@ -1609,12 +1629,22 @@ def _is_pure_non_mutating_ctx_call(
         )
     if qual is None or qual not in _PURE_STDLIB_NON_MUTATING_CTX_QUALS:
         return False
+    if any(isinstance(a, ast.Starred) for a in expr.args) or any(
+        kw.arg is None for kw in expr.keywords
+    ):
+        return False
     if qual == "warnings.catch_warnings":
-        if expr.args or any(kw.arg in ("module", None) for kw in expr.keywords):
+        if (
+            expr.args
+            or any(kw.arg == "module" for kw in expr.keywords)
+            or not _call_args_are_literal_primitives(expr)
+        ):
             return False
-    elif qual in _PATH_TAKING_PURE_CTX_QUALS:
-        if not _call_args_are_literal_primitives(expr):
+    elif qual == "contextlib.nullcontext":
+        if len(expr.args) + len(expr.keywords) > 1:
             return False
+    elif not _call_args_are_literal_primitives(expr):
+        return False
     imp_mod, imp_attr = qual.rsplit(".", 1)
     if prov.is_factory_rebound(
         prov.module_aliases_for(imp_mod), imp_attr
@@ -1627,12 +1657,12 @@ def _is_pure_non_mutating_ctx_expr(
     expr: ast.AST,
     prov: _SuppressProvenance,
 ) -> bool:
-    """Returns True when expr is a direct call or proven instance of a closed pure stdlib context manager."""
+    """Returns True when expr is a direct call or proven pure instance of a closed stdlib context manager."""
     if isinstance(expr, ast.Call):
         return _is_pure_non_mutating_ctx_call(expr, prov)
     if (
         isinstance(expr, ast.Name)
-        and expr.id in prov.non_suppressor_instances
+        and expr.id in prov.pure_non_mutating_instances
         and expr.id not in prov.suppressors
         and expr.id not in prov.exit_patch_targets
         and not prov.has_exit_patch
@@ -1872,6 +1902,7 @@ def _looks_like_suppressing_ctx_manager(
                     sub,
                     include_named_target=True,
                     include_container_elts=True,
+                    include_lambda_body=True,
                 )
             )
         if ident is not None and ident != "catch_warnings":

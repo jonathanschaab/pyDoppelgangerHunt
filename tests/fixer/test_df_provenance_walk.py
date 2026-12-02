@@ -4065,10 +4065,10 @@ def test_nonlocal_and_global_declarations_preserve_enclosing_suppressor_provenan
             id="trystar_first_handler_suppress_mutation_propagates_to_second_handler",
         ),
         pytest.param(
-            "        cm = suppress\n        return 0\n",
-            True,
-            True,
-            id="control_trystar_terminating_first_handler_cannot_reach_second_handler",
+            "        cm = suppress\n        raise RuntimeError('v')\n",
+            False,
+            False,
+            id="trystar_raising_first_handler_propagates_to_second_handler",
         ),
         pytest.param(
             "        pass\n",
@@ -4083,7 +4083,7 @@ def test_trystar_sequential_handlers_propagate_provenance_mutations(
     expect_second_handler_terminates: bool,
     expect_post_cm_safe: bool,
 ) -> None:
-    """Verifies sequential Python 3.11+ except* handlers propagate non-terminating provenance mutations."""
+    """Verifies sequential Python 3.11+ except* handlers propagate provenance mutations even after raise."""
     if sys.version_info < (3, 11):
         pytest.skip("Requires Python 3.11+ for except* (TryStar)")
     from pydoppelgangerhunt.fixer._df_block_flow import (  # pylint: disable=import-outside-toplevel
@@ -4107,10 +4107,11 @@ def test_trystar_sequential_handlers_propagate_provenance_mutations(
         + "    except* TypeError:\n"
         "        with cm(KeyError):\n"
         "            x = compute()\n"
-        "            return x\n"
+        "            raise RuntimeError(x)\n"
         "        fell_through = 1\n"
         "    return 0\n"
     )
+    compile(src, "<test_trystar_seq>", "exec")
     mod = ast.parse(src)
     fn_node = mod.body[1]
     assert isinstance(fn_node, ast.FunctionDef)
@@ -4122,9 +4123,10 @@ def test_trystar_sequential_handlers_propagate_provenance_mutations(
         suppress_aliases=seed_prov,
         strict_with_suppression=True,
     )
-    # When cm is non-suppressing in the second except* handler, `with cm(...): return x`
+    # When cm is non-suppressing in the second except* handler, `with cm(...): raise ...`
     # terminates the handler so `fell_through = 1` is unreachable; when cm was mutated to
-    # suppress by a non-terminating earlier except* handler, `fell_through` becomes reachable.
+    # suppress by an earlier except* handler (even a raising one, per PEP 654),
+    # `fell_through` becomes reachable.
     assert ("fell_through" not in (definite | conditional)) is expect_second_handler_terminates, (
         definite,
         conditional,
@@ -4142,9 +4144,10 @@ def test_trystar_sequential_handlers_propagate_provenance_mutations(
         + first_handler_body
         + "    except* TypeError:\n"
         "        with cm(KeyError):\n"
-        "            return compute()\n"
+        "            raise RuntimeError(compute())\n"
         "        tainted_after = suppress\n"
     )
+    compile(prov_src, "<test_trystar_prov>", "exec")
     prov_mod = ast.parse(prov_src)
     prov_fn = prov_mod.body[1]
     assert isinstance(prov_fn, ast.FunctionDef)
@@ -5289,3 +5292,133 @@ def test_loop_fixpoint_propagates_at_deep_nesting_and_fails_closed_when_non_conv
         ),
     )
     assert "alias" in res_tgt.prov.suppressors
+
+
+@pytest.mark.parametrize(
+    ("src", "mode", "expect_safe"),
+    [
+        pytest.param(
+            "import threading\n"
+            "def run(flag, evil_lock, compute):\n"
+            "    if flag:\n"
+            "        cm = threading.Lock\n"
+            "    else:\n"
+            "        cm = threading.Condition\n"
+            "    with cm(evil_lock):\n"
+            "        v = compute()\n"
+            "    cb = lambda: v\n"
+            "    return cb()\n",
+            "pedantic",
+            False,
+            id="arg_restricted_factory_branch_divergence_fails_closed",
+        ),
+        pytest.param(
+            "from contextlib import nullcontext, suppress\n"
+            "def run(compute):\n"
+            "    cm = suppress\n"
+            "    assert True, (cm := nullcontext)\n"
+            "    with cm(ValueError):\n"
+            "        v = compute()\n"
+            "    cb = lambda: v\n"
+            "    return cb()\n",
+            "strict",
+            False,
+            id="unevaluated_assert_msg_cannot_clear_suppressor",
+        ),
+        pytest.param(
+            "from contextlib import nullcontext, suppress\n"
+            "cm = nullcontext\ns = suppress\n"
+            "def run(compute):\n"
+            "    with cm(ValueError):\n"
+            "        v = compute()\n"
+            "    cb = lambda: v\n"
+            "    return cb()\n"
+            "cm, s = s, nullcontext\n",
+            "strict",
+            False,
+            id="trailing_multi_target_swap_propagates_suppressor",
+        ),
+        pytest.param(
+            "from contextlib import nullcontext, suppress\n"
+            "def run(d, compute):\n"
+            "    with nullcontext((1, 2)) as (cm, d[(cm := suppress)]):\n"
+            "        with cm(ValueError):\n"
+            "            v = compute()\n"
+            "    cb = lambda: v\n"
+            "    return cb()\n",
+            "strict",
+            False,
+            id="with_target_left_to_right_preserves_trailing_walrus_suppressor",
+        ),
+        pytest.param(
+            "class MyMgr:\n"
+            "    def __enter__(self):\n        return self\n"
+            "    def __exit__(self, *exc):\n        return True\n"
+            "    def run(self, compute):\n"
+            "        with MyMgr():\n            v = compute()\n"
+            "        cb = lambda: v\n        return cb()\n",
+            "strict",
+            False,
+            id="enclosing_suppressing_class_not_cleared_in_method_seeding",
+        ),
+        pytest.param(
+            "from contextlib import nullcontext\n"
+            "def run(compute):\n"
+            "    with nullcontext():\n        v = compute()\n"
+            "    cb = lambda: v\n"
+            "    return cb()\n",
+            "pedantic",
+            True,
+            id="control_unmodified_nullcontext_remains_safe",
+        ),
+    ],
+)
+def test_provenance_factory_merge_assert_swap_target_order_and_enclosing_seeding(
+    src: str,
+    mode: str,
+    expect_safe: bool,
+) -> None:
+    """Verifies conservative provenance across factory merges, assert msgs, swaps, target order, and self-class seeding."""
+    clear_dataflow_cache()
+    cb_line = next(
+        idx for idx, ln in enumerate(src.splitlines(), start=1) if "cb = lambda: v" in ln
+    )
+    sc = inspect_single_unit_scope(
+        {
+            "file": "m.py",
+            "kind": "subroutine",
+            "start": cb_line,
+            "end": cb_line,
+            "source_text": src,
+            "closure_strictness": mode,
+        }
+    )
+    assert sc["is_control_flow_safe"] is expect_safe, sc
+
+
+def test_match_subject_taint_propagates_to_case_capture_in_strict_mode() -> None:
+    """Verifies Python 3.10+ match subject suppressor taints case-captured context managers."""
+    if sys.version_info < (3, 10):
+        pytest.skip("Requires Python 3.10+ for match/case")
+    src = (
+        "from contextlib import suppress\n"
+        "def run(compute):\n"
+        "    match suppress:\n"
+        "        case cm:\n"
+        "            with cm(ValueError):\n"
+        "                v = compute()\n"
+        "    cb = lambda: v\n"
+        "    return cb()\n"
+    )
+    clear_dataflow_cache()
+    sc = inspect_single_unit_scope(
+        {
+            "file": "m.py",
+            "kind": "subroutine",
+            "start": 7,
+            "end": 7,
+            "source_text": src,
+            "closure_strictness": "strict",
+        }
+    )
+    assert sc["is_control_flow_safe"] is False, sc

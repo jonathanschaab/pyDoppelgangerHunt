@@ -262,6 +262,18 @@ def _ident_has_suspicious_suppress_token(ident: str) -> bool:
     return False
 
 
+_ARG_RESTRICTED_FACTORY_QUALS: frozenset[str] = frozenset(
+    {
+        "threading.Condition",
+        "asyncio.Condition",
+        "sqlite3.connect",
+        "builtins.open",
+        "io.open",
+        "io.FileIO",
+    }
+)
+
+
 @dataclass(frozen=True)
 class _SuppressProvenance:
     """Structured provenance for context-manager suppression and stdlib non-suppression.
@@ -291,6 +303,7 @@ class _SuppressProvenance:
     has_exit_patch: bool = False
     rebound_factory_targets: frozenset[Tuple[Optional[str], Optional[str]]] = frozenset()
     wildcard_aliases: frozenset[Tuple[str, str]] = frozenset()
+    pure_non_mutating_instances: frozenset[str] = frozenset()
 
     @property
     def suppress_names(self) -> frozenset[str]:
@@ -325,6 +338,7 @@ class _SuppressProvenance:
                 )
             ),
             tuple(sorted(self.wildcard_aliases)),
+            tuple(sorted(self.pure_non_mutating_instances)),
         )
 
     def __bool__(self) -> bool:
@@ -337,6 +351,7 @@ class _SuppressProvenance:
             or self.imported_symbols
             or self.shadowed_names
             or self.non_suppressor_instances
+            or self.pure_non_mutating_instances
             or self.suspicious_aliases
             or self.cross_scope_mutated
             or self.exit_patch_targets
@@ -384,6 +399,7 @@ class _SuppressProvenance:
         new_sup = self.suppressors - {name}
         new_nonsup = self.non_suppressors - {name}
         new_nonsup_inst = self.non_suppressor_instances - {name}
+        new_pure_inst = self.pure_non_mutating_instances - {name}
         new_susp = self.suspicious_aliases - {name}
         new_mods = frozenset(pair for pair in self.stdlib_modules if pair[0] != name)
         new_imps = frozenset(pair for pair in self.imported_symbols if pair[0] != name)
@@ -415,6 +431,7 @@ class _SuppressProvenance:
             new_sup == self.suppressors
             and new_nonsup == self.non_suppressors
             and new_nonsup_inst == self.non_suppressor_instances
+            and new_pure_inst == self.pure_non_mutating_instances
             and new_susp == self.suspicious_aliases
             and new_mods == self.stdlib_modules
             and new_imps == self.imported_symbols
@@ -435,6 +452,7 @@ class _SuppressProvenance:
             imported_symbols=new_imps,
             shadowed_names=new_shadow_names,
             non_suppressor_instances=new_nonsup_inst,
+            pure_non_mutating_instances=new_pure_inst,
             suspicious_aliases=new_susp,
             cross_scope_mutated=new_cs_mut,
             cross_scope_suppressors=new_cs_sup,
@@ -450,6 +468,7 @@ class _SuppressProvenance:
         is_suppressor: bool = False,
         is_non_suppressor: bool = False,
         is_non_suppressor_instance: bool = False,
+        is_pure_non_mutating_instance: bool = False,
         is_suspicious_alias: bool = False,
         stdlib_mod: Optional[str] = None,
         imported_qualname: Optional[str] = None,
@@ -463,6 +482,7 @@ class _SuppressProvenance:
                 is_suspicious_alias = True
             is_non_suppressor = False
             is_non_suppressor_instance = False
+            is_pure_non_mutating_instance = False
         is_shadowable_builtin = name in _SHADOWABLE_BUILTIN_CTX_NAMES
         has_pos_binding = bool(
             allow_positive
@@ -514,6 +534,11 @@ class _SuppressProvenance:
                 cleared.non_suppressor_instances | {name}
                 if (allow_positive and is_non_suppressor_instance)
                 else cleared.non_suppressor_instances
+            ),
+            pure_non_mutating_instances=(
+                cleared.pure_non_mutating_instances | {name}
+                if (allow_positive and is_non_suppressor_instance and is_pure_non_mutating_instance)
+                else cleared.pure_non_mutating_instances
             ),
             suspicious_aliases=(
                 cleared.suspicious_aliases | {name}
@@ -581,12 +606,14 @@ class _SuppressProvenance:
         allow_positive: bool = True,
         imported_qualname: Optional[str] = None,
         wildcard_pattern: Optional[str] = None,
+        is_pure_non_mutating: bool = False,
     ) -> _SuppressProvenance:
         """Returns provenance after binding name to a proven non-suppressing context manager instance."""
         return self._bind_provenance_entry(
             name,
             allow_positive=allow_positive,
             is_non_suppressor_instance=True,
+            is_pure_non_mutating_instance=is_pure_non_mutating,
             imported_qualname=imported_qualname,
             wildcard_pattern=wildcard_pattern,
         )
@@ -629,6 +656,7 @@ class _SuppressProvenance:
             ),
             shadowed_names=self.shadowed_names | valid,
             non_suppressor_instances=self.non_suppressor_instances - valid,
+            pure_non_mutating_instances=self.pure_non_mutating_instances - valid,
             wildcard_aliases=frozenset(
                 pair for pair in self.wildcard_aliases if pair[0] not in valid
             ),
@@ -639,6 +667,7 @@ class _SuppressProvenance:
         return (
             self.non_suppressors
             | self.non_suppressor_instances
+            | self.pure_non_mutating_instances
             | frozenset(alias for alias, _ in self.stdlib_modules)
             | frozenset(alias for alias, _ in self.imported_symbols)
         )
@@ -652,6 +681,7 @@ class _SuppressProvenance:
             self,
             non_suppressors=frozenset(),
             non_suppressor_instances=frozenset(),
+            pure_non_mutating_instances=frozenset(),
             stdlib_modules=frozenset(),
             imported_symbols=frozenset(),
             wildcard_aliases=frozenset(),
@@ -695,6 +725,9 @@ class _SuppressProvenance:
                     non_suppressor_instances=(
                         updated.non_suppressor_instances - invalidated
                     ),
+                    pure_non_mutating_instances=(
+                        updated.pure_non_mutating_instances - invalidated
+                    ),
                     wildcard_aliases=frozenset(
                         pair
                         for pair in updated.wildcard_aliases
@@ -709,6 +742,7 @@ class _SuppressProvenance:
             self,
             non_suppressors=frozenset(),
             non_suppressor_instances=frozenset(),
+            pure_non_mutating_instances=frozenset(),
             wildcard_aliases=frozenset(),
             exit_patch_targets=merged_patched,
             has_exit_patch=True,
@@ -763,6 +797,7 @@ class _SuppressProvenance:
             ),
             shadowed_names=self.shadowed_names | frozenset(mutated),
             non_suppressor_instances=self.non_suppressor_instances - cleared_pos,
+            pure_non_mutating_instances=self.pure_non_mutating_instances - cleared_pos,
             suspicious_aliases=(
                 (self.suspicious_aliases - frozenset(suppressor_targets))
                 | frozenset(suspicious_targets)
@@ -784,24 +819,33 @@ class _SuppressProvenance:
         self, branch_prov: _SuppressProvenance
     ) -> _SuppressProvenance:
         """Merges provenance from a branch, keeping only surviving positive proofs and all hazards."""
+        imp_sym_diff = self.imported_symbols ^ branch_prov.imported_symbols
+        divergent_restricted_factories = frozenset(
+            alias
+            for alias, qual in imp_sym_diff
+            if qual in _ARG_RESTRICTED_FACTORY_QUALS
+        )
         divergent_aliases = (
-            frozenset(
-                alias
-                for alias, _ in (self.imported_symbols ^ branch_prov.imported_symbols)
-            )
+            frozenset(alias for alias, _ in imp_sym_diff)
             | frozenset(
                 alias
                 for alias, _ in (self.stdlib_modules ^ branch_prov.stdlib_modules)
             )
             | (self.non_suppressors ^ branch_prov.non_suppressors)
             | (self.non_suppressor_instances ^ branch_prov.non_suppressor_instances)
+            | (
+                self.pure_non_mutating_instances
+                ^ branch_prov.pure_non_mutating_instances
+            )
         )
         divergent_builtins = divergent_aliases & _SHADOWABLE_BUILTIN_CTX_NAMES
         merged_sup = self.suppressors | branch_prov.suppressors
         return _SuppressProvenance(
             suppressors=merged_sup,
             non_suppressors=(
-                (self.non_suppressors & branch_prov.non_suppressors) - merged_sup
+                (self.non_suppressors & branch_prov.non_suppressors)
+                - merged_sup
+                - divergent_restricted_factories
             ),
             stdlib_modules=self.stdlib_modules & branch_prov.stdlib_modules,
             shadowed_builtins=(
@@ -816,6 +860,13 @@ class _SuppressProvenance:
             ),
             non_suppressor_instances=(
                 (self.non_suppressor_instances & branch_prov.non_suppressor_instances)
+                - merged_sup
+            ),
+            pure_non_mutating_instances=(
+                (
+                    self.pure_non_mutating_instances
+                    & branch_prov.pure_non_mutating_instances
+                )
                 - merged_sup
             ),
             suspicious_aliases=(
@@ -893,6 +944,11 @@ class _SuppressProvenance:
                 frozenset()
                 if has_star
                 else self.non_suppressor_instances - cleared_pos
+            ),
+            pure_non_mutating_instances=(
+                frozenset()
+                if has_star
+                else self.pure_non_mutating_instances - cleared_pos
             ),
             suspicious_aliases=(
                 self.suspicious_aliases | frozenset(new_suspicious) | star_demoted

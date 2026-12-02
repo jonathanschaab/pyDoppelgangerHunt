@@ -3635,3 +3635,74 @@ def test_subline_terminal_return_and_relative_future_helper_insertion() -> None:
         mod_lines, ["def _shared(t: Token) -> Token:\n    return t\n"]
     )
     assert ins_idx >= 3
+
+
+def test_multiline_indented_terminal_return_clamped_helper_insertion_and_future_prefix(
+    tmp_path: Path,
+) -> None:
+    """Verifies indented terminal-return column slicing, mid-file import clamping, and __future__ token matching."""
+    from pydoppelgangerhunt.fixer._patch_delegation import (  # pylint: disable=import-outside-toplevel
+        _FilePatchPlan,
+        _has_unconditional_terminal_return,
+        _verify_file_plan_syntax,
+    )
+
+    src = (
+        "def calc_a(x: int) -> int:\n"
+        "    if x > 0:\n"
+        "        a = x * 2\n"
+        "        b = a + 10\n"
+        "        return b\n"
+        "    return 0\n\n"
+        "def calc_b(x: int) -> int:\n"
+        "    if x > 0:\n"
+        "        a = x * 2\n"
+        "        b = a + 10\n"
+        "        return b\n"
+        "    return 0\n"
+    )
+    lines = src.splitlines(keepends=True)
+    assert (
+        _has_unconditional_terminal_return(
+            {"start": 3, "end": 5, "start_col": 8, "end_col": 16, "kind": "clause_branch"},
+            lines,
+        )
+        is True
+    )
+    # Negative control: slice without terminal return returns False
+    assert (
+        _has_unconditional_terminal_return(
+            {"start": 3, "end": 4, "start_col": 8, "end_col": 18, "kind": "clause_branch"},
+            lines,
+        )
+        is False
+    )
+
+    # Top-level comprehension before mid-file import places helper ahead of the caller
+    script_f = tmp_path / "script.py"
+    script_f.write_text(
+        "items = [1, 2, 3]\n"
+        "res1 = [x * 2 + 1 for x in items]\n"
+        "import os\n"
+        "res2 = [x * 2 + 1 for x in items]\n",
+        encoding="utf-8",
+    )
+    patch = generate_refactoring_patch(
+        [(
+            1.0,
+            {"file": str(script_f), "name": "c1", "kind": "comprehension", "start": 2, "end": 2},
+            {"file": str(script_f), "name": "c2", "kind": "comprehension", "start": 4, "end": 4},
+        )],
+        repo_root=str(tmp_path),
+        replace_clones=True,
+    )
+    assert 0 <= patch.find("+def _shared_c1_c2") < patch.find("+res1 = _shared_c1_c2")
+
+    # Module named __future__compat must be ordered AFTER genuine `from __future__ import annotations`
+    plan = _FilePatchPlan(tmp_path / "_common.py", "_common.py", "", is_new_file=True)
+    plan.missing_imports = [
+        "from __future__compat import Helper",
+        "from __future__ import annotations",
+    ]
+    plan.module_helpers = ["def _shared() -> int:\n    return 1\n"]
+    assert _verify_file_plan_syntax(plan, replace_clones=True) is True

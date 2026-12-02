@@ -830,6 +830,7 @@ def _apply_baseline_and_diff_filters(
             policy=diff_policy,
             min_overlap_ratio=min_overlap,
             unit_basis=chosen_basis,
+            repo_root=git_diff_root,
         )
         if args.format == "text":
             print(f"[INFO] Filtered by git diff (policy={diff_policy}): {len(clones)} clone pair(s) touch modified lines.")
@@ -1714,6 +1715,10 @@ def _resolve_cli_run_options(
         "linkage_tolerance",
         0.0,
     )
+    if linkage_tolerance < 0.0:
+        parser.error(
+            f"linkage_tolerance must be >= 0.0, got {linkage_tolerance!r}"
+        )
     if (
         args.max_index_frequency is None
         and "max_index_frequency" in tool_cfg
@@ -2121,7 +2126,7 @@ def _emit_scan_artifacts_and_report(
         )
 
     if args.github_annotations and clones:
-        annotations = format_github_annotations(clones)
+        annotations = format_github_annotations(clones, repo_root=git_worktree_root)
         if annotations:
             ann_stream = (
                 sys.stderr
@@ -2140,7 +2145,7 @@ def _emit_scan_artifacts_and_report(
 
     if args.format in ("sarif", "json"):
         report_data = (
-            format_sarif_report(clones, target, threshold)
+            format_sarif_report(clones, target, threshold, repo_root=git_worktree_root)
             if args.format == "sarif"
             else format_json_report(clones, target, threshold, families=families, stats=stats)
         )

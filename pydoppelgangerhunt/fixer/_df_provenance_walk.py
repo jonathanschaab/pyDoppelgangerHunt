@@ -59,13 +59,16 @@ from pydoppelgangerhunt.fixer._df_non_raising import (
 )
 from pydoppelgangerhunt.fixer._df_prov_exprs import (
     _advance_clause_entry_prov,
+    _advance_match_prior_clause_prov,
     _advance_prov_through_exprs,
     _advance_prov_through_for_header,
     _advance_prov_through_opt_expr,
+    _advance_prov_through_target_leaves,
+    _apply_match_subject_taint,
     _bind_assign_target_provenance,
     _bind_expr_target_provenance,
+    _finalize_handler_provenance,
     _merge_prior_clause_guard_and_binds,
-    _merge_prior_compound_clause_prov,
     _snapshot_rhs_expr_provs,
     _update_import_stmt_provenance,
     _update_suppress_provenance_from_expr_walrus,
@@ -95,7 +98,6 @@ from pydoppelgangerhunt.fixer._df_with_rules import (
     _clear_store_target_provenance,
     _conservatively_update_prov_at_depth_limit,
     _extract_definite_target_names,
-    _extract_shallow_deleted_names,
     _find_ctx_manager_wildcard_match,
     _format_ctx_manager_display_name,
     _has_shallow_unproven_call_or_await,
@@ -319,6 +321,17 @@ def _collect_scope_escaping_into(
                             and _ident_has_suspicious_suppress_token(alias.name)
                         ):
                             acc.susp_targets.add(bound)
+            elif isinstance(sub, (ast.For, ast.AsyncFor)):
+                for_targets = _extract_definite_target_names(sub.target) & escaping
+                if for_targets:
+                    acc.mutated.update(for_targets)
+                    if _is_suppress_alias_target_expr(sub.iter, prov):
+                        if isinstance(sub.target, ast.Name):
+                            acc.sup_targets.update(for_targets)
+                        else:
+                            acc.susp_targets.update(for_targets)
+                    elif _unpack_fallback_rhs_is_suspicious(sub.iter, prov):
+                        acc.susp_targets.update(for_targets)
             elif isinstance(sub, ast.ExceptHandler) and isinstance(sub.name, str):
                 if sub.name in escaping:
                     acc.mutated.add(sub.name)
@@ -597,15 +610,14 @@ def _update_assign_or_delete_stmt_provenance(
         return prov
 
     if isinstance(stmt, ast.Delete):
-        prov = _advance_prov_through_exprs(
+        return _advance_prov_through_target_leaves(
             stmt.targets,
             prov,
             allow_positive=allow_positive,
+            is_conditional=False,
+            leaf_name_mode="clear",
             extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
         )
-        for d_name in _extract_shallow_deleted_names(stmt):
-            prov = prov.clear_name(d_name)
-        return prov
 
     ta_val = getattr(stmt, "value", None)
     if isinstance(ta_val, ast.AST):
@@ -1145,7 +1157,9 @@ def _update_try_handlers_provenance(
     mid_prov = final_prov
     scan_prov = handler_base
 
-    def _eval_handler(h_node: ast.AST) -> Tuple[_SuppressProvenance, bool]:
+    def _eval_handler(
+        h_node: ast.AST,
+    ) -> Tuple[Tuple[_SuppressProvenance, _SuppressProvenance], bool]:
         nonlocal final_prov, mid_prov
         h_name = getattr(h_node, "name", None)
         h_type = getattr(h_node, "type", None)
@@ -1157,19 +1171,19 @@ def _update_try_handlers_provenance(
         )
         h_body = getattr(h_node, "body", ())
         h_res = _walk_child_stmts_prov(h_body, h_entry, ctx)
-        h_exit_prov = (
-            h_res.prov.clear_name(h_name) if isinstance(h_name, str) else h_res.prov
+        h_exit_prov, h_mid_out, final_prov, mid_prov = _finalize_handler_provenance(
+            h_res.prov, h_res.mid_prov, h_name, final_prov, mid_prov
         )
-        final_prov = final_prov.merge_branch_conservative(h_exit_prov)
-        mid_prov = mid_prov.merge_branch_conservative(
-            h_res.mid_prov
-        ).merge_branch_conservative(h_exit_prov)
-        return h_exit_prov, h_res.terminated
+        return (h_exit_prov, h_mid_out), h_res.terminated
 
     def _advance_prior(
-        h_node: ast.AST, h_exit_prov: _SuppressProvenance, chain_trystar: bool
+        h_node: ast.AST,
+        outcome: Tuple[_SuppressProvenance, _SuppressProvenance],
+        chain_trystar: bool,
+        _terminated: bool,
     ) -> None:
         nonlocal scan_prov
+        h_exit_prov, h_mid_out = outcome
         h_type = getattr(h_node, "type", None)
         scan_prov = _merge_prior_clause_guard_and_binds(
             scan_prov,
@@ -1178,7 +1192,9 @@ def _update_try_handlers_provenance(
             extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
         )
         if chain_trystar:
-            scan_prov = scan_prov.merge_branch_conservative(h_exit_prov)
+            scan_prov = scan_prov.merge_branch_conservative(
+                h_mid_out
+            ).merge_branch_conservative(h_exit_prov)
 
     cfg_res = _run_try_handlers_cfg(
         handlers,
@@ -1187,7 +1203,7 @@ def _update_try_handlers_provenance(
         advance_prior_handler=_advance_prior,
     )
     surviving: List[_SuppressProvenance] = [succ_prov] if not succ_term else []
-    surviving.extend(cfg_res.surviving_outcomes)
+    surviving.extend(h_exit for h_exit, _ in cfg_res.surviving_outcomes)
     post_prov = _merge_surviving_branches(
         surviving,
         (final_prov,),
@@ -1275,8 +1291,9 @@ def _update_match_stmt_provenance(
     ctx: _ProvenanceWalkContext,
 ) -> _ProvWalkResult:
     """Updates provenance and termination across a Python 3.10+ Match statement."""
+    subj = getattr(stmt, "subject", None)
     prov = _advance_prov_through_opt_expr(
-        getattr(stmt, "subject", None),
+        subj,
         prov,
         allow_positive=not ctx.in_branch,
         extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
@@ -1291,10 +1308,13 @@ def _update_match_stmt_provenance(
         scan_prov: _SuppressProvenance,
     ) -> Tuple[_SuppressProvenance, bool]:
         nonlocal mid_prov
+        case_base, rem_binds = _apply_match_subject_taint(
+            scan_prov, subj, clause.pattern, clause.bound_names, subject_prov=prov
+        )
         c_res = _update_clause_branch_provenance_with_term(
-            scan_prov,
+            case_base,
             clause.guard_or_header,
-            clause.bound_names,
+            rem_binds,
             clause.body,
             bind_before_header=True,
             strict_with_suppression=ctx.strict_with_suppression,
@@ -1308,9 +1328,11 @@ def _update_match_stmt_provenance(
         clauses,
         initial_prior=prov,
         eval_case=_eval_case,
-        advance_prior=lambda p, cl: _merge_prior_compound_clause_prov(
+        advance_prior=lambda p, cl: _advance_match_prior_clause_prov(
             p,
             cl,
+            subj,
+            subject_prov=prov,
             extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
         ),
     )
@@ -1380,6 +1402,19 @@ def _update_prov_and_term_from_stmt(
             allow_positive=allow_pos,
             extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
         )
+        return _ProvWalkResult(out, out, False)
+    if isinstance(stmt, ast.Assert):
+        out = _merge_conservative_expr_prov(
+            (stmt.test,),
+            prov,
+            extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+        )
+        if stmt.msg is not None:
+            out = _merge_conservative_expr_prov(
+                (stmt.msg,),
+                out,
+                extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+            )
         return _ProvWalkResult(out, out, False)
     walk_ctx = _ProvenanceWalkContext(
         in_branch=in_branch,
@@ -1544,19 +1579,13 @@ def _iter_with_item_provenance_steps(
             else post_expr_prov
         )
         if item.optional_vars is not None:
-            opt_expr_prov = _advance_prov_through_exprs(
+            post_item_prov = _advance_prov_through_target_leaves(
                 (item.optional_vars,),
                 post_enter_prov,
                 allow_positive=False,
+                is_conditional=opt_cond,
+                leaf_name_mode="clear",
                 extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
-            )
-            opt_in_prov = (
-                post_enter_prov.merge_branch_conservative(opt_expr_prov)
-                if opt_cond
-                else opt_expr_prov
-            )
-            post_item_prov = _clear_store_target_provenance(
-                item.optional_vars, opt_in_prov, is_conditional=opt_cond
             )
         else:
             post_item_prov = post_enter_prov

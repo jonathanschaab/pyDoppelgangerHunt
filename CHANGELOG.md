@@ -102,9 +102,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BREAKING** - **Strict Positional Output Alignment & Permuted Output Rejection**:
   `synthesize_shared_helper_code` and `generate_refactoring_patch` (via `resolve_clone_pair_outputs`) strictly pair subroutine outputs by first-store position and reject conflicting positional orders (permuted outputs) or unequal counts.
 - **Downstream Read Analysis Cache Key**: Cache keys incorporate full 256-bit SHA-256 source
-  content digests (hex string), line/column coordinates, candidate outputs, unit inputs, and
-  closure strictness flag. By omitting file path, unit names, and kinds, cache entries are cleanly
-  shared across identical files and clones.
+  content digests (hex string), line/column coordinates, candidate outputs, unit inputs,
+  closure strictness flag (`is_lenient`), subroutine classification (`is_subroutine`), and unit
+  source hash. By omitting file path and unit names, cache entries are cleanly shared across
+  identical files and clones.
 - **Liveness Model Dynamic Reads**: Added `globals()` to dynamic read detection alongside
   `locals()`, `vars()`, `eval()`, `exec()`, and `dir()`.
 - **Intra-Unit Closure Output Capture Rejection**: Rejects generator subroutine extraction

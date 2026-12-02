@@ -88,9 +88,10 @@ def _run_differential_refactoring_case(
         pytest.skip("git executable is required for differential patch application")
 
     case_dir = _ensure_shared_git_repo(tmp_path)
-    fn_b_src = fn_src.replace("def entry(", "def entry_b(", 1)
-    line_offset = len(fn_src.splitlines()) + 1
-    combined_src = f"{fn_src}\n{fn_b_src}"
+    norm_fn_src = fn_src if fn_src.endswith("\n") else f"{fn_src}\n"
+    fn_b_src = norm_fn_src.replace("def entry(", "def entry_b(", 1)
+    line_offset = len(norm_fn_src.splitlines()) + 1
+    combined_src = f"{norm_fn_src}\n{fn_b_src}"
     mod_file = case_dir / f"{case_name}_mod.py"
     mod_file.write_text(combined_src, encoding="utf-8")
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 import ast
 import builtins
 import logging
-from typing import AbstractSet, Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 from pydoppelgangerhunt.config import (
     resolve_closure_strictness_mode,
@@ -91,7 +91,10 @@ def _unit_lies_in_callable_header_expr(
             u_start_col=u_start_col,
             u_end_col=u_end_col,
         )
-        for hdr in iter_nested_scope_header_nodes(node)
+        for hdr in (
+            *iter_nested_scope_header_nodes(node),
+            *getattr(node, "type_params", ()),
+        )
     )
 
 
@@ -222,12 +225,39 @@ def _stmts_enclose_unit(stmts: Sequence[ast.stmt], u_start: int, u_end: int) -> 
     return s_start <= u_start and u_end <= s_end
 
 
+def _collect_scope_dynamic_read_aliases(
+    scope_node: ast.AST,
+    *,
+    is_module_scope: bool,
+) -> FrozenSet[str]:
+    """Collects local alias names bound to dynamic-read builtins or frame inspection helpers."""
+    vis = _DownstreamReadVisitor(
+        0,
+        0,
+        None,
+        is_module_scope=is_module_scope,
+    )
+    if not is_module_scope:
+        outer_locals = _extract_scope_local_names(
+            scope_node,
+            include_classes=False,
+            include_self_name=False,
+        )
+        vis._shadowed_dynamic_builtins.update(  # pylint: disable=protected-access
+            outer_locals & vis._DYNAMIC_READ_FUNCS  # pylint: disable=protected-access
+        )
+    for stmt in _extract_scope_stmts(scope_node):
+        vis.visit(stmt)
+    return frozenset(vis._dynamic_read_aliases)  # pylint: disable=protected-access
+
+
 def _nodes_load_any_name(
     nodes: Iterable[ast.AST],
     names: Set[str],
     *,
     is_module_scope: bool = False,
     pre_unit_captured: AbstractSet[str] = frozenset(),
+    dynamic_aliases: AbstractSet[str] = frozenset(),
 ) -> bool:
     """Checks whether any AST node observes names via load, deletion, aug-assign, reflection, or pre-unit closure."""
     has_captured_output = bool(pre_unit_captured and not names.isdisjoint(pre_unit_captured))
@@ -238,10 +268,12 @@ def _nodes_load_any_name(
             if isinstance(sub, ast.Name):
                 if sub.id in names and isinstance(sub.ctx, (ast.Load, ast.Del)):
                     return True
-                if (
-                    isinstance(sub.ctx, ast.Load)
-                    and sub.id in dynamic_funcs
-                    and (sub.id != "globals" or is_module_scope)
+                if isinstance(sub.ctx, ast.Load) and (
+                    (
+                        sub.id in dynamic_funcs
+                        and (sub.id != "globals" or is_module_scope)
+                    )
+                    or sub.id in dynamic_aliases
                 ):
                     return True
             elif (
@@ -504,6 +536,9 @@ def _enclosing_try_reads_outputs(
     if scope_node is None or not outputs:
         return False
     is_module_scope = isinstance(scope_node, ast.Module)
+    dynamic_aliases = _collect_scope_dynamic_read_aliases(
+        scope_node, is_module_scope=is_module_scope
+    )
     pre_unit_captured = _collect_pre_unit_closures(
         scope_node,
         u_start,
@@ -548,6 +583,7 @@ def _enclosing_try_reads_outputs(
                         outputs,
                         is_module_scope=is_module_scope,
                         pre_unit_captured=pre_unit_captured,
+                        dynamic_aliases=dynamic_aliases,
                     )
 
                 # In body, else, or except blocks, finally executes on abnormal exit (e.g. gen.close()).
@@ -778,6 +814,10 @@ def collect_downstream_read_names(
                 u_start_col=u_start_col,
             )
             visitor.outer_bound.update(outer_locals)
+            if not is_module:
+                visitor._shadowed_dynamic_builtins.update(  # pylint: disable=protected-access
+                    outer_locals & visitor._DYNAMIC_READ_FUNCS  # pylint: disable=protected-access
+                )
             scope_stmts = _extract_scope_stmts(scope_node)
             for stmt in scope_stmts:
                 visitor.visit(stmt)
@@ -796,6 +836,10 @@ def collect_downstream_read_names(
                     u_start_col=u_start_col,
                 )
                 loop_visitor.outer_bound.update(outer_locals)
+                if not is_module:
+                    loop_visitor._shadowed_dynamic_builtins.update(  # pylint: disable=protected-access
+                        outer_locals & loop_visitor._DYNAMIC_READ_FUNCS  # pylint: disable=protected-access
+                    )
                 for stmt in scope_stmts:
                     loop_visitor.visit(stmt)
                 loaded.update(loop_visitor.loaded)
@@ -831,14 +875,13 @@ def collect_downstream_read_names(
                 if candidates is not None:
                     loaded.update(candidates)
                 else:
-                    for name in _extract_scope_local_names(scope_node):
-                        if name not in _BUILTIN_NAMES and not name.startswith("__"):
-                            loaded.add(name)
+                    explicit_locals = _extract_scope_local_names(scope_node)
+                    loaded.update(explicit_locals)
                     for subnode in ast.walk(scope_node):
                         if isinstance(subnode, ast.Name) and isinstance(
                             subnode.ctx, (ast.Store, ast.Load)
                         ):
-                            if (
+                            if subnode.id in explicit_locals or (
                                 subnode.id not in _BUILTIN_NAMES
                                 and not subnode.id.startswith("__")
                             ):

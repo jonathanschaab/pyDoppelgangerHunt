@@ -395,6 +395,11 @@ def _record_aliased_receiver_mutations(
                             curr.func.value, rec_param, alias_to_attrs
                         )
                     )
+                    if (
+                        isinstance(curr.func.value, ast.Name)
+                        and curr.func.value.id == rec_param
+                    ):
+                        stored_attrs.add(curr.func.attr)
                 elif curr.func.attr in _RECEIVER_READONLY_METHODS:
                     is_readonly_call = True
             elif isinstance(curr.func, ast.Name):
@@ -409,6 +414,18 @@ def _record_aliased_receiver_mutations(
                     and curr.func.id not in cur_shadowed
                 ):
                     is_readonly_call = True
+                else:
+                    stored_attrs.update(
+                        _extract_receiver_alias_attrs(
+                            curr.func, rec_param, alias_to_attrs
+                        )
+                    )
+            else:
+                stored_attrs.update(
+                    _extract_receiver_alias_attrs(
+                        curr.func, rec_param, alias_to_attrs
+                    )
+                )
             if not is_readonly_call:
                 _record_call_arg_receiver_attrs(
                     curr, rec_param, alias_to_attrs, stored_attrs
@@ -464,6 +481,7 @@ def _record_receiver_call_mutation(
                 and isinstance(curr.args[0].value, str)
             ):
                 stored_attrs.add(curr.args[0].value)
+                _record_call_arg_receiver_attrs(curr, rec_param, {}, stored_attrs)
                 return False
             return True
         if curr.func.attr in _RECEIVER_MUTATING_METHODS or (
@@ -473,6 +491,11 @@ def _record_receiver_call_mutation(
             call_attr = _extract_receiver_root_attr(curr.func.value, rec_param)
             if call_attr is not None:
                 stored_attrs.add(call_attr)
+            elif (
+                isinstance(curr.func.value, ast.Name)
+                and curr.func.value.id == rec_param
+            ):
+                stored_attrs.add(curr.func.attr)
         elif curr.func.attr in _RECEIVER_READONLY_METHODS:
             is_readonly_call = True
     elif (
@@ -493,11 +516,13 @@ def _record_receiver_call_mutation(
                 stored_attrs.add(curr.args[1].value)
                 if attr_val_ids is not None:
                     attr_val_ids.add(id(target_arg))
+                _record_call_arg_receiver_attrs(curr, rec_param, {}, stored_attrs)
                 return False
             return True
         call_attr = _extract_receiver_root_attr(target_arg, rec_param)
         if call_attr is not None:
             stored_attrs.add(call_attr)
+        _record_call_arg_receiver_attrs(curr, rec_param, {}, stored_attrs)
         return False
     elif (
         isinstance(curr.func, ast.Name)
@@ -505,6 +530,10 @@ def _record_receiver_call_mutation(
         and curr.func.id not in shadowed_builtins
     ):
         is_readonly_call = True
+    else:
+        fn_attr = _extract_receiver_root_attr(curr.func, rec_param)
+        if fn_attr is not None:
+            stored_attrs.add(fn_attr)
     if not is_readonly_call:
         _record_call_arg_receiver_attrs(curr, rec_param, {}, stored_attrs)
     return False
@@ -545,26 +574,38 @@ def _record_receiver_container_mutations(
     return False
 
 
+def _has_unshadowed_single_builtin_decorator(
+    node: Optional[ast.AST],
+    decorator_name: str,
+    *,
+    shadowed_builtins: AbstractSet[str] = frozenset(),
+) -> bool:
+    """Returns True if node carries a single unshadowed builtin decorator (e.g. staticmethod/classmethod)."""
+    decs: Sequence[ast.expr] = getattr(node, "decorator_list", ())
+    if len(decs) != 1:
+        return False
+    d = decs[0]
+    if isinstance(d, ast.Name):
+        return d.id == decorator_name and decorator_name not in shadowed_builtins
+    if (
+        isinstance(d, ast.Attribute)
+        and d.attr == decorator_name
+        and isinstance(d.value, ast.Name)
+        and d.value.id in ("builtins", "__builtins__")
+    ):
+        return d.value.id not in shadowed_builtins
+    return False
+
+
 def _has_staticmethod_decorator(
     node: Optional[ast.AST],
     *,
     shadowed_builtins: AbstractSet[str] = frozenset(),
 ) -> bool:
     """Returns True if node carries a single unshadowed @staticmethod decorator."""
-    decs: Sequence[ast.expr] = getattr(node, "decorator_list", ())
-    if len(decs) != 1:
-        return False
-    d = decs[0]
-    if isinstance(d, ast.Name):
-        return d.id == "staticmethod" and "staticmethod" not in shadowed_builtins
-    if (
-        isinstance(d, ast.Attribute)
-        and d.attr == "staticmethod"
-        and isinstance(d.value, ast.Name)
-        and d.value.id in ("builtins", "__builtins__")
-    ):
-        return d.value.id not in shadowed_builtins
-    return False
+    return _has_unshadowed_single_builtin_decorator(
+        node, "staticmethod", shadowed_builtins=shadowed_builtins
+    )
 
 
 def _extract_method_receiver_param(
@@ -605,7 +646,9 @@ def _extract_callable_receiver_usage(
 
 
 _RECEIVER_TRACKED_BUILTINS: frozenset[str] = (
-    _RECEIVER_ATTR_BUILTINS | _ALIAS_READONLY_CALL_BUILTINS
+    _RECEIVER_ATTR_BUILTINS
+    | _ALIAS_READONLY_CALL_BUILTINS
+    | frozenset({"staticmethod", "classmethod", "builtins", "__builtins__"})
 )
 
 
@@ -619,11 +662,16 @@ def _push_nested_receiver_scope(
     """Handles nested function/lambda/comprehension scoping for receiver usage; returns True if handled."""
     if isinstance(curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
         extra_shadowed: Set[str] = set()
+        sub_tp_names = set(_extract_type_param_names(curr))
         sub_args = getattr(curr, "args", None)
         if isinstance(sub_args, ast.arguments):
             sub_arg_names = _extract_arg_names(sub_args)
             if rec_param in sub_arg_names:
                 stack.extend((h, cur_shadowed) for h in iter_nested_scope_header_nodes(curr))
+                if rec_param not in sub_tp_names:
+                    stack.extend(
+                        (tp, cur_shadowed) for tp in getattr(curr, "type_params", ())
+                    )
                 return True
             extra_shadowed.update(sub_arg_names & _RECEIVER_TRACKED_BUILTINS)
         if isinstance(curr, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -633,9 +681,12 @@ def _push_nested_receiver_scope(
             sub_all_locals = _extract_single_node_local_names(
                 curr, include_globals=True, include_nonlocals=True
             )
-            sub_tp_names = set(_extract_type_param_names(curr))
             if rec_param in sub_locals or rec_param in sub_tp_names:
                 stack.extend((h, cur_shadowed) for h in iter_nested_scope_header_nodes(curr))
+                if rec_param not in sub_tp_names:
+                    stack.extend(
+                        (tp, cur_shadowed) for tp in getattr(curr, "type_params", ())
+                    )
                 return True
             extra_shadowed.update(
                 (sub_all_locals | sub_tp_names) & _RECEIVER_TRACKED_BUILTINS
@@ -882,14 +933,23 @@ def _collect_class_attr_closure_entries(
     return entries
 
 
-def _has_non_plain_method_decorator(node: ast.AST) -> bool:
-    """Returns True if node carries any decorator other than @staticmethod or @classmethod."""
+def _has_non_plain_method_decorator(
+    node: ast.AST,
+    *,
+    shadowed_builtins: AbstractSet[str] = frozenset(),
+) -> bool:
+    """Returns True if node carries any decorator other than unshadowed @staticmethod or @classmethod."""
     for dec in getattr(node, "decorator_list", ()):
         if (
-            isinstance(dec, ast.Name) and dec.id in ("staticmethod", "classmethod")
+            isinstance(dec, ast.Name)
+            and dec.id in ("staticmethod", "classmethod")
+            and dec.id not in shadowed_builtins
         ) or (
             isinstance(dec, ast.Attribute)
             and dec.attr in ("staticmethod", "classmethod")
+            and isinstance(dec.value, ast.Name)
+            and dec.value.id in ("builtins", "__builtins__")
+            and dec.value.id not in shadowed_builtins
         ):
             continue
         return True
@@ -901,6 +961,8 @@ def _method_is_reachable_via_receiver(
     m_store: frozenset[str],
     loaded_attrs: AbstractSet[str],
     stored_attrs: AbstractSet[str],
+    *,
+    shadowed_builtins: AbstractSet[str] = frozenset(),
 ) -> bool:
     """Returns True when receiver attribute reads or writes can invoke or share state with method_node."""
     if loaded_attrs and (
@@ -913,7 +975,9 @@ def _method_is_reachable_via_receiver(
         return False
     if method_node.name in ("__setattr__", "__delattr__"):
         return True
-    if method_node.name in stored_attrs and _has_non_plain_method_decorator(method_node):
+    if method_node.name in stored_attrs and _has_non_plain_method_decorator(
+        method_node, shadowed_builtins=shadowed_builtins
+    ):
         return True
     return any(
         isinstance(dec, ast.Attribute)
@@ -983,7 +1047,11 @@ def _collect_method_receiver_sibling_closures(
                     continue
                 m_load, m_store, m_bare = method_usages[mid]
                 if _method_is_reachable_via_receiver(
-                    m, m_store, reachable_attrs, reachable_stored_attrs
+                    m,
+                    m_store,
+                    reachable_attrs,
+                    reachable_stored_attrs,
+                    shadowed_builtins=shadowed_builtins,
                 ):
                     reachable_method_ids.add(mid)
                     changed = True
@@ -1067,11 +1135,16 @@ def _resolve_enclosing_receiver_shadowed_builtins(
     fn_node: ast.AST,
     mod_tree: Optional[ast.AST],
     enclosing_scopes: Sequence[ast.AST],
+    *,
+    enclosing_classes: Sequence[ast.ClassDef] = (),
 ) -> frozenset[str]:
-    """Returns receiver-attr and read-only builtin names shadowed in fn_node or its enclosing scopes."""
+    """Returns receiver-attr and read-only builtin names shadowed in fn_node, enclosing scopes, or enclosing classes."""
     enc_scope_ctx = _get_fn_scope_context(
         fn_node, mod_tree=mod_tree, enclosing_scopes=enclosing_scopes
     )
     if enc_scope_ctx.has_star_import:
         return _RECEIVER_TRACKED_BUILTINS
-    return frozenset(enc_scope_ctx.shadowed_names & _RECEIVER_TRACKED_BUILTINS)
+    shadowed = set(enc_scope_ctx.shadowed_names & _RECEIVER_TRACKED_BUILTINS)
+    for cls_node in enclosing_classes:
+        shadowed.update(_extract_single_node_local_names(cls_node) & _RECEIVER_TRACKED_BUILTINS)
+    return frozenset(shadowed)

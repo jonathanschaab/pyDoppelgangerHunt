@@ -95,6 +95,109 @@ _PY310_PLUS_DATACLASS_KWARGS: FrozenSet[str] = frozenset(
     {"slots", "kw_only", "match_args", "weakref_slot"}
 )
 
+_PY39_BUILTIN_TYPE_NAMES: FrozenSet[str] = frozenset(
+    {
+        "bool",
+        "bytearray",
+        "bytes",
+        "complex",
+        "dict",
+        "float",
+        "frozenset",
+        "int",
+        "list",
+        "memoryview",
+        "object",
+        "range",
+        "set",
+        "slice",
+        "str",
+        "tuple",
+        "type",
+        "BaseException",
+        "Exception",
+    }
+)
+
+_TYPING_NON_TYPE_CALLABLES: FrozenSet[str] = frozenset(
+    {
+        "cast",
+        "assert_never",
+        "assert_type",
+        "clear_overloads",
+        "dataclass_transform",
+        "final",
+        "get_args",
+        "get_origin",
+        "get_overloads",
+        "get_type_hints",
+        "is_typeddict",
+        "no_type_check",
+        "no_type_check_decorator",
+        "overload",
+        "override",
+        "reveal_type",
+        "runtime_checkable",
+        "NewType",
+        "TypeVar",
+        "ParamSpec",
+        "TypeVarTuple",
+    }
+)
+
+_KNOWN_SUBSCRIPTABLE_TYPE_NAMES: FrozenSet[str] = frozenset(
+    {
+        "AbstractSet",
+        "Annotated",
+        "AsyncGenerator",
+        "AsyncIterable",
+        "AsyncIterator",
+        "Awaitable",
+        "Callable",
+        "ChainMap",
+        "ClassVar",
+        "Collection",
+        "Container",
+        "ContextManager",
+        "Coroutine",
+        "Counter",
+        "DefaultDict",
+        "Deque",
+        "Dict",
+        "Final",
+        "FrozenSet",
+        "Generator",
+        "Generic",
+        "ItemsView",
+        "Iterable",
+        "Iterator",
+        "KeysView",
+        "List",
+        "Mapping",
+        "MappingView",
+        "Match",
+        "MutableMapping",
+        "MutableSequence",
+        "MutableSet",
+        "Optional",
+        "OrderedDict",
+        "Pattern",
+        "Reversible",
+        "Sequence",
+        "Set",
+        "Tuple",
+        "Type",
+        "Union",
+        "ValuesView",
+        "dict",
+        "frozenset",
+        "list",
+        "set",
+        "tuple",
+        "type",
+    }
+)
+
 
 def _extract_sys_version_target(node: ast.AST) -> Optional[bool]:
     """Returns False for sys.version_info, True for sys.version_info[:2], or None."""
@@ -356,6 +459,111 @@ def _find_py310_parenthesized_with_errors(text: str, rel_path: str) -> List[str]
     return errors
 
 
+def _extract_string_quote_delim(raw_token: str) -> str:
+    """Extracts the opening quote delimiter (`\"`, `'`, `\"\"\"`, or `'''`) from a string/f-string token."""
+    body = raw_token.lstrip("fFrRuUbB")
+    if body.startswith(('"""', "'''")):
+        return body[:3]
+    return body[:1]
+
+
+def _find_py312_pep701_fstring_errors(text: str, rel_path: str) -> List[str]:
+    """Detects Python 3.12+ PEP 701 f-string syntax (quote reuse, backslashes, comments, newlines)."""
+    fstart_tok = getattr(tokenize, "FSTRING_START", None)
+    fend_tok = getattr(tokenize, "FSTRING_END", None)
+    if fstart_tok is None or fend_tok is None:
+        return []
+    if "f" not in text and "F" not in text:
+        return []
+    errors: List[str] = []
+    f_stack: List[Tuple[str, int]] = []
+    reported_lines: Set[Tuple[int, str]] = set()
+
+    def _add_err(line_no: int, kind: str, msg: str) -> None:
+        key = (line_no, kind)
+        if key not in reported_lines:
+            reported_lines.add(key)
+            errors.append(f"{rel_path}:{line_no}: {msg}")
+
+    try:
+        tok_iter = tokenize.generate_tokens(io.StringIO(text).readline)
+        for tok in tok_iter:
+            tok_type = tok.type
+            tok_str = tok.string
+            line_no = tok.start[0]
+            if tok_type == fstart_tok:
+                delim = _extract_string_quote_delim(tok_str)
+                if f_stack and f_stack[-1][1] > 0:
+                    if any(outer_q in delim for outer_q, _ in f_stack):
+                        _add_err(
+                            line_no,
+                            "quote",
+                            "PEP 701 f-string quote reuse inside '{...}' requires Python 3.12+",
+                        )
+                f_stack.append((delim, 0))
+            elif tok_type == fend_tok:
+                if f_stack:
+                    f_stack.pop()
+            elif f_stack:
+                if tok_type == tokenize.OP and tok_str == "{":
+                    outer_q, depth = f_stack[-1]
+                    f_stack[-1] = (outer_q, depth + 1)
+                elif tok_type == tokenize.OP and tok_str == "}":
+                    outer_q, depth = f_stack[-1]
+                    f_stack[-1] = (outer_q, max(0, depth - 1))
+                elif f_stack[-1][1] > 0:
+                    if tok_type == tokenize.STRING:
+                        s_delim = _extract_string_quote_delim(tok_str)
+                        if any(outer_q in s_delim for outer_q, _ in f_stack):
+                            _add_err(
+                                line_no,
+                                "quote",
+                                "PEP 701 f-string quote reuse inside '{...}' requires Python 3.12+",
+                            )
+                    if "\\" in tok_str:
+                        _add_err(
+                            line_no,
+                            "backslash",
+                            "PEP 701 backslash inside f-string '{...}' expression requires Python 3.12+",
+                        )
+                    elif tok_type == tokenize.COMMENT:
+                        _add_err(
+                            line_no,
+                            "comment",
+                            "PEP 701 comment inside f-string '{...}' expression requires Python 3.12+",
+                        )
+                    elif tok_type == tokenize.NL and any(
+                        len(outer_q) == 1 for outer_q, _ in f_stack
+                    ):
+                        _add_err(
+                            line_no,
+                            "newline",
+                            "PEP 701 multiline expression inside single-quoted f-string requires Python 3.12+",
+                        )
+    except (tokenize.TokenError, IndentationError):
+        return errors
+    return errors
+
+
+def _find_py311_starred_subscript_errors(tree: ast.AST, rel_path: str) -> List[str]:
+    """Detects Python 3.11+ PEP 646 starred expressions inside subscript slices."""
+    errors: List[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Subscript):
+            continue
+        slc = node.slice
+        has_starred = isinstance(slc, ast.Starred) or (
+            isinstance(slc, ast.Tuple)
+            and any(isinstance(elt, ast.Starred) for elt in slc.elts)
+        )
+        if has_starred:
+            lineno = getattr(node, "lineno", 1) or 1
+            errors.append(
+                f"{rel_path}:{lineno}: Starred expression in subscript (PEP 646) requires Python 3.11+"
+            )
+    return errors
+
+
 def _is_type_checking_test(test: ast.AST) -> bool:
     """Returns True when test is `TYPE_CHECKING` or `typing.TYPE_CHECKING`."""
     if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
@@ -370,12 +578,40 @@ def _is_type_checking_test(test: ast.AST) -> bool:
     return False
 
 
-def _expr_contains_bitor(node: ast.AST) -> bool:
-    """Returns True when node contains a bitwise-OR (`|`) binary operator."""
-    return any(
-        isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr)
-        for sub in ast.walk(node)
-    )
+def _expr_contains_bitor(
+    node: ast.AST, *, allow_arbitrary_subscript: bool = False
+) -> bool:
+    """Returns True when a type expression contains a PEP 604 union pipe (`|`), ignoring value expressions."""
+    if isinstance(node, ast.BinOp):
+        if isinstance(node.op, ast.BitOr):
+            return True
+        return _expr_contains_bitor(
+            node.left, allow_arbitrary_subscript=allow_arbitrary_subscript
+        ) or _expr_contains_bitor(
+            node.right, allow_arbitrary_subscript=allow_arbitrary_subscript
+        )
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return any(
+            _expr_contains_bitor(elt, allow_arbitrary_subscript=allow_arbitrary_subscript)
+            for elt in node.elts
+        )
+    if isinstance(node, ast.Subscript):
+        base_name = _call_target_name(node.value)
+        leaf = base_name.rsplit(".", 1)[-1] if base_name is not None else ""
+        if leaf == "Annotated":
+            if isinstance(node.slice, ast.Tuple) and node.slice.elts:
+                return _expr_contains_bitor(
+                    node.slice.elts[0], allow_arbitrary_subscript=True
+                )
+            return False
+        if leaf == "Literal":
+            return False
+        if allow_arbitrary_subscript or leaf in _KNOWN_SUBSCRIPTABLE_TYPE_NAMES:
+            return _expr_contains_bitor(
+                node.slice, allow_arbitrary_subscript=allow_arbitrary_subscript
+            )
+        return False
+    return False
 
 
 def _call_target_name(func: ast.AST) -> Optional[str]:
@@ -433,14 +669,26 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
         self._module_aliases.pop()
         self._symbol_aliases.pop()
 
+    def _iter_visible_scope_indices(self) -> List[int]:
+        """Returns scope indices visible from the current lexical scope under PEP 227."""
+        top = len(self._scope_kinds) - 1
+        return [
+            idx
+            for idx in range(top, -1, -1)
+            if idx == top or self._scope_kinds[idx] != "class"
+        ]
+
     def _is_locally_bound(self, name: str) -> bool:
-        return any(name in scope for scope in self._bound_scopes)
+        return any(
+            name in self._bound_scopes[idx]
+            for idx in self._iter_visible_scope_indices()
+        )
 
     def _is_attr_guarded_by_hasattr(self, local_obj: str, attr: str) -> bool:
         return any((local_obj, attr) in frame for frame in self._guarded_hasattrs)
 
     def _resolve_module_name(self, name: str) -> Optional[str]:
-        for idx in range(len(self._module_aliases) - 1, -1, -1):
+        for idx in self._iter_visible_scope_indices():
             if name in self._module_aliases[idx]:
                 return self._module_aliases[idx][name]
             if name in self._symbol_aliases[idx]:
@@ -453,7 +701,7 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
         if target is None:
             return None
         if "." not in target:
-            for idx in range(len(self._symbol_aliases) - 1, -1, -1):
+            for idx in self._iter_visible_scope_indices():
                 if target in self._symbol_aliases[idx]:
                     return self._symbol_aliases[idx][target]
                 if target in self._module_aliases[idx]:
@@ -467,13 +715,45 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
             return None
         return f"{resolved_root}.{rest}"
 
+    def _is_known_runtime_type_expr(self, expr: ast.AST) -> bool:
+        """Returns True when expr is an unshadowed builtin or typing/collections.abc type expression."""
+        if isinstance(expr, ast.Constant) and expr.value is None:
+            return True
+        if isinstance(expr, ast.Name):
+            if expr.id in _PY39_BUILTIN_TYPE_NAMES and not self._is_locally_bound(
+                expr.id
+            ):
+                return True
+            resolved = self._resolve_call_target(expr.id)
+            if resolved and "." in resolved:
+                mod, attr = resolved.split(".", 1)
+                if mod in ("typing", "typing_extensions", "collections.abc"):
+                    return attr not in _TYPING_NON_TYPE_CALLABLES
+            return False
+        if isinstance(expr, ast.Attribute):
+            resolved = self._resolve_call_target(_call_target_name(expr))
+            if resolved and "." in resolved:
+                mod, attr = resolved.split(".", 1)
+                if mod in ("typing", "typing_extensions", "collections.abc"):
+                    return attr not in _TYPING_NON_TYPE_CALLABLES
+            return False
+        if isinstance(expr, ast.Subscript):
+            return self._is_known_runtime_type_expr(expr.value)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+            return self._is_known_runtime_type_expr(
+                expr.left
+            ) or self._is_known_runtime_type_expr(expr.right)
+        return False
+
     def _visit_annotation(
         self, node: Optional[ast.AST], *, evaluated_at_runtime: bool
     ) -> None:
         if node is None:
             return
         if evaluated_at_runtime and not self._has_future_annotations:
-            if self._guarded_depth == 0 and _expr_contains_bitor(node):
+            if self._guarded_depth == 0 and _expr_contains_bitor(
+                node, allow_arbitrary_subscript=True
+            ):
                 self._report(
                     node,
                     "PEP 604 union syntax in runtime-evaluated annotation requires Python 3.10+ "
@@ -541,10 +821,23 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
         self._push_scope("function", param_names | body_all, param_names | body_non_imp)
         if is_skipif_guarded:
             self._guarded_depth += 1
+        saved_try = (
+            self._try_mod_import_depth,
+            self._try_sym_import_depth,
+            self._try_attr_depth,
+        )
+        self._try_mod_import_depth = 0
+        self._try_sym_import_depth = 0
+        self._try_attr_depth = 0
         try:
             for stmt in node.body:
                 self.visit(stmt)
         finally:
+            (
+                self._try_mod_import_depth,
+                self._try_sym_import_depth,
+                self._try_attr_depth,
+            ) = saved_try
             if is_skipif_guarded:
                 self._guarded_depth -= 1
             self._pop_scope()
@@ -556,11 +849,13 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
             self.visit(base)
         for kw in node.keywords:
             self.visit(kw)
-        cls_all, cls_non_imp = _collect_scope_bound_names(node.body)
-        self._push_scope("class", cls_all, cls_non_imp)
+        self._push_scope("class", set(), set())
         try:
             for stmt in node.body:
                 self.visit(stmt)
+                s_all, s_non_imp = _collect_scope_bound_names([stmt])
+                self._bound_scopes[-1].update(s_all)
+                self._non_import_locals[-1].update(s_non_imp)
         finally:
             self._pop_scope()
 
@@ -578,9 +873,22 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
         )
         param_names = {arg.arg for arg in all_args}
         self._push_scope("lambda", param_names, set(param_names))
+        saved_try = (
+            self._try_mod_import_depth,
+            self._try_sym_import_depth,
+            self._try_attr_depth,
+        )
+        self._try_mod_import_depth = 0
+        self._try_sym_import_depth = 0
+        self._try_attr_depth = 0
         try:
             self.visit(node.body)
         finally:
+            (
+                self._try_mod_import_depth,
+                self._try_sym_import_depth,
+                self._try_attr_depth,
+            ) = saved_try
             self._pop_scope()
 
     def _visit_comprehension_node(
@@ -657,15 +965,23 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
             self._guarded_depth == 0
             and self._in_annotation == 0
             and isinstance(node.op, ast.BitOr)
-            and (
+        ):
+            if (
                 (isinstance(node.left, ast.Constant) and node.left.value is None)
                 or (isinstance(node.right, ast.Constant) and node.right.value is None)
-            )
-        ):
-            self._report(
-                node,
-                "PEP 604 union syntax with None (T | None) requires Python 3.10+",
-            )
+            ):
+                self._report(
+                    node,
+                    "PEP 604 union syntax with None (T | None) requires Python 3.10+",
+                )
+            elif (
+                self._is_known_runtime_type_expr(node.left)
+                or self._is_known_runtime_type_expr(node.right)
+            ):
+                self._report(
+                    node,
+                    "PEP 604 union syntax (A | B) requires Python 3.10+",
+                )
         self.generic_visit(node)
 
     def visit_If(self, node: ast.If) -> None:
@@ -792,6 +1108,17 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         if node.level != 0 or not node.module:
+            for alias in node.names:
+                if alias.name != "*":
+                    local_name = alias.asname or alias.name
+                    if self._bound_scopes:
+                        self._bound_scopes[-1].add(local_name)
+                    if self._non_import_locals:
+                        self._non_import_locals[-1].add(local_name)
+                    if self._module_aliases:
+                        self._module_aliases[-1].pop(local_name, None)
+                    if self._symbol_aliases:
+                        self._symbol_aliases[-1].pop(local_name, None)
             return
         for alias in node.names:
             if alias.name != "*":
@@ -873,7 +1200,9 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
                         if kw.arg == "typ":
                             cast_typ = kw.value
                             break
-                if cast_typ is not None and _expr_contains_bitor(cast_typ):
+                if cast_typ is not None and _expr_contains_bitor(
+                    cast_typ, allow_arbitrary_subscript=True
+                ):
                     self._report(
                         node,
                         "PEP 604 union syntax in typing.cast(A | B, ...) requires Python 3.10+",
@@ -881,9 +1210,18 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
             elif target in ("TypeVar", "typing.TypeVar", "typing_extensions.TypeVar"):
                 tv_exprs: List[ast.AST] = list(node.args[1:])
                 for kw in node.keywords:
-                    if kw.arg in ("bound", "default"):
+                    if kw.arg == "default":
+                        self._report(
+                            node,
+                            "typing.TypeVar(..., default=...) requires Python 3.13+",
+                        )
                         tv_exprs.append(kw.value)
-                if any(_expr_contains_bitor(expr) for expr in tv_exprs):
+                    elif kw.arg == "bound":
+                        tv_exprs.append(kw.value)
+                if any(
+                    _expr_contains_bitor(expr, allow_arbitrary_subscript=True)
+                    for expr in tv_exprs
+                ):
                     self._report(
                         node,
                         "PEP 604 union syntax in typing.TypeVar(...) requires Python 3.10+",
@@ -897,7 +1235,9 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
                         if kw.arg == "tp":
                             nt_typ = kw.value
                             break
-                if nt_typ is not None and _expr_contains_bitor(nt_typ):
+                if nt_typ is not None and _expr_contains_bitor(
+                    nt_typ, allow_arbitrary_subscript=True
+                ):
                     self._report(
                         node,
                         "PEP 604 union syntax in typing.NewType(...) requires Python 3.10+",
@@ -944,6 +1284,8 @@ def check_paths(
                 syntax_errors.append(f"{rel_str}:{exc.lineno}: {exc.msg}")
                 continue
             syntax_errors.extend(_find_py310_parenthesized_with_errors(text, rel_str))
+            syntax_errors.extend(_find_py312_pep701_fstring_errors(text, rel_str))
+            syntax_errors.extend(_find_py311_starred_subscript_errors(tree, rel_str))
             visitor = _Py39RuntimeVisitor(
                 rel_str, has_future_annotations=_has_future_annotations(tree)
             )

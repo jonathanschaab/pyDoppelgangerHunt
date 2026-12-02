@@ -113,10 +113,49 @@ def normalize_lexical_posix(
         norm = unicodedata.normalize("NFC", norm)
 
     # Normalize Windows drive letters (e.g. c:/ -> C:/)
-    if len(norm) >= 2 and norm[1] == ":" and norm[0].isascii() and norm[0].isalpha():
+    if _has_windows_drive_prefix(norm):
         norm = norm[0].upper() + norm[1:]
 
     return norm
+
+
+def _has_windows_drive_prefix(path_posix: str) -> bool:
+    """Returns True when path_posix starts with an ASCII Windows drive letter and colon (e.g. 'C:')."""
+    return (
+        len(path_posix) >= 2
+        and path_posix[1] == ":"
+        and path_posix[0].isascii()
+        and path_posix[0].isalpha()
+    )
+
+
+def _collapse_absolute_lexical_posix(path_posix: str) -> str:
+    """Collapses '.' and '..' segments in an absolute POSIX, UNC, or Windows drive path."""
+    if _has_windows_drive_prefix(path_posix):
+        drive = path_posix[:2]
+        rest = path_posix[2:] or "/"
+        norm_rest = posixpath.normpath(rest)
+        if norm_rest.startswith("//") and not rest.startswith("//"):
+            norm_rest = "/" + norm_rest.lstrip("/")
+        if not norm_rest.startswith("/"):
+            norm_rest = "/" + norm_rest
+        return drive + norm_rest
+    if _is_unc_prefix(path_posix):
+        parts = [p for p in path_posix[2:].split("/") if p]
+        if len(parts) >= 2:
+            prefix = "//" + parts[0] + "/" + parts[1]
+            tail = "/".join(parts[2:])
+            norm_tail = posixpath.normpath("/" + tail) if tail else ""
+            if norm_tail.startswith("//"):
+                norm_tail = "/" + norm_tail.lstrip("/")
+            return prefix + ("" if norm_tail in ("", "/") else norm_tail)
+        return path_posix
+    if path_posix.startswith("/"):
+        norm_abs = posixpath.normpath(path_posix)
+        if norm_abs.startswith("//"):
+            norm_abs = "/" + norm_abs.lstrip("/")
+        return norm_abs
+    return path_posix
 
 
 def _resolve_relative_segments(rel: str) -> Optional[str]:
@@ -144,12 +183,16 @@ def _is_unc_prefix(path_posix: str) -> bool:
 
 def _is_windows_drive_relative(path_posix: str) -> bool:
     """Returns True for Windows drive-relative paths like 'C:foo.py' or 'D:'."""
-    return (
-        len(path_posix) >= 2
-        and path_posix[1] == ":"
-        and path_posix[0].isascii()
-        and path_posix[0].isalpha()
-        and (len(path_posix) == 2 or path_posix[2] != "/")
+    return _has_windows_drive_prefix(path_posix) and (
+        len(path_posix) == 2 or path_posix[2] != "/"
+    )
+
+
+def _is_absolute_lexical_posix(path_posix: str) -> bool:
+    """Returns True for absolute POSIX, UNC, or Windows drive-rooted paths."""
+    return path_posix.startswith("/") or (
+        _has_windows_drive_prefix(path_posix)
+        and (len(path_posix) == 2 or path_posix[2] == "/")
     )
 
 
@@ -185,13 +228,26 @@ def lexical_relative_to(
         return _resolve_relative_segments(p_clean.lstrip("/"))
 
     if not b_clean:
-        is_abs = p_clean.startswith("/") or (len(p_clean) >= 2 and p_clean[1] == ":")
+        is_abs = p_clean.startswith("/") or _has_windows_drive_prefix(p_clean)
         return None if is_abs else _resolve_relative_segments(p_clean)
 
     if p_clean.startswith("/") != b_clean.startswith("/") or _is_unc_prefix(
         p_clean
     ) != _is_unc_prefix(b_clean):
         return None
+
+    if _is_absolute_lexical_posix(p_clean) and _is_absolute_lexical_posix(b_clean):
+        p_clean = _collapse_absolute_lexical_posix(p_clean).rstrip("/")
+        b_clean = _collapse_absolute_lexical_posix(b_clean).rstrip("/")
+    elif not _is_absolute_lexical_posix(p_clean) and not _is_absolute_lexical_posix(b_clean):
+        p_rel_norm = _resolve_relative_segments(p_clean)
+        b_rel_norm = _resolve_relative_segments(b_clean)
+        if p_rel_norm is None or b_rel_norm is None:
+            return None
+        p_clean = p_rel_norm
+        b_clean = b_rel_norm
+        if not b_clean:
+            return p_clean
 
     p_segs = [seg for seg in p_clean.split("/") if seg]
     b_segs = [seg for seg in b_clean.split("/") if seg]
@@ -221,30 +277,8 @@ def _normalize_joined_lexical_path(base: str, rel: str) -> str:
     joined = _join_lexical_posix(base, rel)
     if not joined:
         return ""
-    if len(joined) >= 2 and joined[1] == ":" and joined[0].isascii() and joined[0].isalpha():
-        drive = joined[:2]
-        rest = joined[2:] or "/"
-        norm_rest = posixpath.normpath(rest)
-        if norm_rest.startswith("//") and not rest.startswith("//"):
-            norm_rest = "/" + norm_rest.lstrip("/")
-        if not norm_rest.startswith("/"):
-            norm_rest = "/" + norm_rest
-        return drive + norm_rest
-    if _is_unc_prefix(joined):
-        parts = [p for p in joined[2:].split("/") if p]
-        if len(parts) >= 2:
-            prefix = "//" + parts[0] + "/" + parts[1]
-            tail = "/".join(parts[2:])
-            norm_tail = posixpath.normpath("/" + tail) if tail else ""
-            if norm_tail.startswith("//"):
-                norm_tail = "/" + norm_tail.lstrip("/")
-            return prefix + ("" if norm_tail in ("", "/") else norm_tail)
-        return joined
-    if joined.startswith("/"):
-        norm_abs = posixpath.normpath(joined)
-        if norm_abs.startswith("//"):
-            norm_abs = "/" + norm_abs.lstrip("/")
-        return norm_abs
+    if _is_absolute_lexical_posix(joined):
+        return _collapse_absolute_lexical_posix(joined)
     return posixpath.normpath(joined)
 
 
@@ -306,7 +340,7 @@ def _normalize_root_directory(
     """
     root_str = _coerce_fspath_str(root)
     norm_raw = normalize_lexical_posix(root_str)
-    has_drive = len(norm_raw) >= 2 and norm_raw[1] == ":"
+    has_drive = _has_windows_drive_prefix(norm_raw)
     is_unc = norm_raw.startswith("//") and is_windows
 
     if (has_drive or is_unc) and os.name != "nt":
@@ -529,7 +563,7 @@ class CanonicalPathResolver:
         is_abs = (
             p.is_absolute()
             or norm.startswith("/")
-            or (len(norm) >= 3 and norm[1] == ":" and norm[2] == "/")
+            or (_has_windows_drive_prefix(norm) and len(norm) >= 3 and norm[2] == "/")
         )
 
         if is_abs:
@@ -538,11 +572,12 @@ class CanonicalPathResolver:
                 self.is_windows
                 and abs_lex.startswith("/")
                 and not abs_lex.startswith("//")
-                and not (len(abs_lex) >= 2 and abs_lex[1] == ":")
-                and len(self.target_lexical) >= 2
-                and self.target_lexical[1] == ":"
+                and not _has_windows_drive_prefix(abs_lex)
+                and _has_windows_drive_prefix(self.target_lexical)
             ):
                 abs_lex = self.target_lexical[:2] + abs_lex
+            if _is_absolute_lexical_posix(abs_lex):
+                abs_lex = _collapse_absolute_lexical_posix(abs_lex)
             rel_target = lexical_relative_to(abs_lex, self.target_lexical, case_fold=self.case_fold)
             if rel_target is None and self.target_raw_lexical != self.target_lexical:
                 rel_target = lexical_relative_to(
@@ -586,43 +621,63 @@ class CanonicalPathResolver:
                 if resolved_rel != norm
                 else _join_lexical_posix(self.repo_lexical, norm)
             )
-            repo_rel = resolved_rel
-            if resolved_rel is None:
-                target_rel = (
-                    lexical_relative_to(abs_lex, self.target_lexical, case_fold=self.case_fold)
-                    if abs_lex and self.target_lexical
-                    else None
-                )
-            elif self.target_in_repo is not None:
-                if self.target_in_repo:
-                    target_rel = lexical_relative_to(
-                        resolved_rel, self.target_in_repo, case_fold=self.case_fold
-                    )
-                else:
-                    target_rel = resolved_rel
-            else:
-                target_rel = None
-        else:
-            abs_lex = (
-                _normalize_joined_lexical_path(self.target_lexical, norm)
-                if resolved_rel != norm
-                else _join_lexical_posix(self.target_lexical, norm)
-            )
-            target_rel = resolved_rel
             if resolved_rel is None:
                 repo_rel = (
                     lexical_relative_to(abs_lex, self.repo_lexical, case_fold=self.case_fold)
                     if abs_lex and self.repo_lexical
                     else None
                 )
-            elif self.target_in_repo is not None:
-                repo_rel = (
-                    f"{self.target_in_repo}/{resolved_rel}"
-                    if self.target_in_repo and resolved_rel
-                    else (self.target_in_repo if self.target_in_repo else resolved_rel)
+                target_rel = (
+                    lexical_relative_to(abs_lex, self.target_lexical, case_fold=self.case_fold)
+                    if abs_lex and self.target_lexical
+                    else None
                 )
             else:
-                repo_rel = None
+                repo_rel = resolved_rel
+                if self.target_in_repo is not None:
+                    if self.target_in_repo:
+                        target_rel = lexical_relative_to(
+                            resolved_rel, self.target_in_repo, case_fold=self.case_fold
+                        )
+                    else:
+                        target_rel = resolved_rel
+                else:
+                    target_rel = (
+                        lexical_relative_to(abs_lex, self.target_lexical, case_fold=self.case_fold)
+                        if abs_lex and self.target_lexical
+                        else None
+                    )
+        else:
+            abs_lex = (
+                _normalize_joined_lexical_path(self.target_lexical, norm)
+                if resolved_rel != norm
+                else _join_lexical_posix(self.target_lexical, norm)
+            )
+            if resolved_rel is None:
+                target_rel = (
+                    lexical_relative_to(abs_lex, self.target_lexical, case_fold=self.case_fold)
+                    if abs_lex and self.target_lexical
+                    else None
+                )
+                repo_rel = (
+                    lexical_relative_to(abs_lex, self.repo_lexical, case_fold=self.case_fold)
+                    if abs_lex and self.repo_lexical
+                    else None
+                )
+            else:
+                target_rel = resolved_rel
+                if self.target_in_repo is not None:
+                    repo_rel = (
+                        f"{self.target_in_repo}/{resolved_rel}"
+                        if self.target_in_repo and resolved_rel
+                        else (self.target_in_repo if self.target_in_repo else resolved_rel)
+                    )
+                else:
+                    repo_rel = (
+                        lexical_relative_to(abs_lex, self.repo_lexical, case_fold=self.case_fold)
+                        if abs_lex and self.repo_lexical
+                        else None
+                    )
 
         res = CanonicalPath(
             raw=raw_str,
@@ -903,20 +958,14 @@ class CanonicalPathResolver:
         if not unit_file or not diff_keys:
             return False
 
-        explicit_subsets = (
-            (diff_target_keys is not None and diff_repo_keys is not None)
-            or (
-                hasattr(diff_keys, "diff_target_keys")
-                and hasattr(diff_keys, "diff_repo_keys")
-            )
-        )
         dt_keys, dr_keys = self._resolve_coordinate_diff_keys(
             diff_keys, diff_target_keys, diff_repo_keys
         )
-        if has_tagged is None and isinstance(diff_keys, DiffPathKeySet):
-            has_tagged = diff_keys.has_tagged
+        eff_has_tagged = has_tagged
+        if eff_has_tagged is None and isinstance(diff_keys, DiffPathKeySet):
+            eff_has_tagged = diff_keys.has_tagged
 
-        if has_tagged is None or dt_keys is None or dr_keys is None:
+        if eff_has_tagged is None or dt_keys is None or dr_keys is None:
             cached = self._tagged_keys_cache
             diff_id = id(diff_keys)
             diff_len = len(diff_keys)
@@ -936,42 +985,53 @@ class CanonicalPathResolver:
                     cache_valid = True
 
             if cache_valid and cached is not None:
-                if has_tagged is None:
-                    has_tagged = cached[3]
-                if dt_keys is None:
-                    dt_keys = cached[4]
-                if dr_keys is None:
-                    dr_keys = cached[5]
+                intrinsic_has_tagged = cached[3]
+                intrinsic_dt = cached[4]
+                intrinsic_dr = cached[5]
             else:
-                if has_tagged is None:
-                    has_tagged = any(k.startswith(("repo:", "target:")) for k in diff_keys)
+                intrinsic_has_tagged = (
+                    diff_keys.has_tagged
+                    if isinstance(diff_keys, DiffPathKeySet)
+                    else any(k.startswith(("repo:", "target:")) for k in diff_keys)
+                )
                 sample_key = next(iter(diff_keys), None) if diff_keys else None
-                if not explicit_subsets:
-                    dt_keys = None
-                    dr_keys = None
-                if has_tagged and (dt_keys is None or dr_keys is None):
-                    dt_keys = {k[7:] for k in diff_keys if k.startswith("target:")}
-                    dr_keys = {k[5:] for k in diff_keys if k.startswith("repo:")}
+                if intrinsic_has_tagged:
+                    if isinstance(diff_keys, DiffPathKeySet):
+                        intrinsic_dt = diff_keys.diff_target_keys
+                        intrinsic_dr = diff_keys.diff_repo_keys
+                    else:
+                        intrinsic_dt = {k[7:] for k in diff_keys if k.startswith("target:")}
+                        intrinsic_dr = {k[5:] for k in diff_keys if k.startswith("repo:")}
+                else:
+                    intrinsic_dt = None
+                    intrinsic_dr = None
                 snapshot = diff_keys if isinstance(diff_keys, frozenset) else frozenset(diff_keys)
-                if self._bound_diff_id == diff_id and not explicit_subsets:
-                    self.diff_target_keys = dt_keys
-                    self.diff_repo_keys = dr_keys
+                if self._bound_diff_id == diff_id:
+                    self.diff_target_keys = intrinsic_dt
+                    self.diff_repo_keys = intrinsic_dr
                 self._tagged_keys_cache = (
                     diff_id,
                     diff_len,
                     sample_key,
-                    bool(has_tagged),
-                    dt_keys,
-                    dr_keys,
+                    bool(intrinsic_has_tagged),
+                    intrinsic_dt,
+                    intrinsic_dr,
                     snapshot,
                 )
+
+            if eff_has_tagged is None:
+                eff_has_tagged = intrinsic_has_tagged
+            if dt_keys is None:
+                dt_keys = intrinsic_dt
+            if dr_keys is None:
+                dr_keys = intrinsic_dr
 
         if self._probe_keys_in_diff(
             self.target_key(unit_file, basis=basis, strip_anchor=False),
             self.repo_key(unit_file, basis=basis, strip_anchor=False),
             self.canonical_key(unit_file, basis=basis, strip_anchor=False),
             diff_keys,
-            has_tagged=bool(has_tagged),
+            has_tagged=bool(eff_has_tagged),
             diff_target_keys=dt_keys,
             diff_repo_keys=dr_keys,
         ):
@@ -986,7 +1046,7 @@ class CanonicalPathResolver:
                     self.repo_key(unit_file, basis=basis, strip_anchor=True),
                     self.canonical_key(unit_file, basis=basis, strip_anchor=True),
                     diff_keys,
-                    has_tagged=bool(has_tagged),
+                    has_tagged=bool(eff_has_tagged),
                     diff_target_keys=dt_keys,
                     diff_repo_keys=dr_keys,
                 )

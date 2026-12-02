@@ -1956,11 +1956,11 @@ def _apply_shared_module_pair_plan(
             c_plan.comments.append(cycle_msg)
             host_plan.comments.append(cycle_msg)
         else:
+            dg.add_dependency(mod_caller, mod_host)
             if batch.replace_clones:
                 c_plan.missing_imports.append(
                     f"from {mod_host} import {prep.helper_name}"
                 )
-                dg.add_dependency(mod_caller, mod_host)
                 _delegate_unit_in_plan(
                     c_unit,
                     c_plan,
@@ -2101,7 +2101,7 @@ def _apply_host_module_pair_plan(
         positional_target_map=val.positional_input_map,
         helper_receiver_param=helper_rec_param,
     )
-    if batch.replace_clones and mod1 and mod2:
+    if mod1 and mod2:
         dg.add_dependency(mod2, mod1)
     _finalize_host_unit_and_helper(
         plan=loaded.f1_plan,

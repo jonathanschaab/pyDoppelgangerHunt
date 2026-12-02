@@ -54,6 +54,7 @@ __all__ = [
     "START_COL_KEYS",
     "START_LINE_KEYS",
     "normalize_unit_boundary",
+    "resolve_unit_kind",
     "resolve_unit_source_buffer",
     "unit_has_inline_source_buffers",
 ]
@@ -167,6 +168,11 @@ def _parse_normalized_coords(
     return coords, any(err for _, err in parsed)
 
 
+def resolve_unit_kind(unit: Mapping[str, Any]) -> str:
+    """Returns the canonical explicit unit kind string, falling back to the legacy ``type`` key."""
+    return str(unit.get("kind") or unit.get("type") or "")
+
+
 def normalize_unit_boundary(
     unit: Mapping[str, Any],
     *,
@@ -185,7 +191,7 @@ def normalize_unit_boundary(
         non_suppressing_ctx_managers=non_suppressing_ctx_managers,
         default=default_strictness,
     )
-    explicit_kind = str(unit_dict.get("kind") or unit_dict.get("type") or "")
+    explicit_kind = resolve_unit_kind(unit_dict)
     raw_kind = explicit_kind or "function"
     raw_name = unit_dict.get("name") or ""
     raw_sliced = unit_dict.get("source_lines_is_sliced")

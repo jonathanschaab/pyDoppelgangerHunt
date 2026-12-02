@@ -142,6 +142,9 @@ def _shingle_sort_key(k: Any) -> Tuple[int, Any]:
 
 
 
+_BOUND_EPS = 1e-12
+
+
 def lcs_alignment_similarity(
     tokens_a: Sequence[str],
     tokens_b: Sequence[str],
@@ -154,7 +157,7 @@ def lcs_alignment_similarity(
     len_b = len(tokens_b)
     # SourcererCC theoretical upper-bound check: max possible similarity
     max_possible = (2.0 * min(len_a, len_b)) / (len_a + len_b)
-    if threshold is not None and max_possible < threshold:
+    if threshold is not None and max_possible + _BOUND_EPS < threshold:
         return 0.0
 
     if len_a < len_b:
@@ -246,13 +249,13 @@ def compute_pair_similarity(
     if threshold is not None and not tfidf:
         if (gapped_tolerance or bag_of_tokens) and len1 > 0 and len2 > 0:
             max_possible = (2.0 * min(len1, len2)) / (len1 + len2)
-            if max_possible < threshold:
+            if max_possible + _BOUND_EPS < threshold:
                 return 0.0
         elif not gapped_tolerance and not bag_of_tokens:
             s1_len = len(u1.get("shingles") or ())
             s2_len = len(u2.get("shingles") or ())
             if s1_len > 0 and s2_len > 0:
-                if (min(s1_len, s2_len) / max(s1_len, s2_len)) < threshold:
+                if (min(s1_len, s2_len) / max(s1_len, s2_len)) + _BOUND_EPS < threshold:
                     return 0.0
 
     if tfidf and idf_weights is not None:
@@ -268,7 +271,7 @@ def compute_pair_similarity(
         if threshold is not None and 0 < threshold < 2.0 and u1.get("vector") and u2.get("vector"):
             min_m_jaccard = threshold / (2.0 - threshold)
             m_jaccard = multiset_jaccard_similarity(u1.get("vector", {}), u2.get("vector", {}))
-            if m_jaccard < min_m_jaccard:
+            if m_jaccard + _BOUND_EPS < min_m_jaccard:
                 return 0.0
         return lcs_alignment_similarity(
             u1.get("tokens", []), u2.get("tokens", []), threshold=threshold
@@ -336,14 +339,16 @@ def _check_column_bounds_relationship(
 
 
 _NON_MERGEABLE_UNIT_KINDS = frozenset(
-    {"complex_expr", "comprehension", "class", "data_table"}
+    {"complex_expr", "comprehension", "class", "data_table", "closure"}
 )
 _NON_MERGEABLE_NAME_PREFIXES = ("expr:", "comp:", "class:", "data_table:")
 
 
-def _merge_owner_prefix(unit: Dict[str, Any]) -> Optional[str]:
-    """Returns the full enclosing owner prefix for adjacent clone merging, or None if non-mergeable."""
-    kind = str(unit.get("kind") or "")
+def _merge_owner_prefix(
+    unit: Dict[str, Any],
+) -> Optional[Tuple[Optional[str], Optional[int], str]]:
+    """Returns the enclosing owner identity (class, class_start, fn_prefix), or None if non-mergeable."""
+    kind = str(unit.get("kind") or unit.get("type") or "")
     name = str(unit.get("name") or "")
     if (
         not name
@@ -351,9 +356,11 @@ def _merge_owner_prefix(unit: Dict[str, Any]) -> Optional[str]:
         or name.startswith(_NON_MERGEABLE_NAME_PREFIXES)
     ):
         return None
-    if ":" in name:
-        return name.rsplit(":", 1)[0]
-    return name
+    fn_owner = name.rsplit(":", 1)[0] if ":" in name else name
+    enc_class_raw = unit.get("enclosing_class")
+    enc_class = str(enc_class_raw) if enc_class_raw else None
+    enc_class_start = parse_unit_coord(unit, "enclosing_class_start", default=None)
+    return (enc_class, enc_class_start, fn_owner)
 
 
 def _merge_overlapping_sequence(
@@ -377,7 +384,23 @@ def _merge_unit_into(
     fn_prefix: str,
 ) -> None:
     """Merges donor unit boundaries, tokens, shingles, vectors, and hashes into target_unit in place."""
-    if (target_start, -target_end) <= (donor_start, -donor_end):
+    t_sc = parse_unit_coord(target_unit, "start_col", default=None)
+    t_ec = parse_unit_coord(target_unit, "end_col", default=None)
+    d_sc = parse_unit_coord(donor_unit, "start_col", default=None)
+    d_ec = parse_unit_coord(donor_unit, "end_col", default=None)
+    t_order = (
+        target_start,
+        t_sc if t_sc is not None else -1,
+        -target_end,
+        -(t_ec if t_ec is not None else -1),
+    )
+    d_order = (
+        donor_start,
+        d_sc if d_sc is not None else -1,
+        -donor_end,
+        -(d_ec if d_ec is not None else -1),
+    )
+    if t_order <= d_order:
         first_u, first_s, first_e = target_unit, target_start, target_end
         second_u, second_s, second_e = donor_unit, donor_start, donor_end
     else:
@@ -391,8 +414,19 @@ def _merge_unit_into(
     v_a = first_u.get("vector") or {}
     v_b = second_u.get("vector") or {}
 
-    contains_second = first_s <= second_s and second_e <= first_e
-    spans_overlap = second_s <= first_e
+    spans_overlap = _spans_overlap_2d(
+        first_s, first_e, first_u, second_s, second_e, second_u
+    )
+    col_enclosed = (
+        _check_column_bounds_relationship(
+            first_s, first_e, second_s, second_e, first_u, second_u
+        )[0]
+        if spans_overlap
+        else False
+    )
+    contains_second = (
+        spans_overlap and first_s <= second_s and second_e <= first_e and col_enclosed
+    )
 
     if contains_second:
         merged_tokens = first_tokens if first_tokens else second_tokens
@@ -591,10 +625,10 @@ def merge_adjacent_clones(
                         continue
 
                 _merge_unit_into(
-                    current_u1, u1_b, curr_u1_start, curr_u1_end, u1_b_start, u1_b_end, fn1_a
+                    current_u1, u1_b, curr_u1_start, curr_u1_end, u1_b_start, u1_b_end, fn1_a[2]
                 )
                 _merge_unit_into(
-                    current_u2, u2_b, curr_u2_start, curr_u2_end, u2_b_start, u2_b_end, fn2_a
+                    current_u2, u2_b, curr_u2_start, curr_u2_end, u2_b_start, u2_b_end, fn2_a[2]
                 )
 
                 skip.add(j)
@@ -702,9 +736,13 @@ def _lookup_calib_freq(calib_freqs: Optional[Dict[Any, Any]], key: Any) -> Optio
     """Looks up a shingle key in calibration frequencies supporting tuples, tagged keys, and legacy keys."""
     if not calib_freqs or not isinstance(calib_freqs, dict):
         return None
-    val = calib_freqs.get(key)
-    if val is not None:
-        return val
+    if not isinstance(key, list):
+        try:
+            val = calib_freqs.get(key)
+        except TypeError:
+            val = None
+        if val is not None:
+            return val
     if isinstance(key, (tuple, list)):
         try:
             dumped = json.dumps(list(key))
@@ -894,7 +932,7 @@ def _find_calibration_mode_mismatch(
                 "filter_stop_shingles": filter_stop_shingles,
                 "audit_tests": audit_tests,
                 "include_notebooks": include_notebooks,
-                "max_index_frequency": max_index_frequency,
+                "max_index_frequency": _safe_index_frequency(max_index_frequency),
                 "min_corpus_size": effective_mcs,
                 "min_frequency": min_frequency,
                 "excludes": clean_active_ex,
@@ -962,9 +1000,13 @@ def _find_calibration_mode_mismatch(
     )
     for flag_active, int_key, default_int in int_bounds:
         if flag_active is None or kwargs.get(flag_active, False):
+            c_raw = calib.get(int_key, default_int)
+            s_raw = kwargs.get(int_key, default_int)
+            if isinstance(c_raw, bool) or isinstance(s_raw, bool):
+                return f"{int_key} (malformed integer)"
             try:
-                if int(calib.get(int_key, default_int)) != int(kwargs.get(int_key, default_int)):
-                    return f"{int_key} (calibrated: {calib.get(int_key, default_int)}, scan: {kwargs.get(int_key, default_int)})"
+                if int(c_raw) != int(s_raw):
+                    return f"{int_key} (calibrated: {c_raw}, scan: {s_raw})"
             except (ValueError, TypeError, OverflowError):
                 return f"{int_key} (malformed integer)"
 
@@ -1463,10 +1505,21 @@ def _score_and_filter_candidate_pairs(
     normalized_exemptions, basename_exemptions = _build_exemption_sets(
         exemptions, effective_repo_root
     )
-    target_norm = canonical_path_key(
-        coerce_unit_file_str(target_dir), strip_anchor=True
-    ).rstrip("/")
-    target_pfx = f"{target_norm}/" if target_norm and target_norm != "." else ""
+    target_p = Path(target_dir)
+    target_root_dir = target_p.parent if target_p.is_file() else target_p
+    target_norm = ""
+    try:
+        rel_target = target_root_dir.resolve().relative_to(effective_repo_root.resolve())
+        rel_str = rel_target.as_posix().rstrip("/")
+        if rel_str and rel_str != ".":
+            target_norm = canonical_path_key(rel_str, strip_anchor=True).rstrip("/")
+    except (ValueError, OSError, RuntimeError):
+        raw_target_norm = canonical_path_key(
+            coerce_unit_file_str(target_dir), strip_anchor=True
+        ).rstrip("/")
+        if raw_target_norm and raw_target_norm != ".":
+            target_norm = raw_target_norm
+    target_pfx = f"{target_norm}/" if target_norm else ""
 
     clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]] = []
     # Sort (i, j) pairs explicitly for deterministic cross-platform ordering.
@@ -1490,17 +1543,17 @@ def _score_and_filter_candidate_pairs(
         if not call_sequences and not tfidf:
             if gapped_tolerance:
                 if t_count1 > 0 and t_count2 > 0:
-                    if (2.0 * min(t_count1, t_count2)) / (t_count1 + t_count2) < threshold:
+                    if (2.0 * min(t_count1, t_count2)) / (t_count1 + t_count2) + _BOUND_EPS < threshold:
                         continue
             elif bag_of_tokens:
                 if t_count1 > 0 and t_count2 > 0:
-                    if (min(t_count1, t_count2) / max(t_count1, t_count2)) < threshold:
+                    if (min(t_count1, t_count2) / max(t_count1, t_count2)) + _BOUND_EPS < threshold:
                         continue
             else:
                 s1_len = len(u1.get("shingles") or ())
                 s2_len = len(u2.get("shingles") or ())
                 if s1_len > 0 and s2_len > 0:
-                    if (min(s1_len, s2_len) / max(s1_len, s2_len)) < threshold:
+                    if (min(s1_len, s2_len) / max(s1_len, s2_len)) + _BOUND_EPS < threshold:
                         continue
 
         f1_pkg = f1[len(target_pfx) :] if target_pfx and f1.startswith(target_pfx) else f1

@@ -887,12 +887,40 @@ def _collect_target_names(target: ast.AST, *, mode: str) -> Set[str]:
                 stack.extend((v, True) for v in curr.values)
             elif isinstance(curr, ast.Await):
                 stack.append((curr.value, True))
+            elif isinstance(curr, ast.Set):
+                stack.extend((elt, True) for elt in curr.elts)
+            elif isinstance(curr, ast.BinOp):
+                stack.append((curr.left, True))
+                stack.append((curr.right, True))
+            elif isinstance(curr, ast.UnaryOp):
+                stack.append((curr.operand, True))
             elif isinstance(curr, ast.Call):
                 stack.append((curr.func, True))
                 stack.extend((arg, True) for arg in curr.args)
                 stack.extend((kw.value, True) for kw in curr.keywords)
             elif isinstance(curr, ast.Dict):
+                stack.extend((k, True) for k in curr.keys if k is not None)
                 stack.extend((v, True) for v in curr.values)
+            elif isinstance(
+                curr, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)
+            ):
+                if curr.generators:
+                    stack.append((curr.generators[0].iter, True))
+                    comp_targets: Set[str] = set()
+                    comp_exprs: List[ast.AST] = []
+                    for g_idx, gen in enumerate(curr.generators):
+                        if g_idx > 0:
+                            comp_exprs.append(gen.iter)
+                        comp_targets.update(_extract_target_bound_names(gen.target))
+                        comp_exprs.extend(gen.ifs)
+                    if isinstance(curr, ast.DictComp):
+                        comp_exprs.extend((curr.key, curr.value))
+                    else:
+                        comp_exprs.append(curr.elt)
+                    for comp_e in comp_exprs:
+                        names.update(
+                            _collect_target_names(comp_e, mode="receiver") - comp_targets
+                        )
     return names
 
 

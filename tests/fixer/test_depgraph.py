@@ -1564,3 +1564,37 @@ def test_build_module_graph_retains_import_root_init_and_preserves_normcase_keys
     assert "pkgroot" in graph.mod_to_file
     expected_key = os.path.normcase(str(sub_file.resolve())).replace("\\", "/")
     assert expected_key in graph.file_to_mod
+
+
+def test_sibling_common_extraction_and_relative_submodule_import_avoid_false_cycles(
+    tmp_path: Path,
+) -> None:
+    """Verifies sibling _common extraction and `from . import sub` avoid false cycles while keeping real cycles."""
+    root = tmp_path / "repo"
+    pkg = root / "pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("from .mod_a import compute_a\n", encoding="utf-8")
+    (pkg / "mod_a.py").write_text("from . import sub\ndef compute_a(x): return x + 1\n", encoding="utf-8")
+    (pkg / "sub.py").write_text("X = 1\n", encoding="utf-8")
+    (root / "outside.py").write_text("VAL = 1\n", encoding="utf-8")
+
+    graph = build_module_graph(root)
+    graph.add_module("pkg._common", pkg / "_common.py")
+    assert graph.check_cycle_if_added("pkg.mod_a", "pkg._common") is None
+    assert (
+        graph.check_cycle_if_imports_added(
+            "pkg", ["from . import sub"], file_path=pkg / "__init__.py", is_package=True
+        )
+        is None
+    )
+    assert (
+        graph.check_cycle_if_imports_added(
+            "pkg", ["from . import *"], file_path=pkg / "__init__.py", is_package=True
+        )
+        is not None
+    )
+    assert graph.check_cycle_if_added("pkg", "pkg.sub") is None
+
+    # Negative control: explicit import of pkg inside pkg._common IS a real cycle
+    graph.add_dependency("pkg._common", "pkg")
+    assert graph.check_cycle_if_added("pkg.mod_a", "pkg._common") is not None

@@ -67,10 +67,12 @@ from pydoppelgangerhunt.fixer._df_prov_exprs import (
     _merge_prior_clause_guard_and_binds,
 )
 from pydoppelgangerhunt.fixer._df_provenance_walk import (
+    _FuncDefCtxKind,
     _ProvenanceWalkContext,
     _advance_prov_through_with_items,
     _apply_class_def_external_effects,
     _class_def_has_external_header_effects,
+    _classify_func_def_ctx_manager_kind,
     _has_unsafe_cross_scope_decorators,
     _merge_conservative_expr_prov,
     _run_loop_body_prov_fixpoint,
@@ -91,6 +93,7 @@ from pydoppelgangerhunt.fixer._df_suppress_prov import (
     _TRACKED_SHADOW_NAMES,
 )
 from pydoppelgangerhunt.fixer._df_with_rules import (
+    _class_def_may_suppress_in_exit,
     _conservatively_update_prov_at_depth_limit,
     _scope_has_direct_star_import,
     _stmts_have_shallow_star_import,
@@ -748,41 +751,42 @@ class _ModuleSeedAccumulator:
             branch_shad_n = b_delta.shadowed_names
         rebound_existing = (local_all_sup | local_all_susp) & branch_shad_n
         if rebound_existing:
-            b_without_rebound = _update_suppress_provenance_from_stmt(
-                m_stmt,
-                _with_patch_scan_state(
-                    _SuppressProvenance(
-                        suppressors=local_all_sup - rebound_existing,
-                        suspicious_aliases=local_all_susp - rebound_existing,
-                        imported_symbols=frozenset(
-                            pair
-                            for pair in local_all_imps
-                            if pair[0] not in rebound_existing
+            new_sup = set(b_delta.suppressors - local_all_sup)
+            new_susp = set(b_delta.suspicious_aliases - local_all_susp)
+            for r_name in sorted(rebound_existing):
+                r_probe = _update_suppress_provenance_from_stmt(
+                    m_stmt,
+                    _with_patch_scan_state(
+                        _SuppressProvenance(
+                            suppressors=local_all_sup - {r_name},
+                            suspicious_aliases=local_all_susp - {r_name},
+                            imported_symbols=frozenset(
+                                pair
+                                for pair in local_all_imps
+                                if pair[0] != r_name
+                            ),
+                            stdlib_modules=frozenset(
+                                pair
+                                for pair in local_mods
+                                if pair[0] != r_name
+                            ),
+                            shadowed_builtins=local_shad_b,
+                            shadowed_names=local_shad_n,
+                            has_star_import=self.cur_star,
                         ),
-                        stdlib_modules=frozenset(
-                            pair
-                            for pair in local_mods
-                            if pair[0] not in rebound_existing
-                        ),
-                        shadowed_builtins=local_shad_b,
-                        shadowed_names=local_shad_n,
-                        has_star_import=self.cur_star,
+                        self.patch_scan,
                     ),
-                    self.patch_scan,
-                ),
-                in_branch=True,
-                strict_with_suppression=self.strict_with,
-                extra_non_suppressing_ctx_managers=self.extra_non_sup,
-            )
-            new_sup = (b_delta.suppressors - local_all_sup) | (
-                b_without_rebound.suppressors & rebound_existing
-            )
-            new_susp = (b_delta.suspicious_aliases - local_all_susp) | (
-                b_without_rebound.suspicious_aliases & rebound_existing
-            )
+                    in_branch=True,
+                    strict_with_suppression=self.strict_with,
+                    extra_non_suppressing_ctx_managers=self.extra_non_sup,
+                )
+                if r_name in r_probe.suppressors:
+                    new_sup.add(r_name)
+                if r_name in r_probe.suspicious_aliases:
+                    new_susp.add(r_name)
         else:
-            new_sup = b_delta.suppressors - local_all_sup
-            new_susp = b_delta.suspicious_aliases - local_all_susp
+            new_sup = set(b_delta.suppressors - local_all_sup)
+            new_susp = set(b_delta.suspicious_aliases - local_all_susp)
         if new_sup:
             self.cur_all_sup.update(new_sup)
         if new_susp:
@@ -791,7 +795,13 @@ class _ModuleSeedAccumulator:
             self.all_cs_mut.update(b_delta.cross_scope_mutated)
             self.all_cs_sup.update(b_delta.cross_scope_suppressors)
             self.all_cs_susp.update(b_delta.cross_scope_suspicious)
-        return new_sup, new_susp, branch_shad_b, branch_shad_n, stmt_star
+        return (
+            frozenset(new_sup),
+            frozenset(new_susp),
+            branch_shad_b,
+            branch_shad_n,
+            stmt_star,
+        )
 
     def step_stmt(
         self,
@@ -1232,9 +1242,10 @@ def _advance_enclosing_compound_stmt_seed(
             extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
             depth=_depth + 1,
         )
-        return _apply_class_def_external_effects(stmt, prov, cls_ctx).clear_name(
-            stmt.name
-        )
+        cls_prov = _apply_class_def_external_effects(stmt, prov, cls_ctx)
+        if _class_def_may_suppress_in_exit(stmt, cls_prov):
+            return cls_prov.with_suppressor(stmt.name, allow_positive=False)
+        return cls_prov.clear_name(stmt.name)
     is_loop = isinstance(stmt, (ast.While, ast.For, ast.AsyncFor))
     for_post_iter: Optional[_SuppressProvenance] = None
     if isinstance(stmt, ast.ClassDef):
@@ -1565,7 +1576,41 @@ def _seed_scope_suppress_aliases_uncached(
             )
         prov = _apply_exit_protocol_patch_scan(prov, patch_scan)
 
+    def _classify_enclosing_fn_self_binding(
+        node: ast.AST,
+        outer_prov: _SuppressProvenance,
+        inner_prov: _SuppressProvenance,
+        *,
+        parent_is_class: bool,
+        own_locals: Optional[AbstractSet[str]] = None,
+    ) -> _SuppressProvenance:
+        if parent_is_class or not isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+            return inner_prov
+        node_locals = (
+            own_locals
+            if own_locals is not None
+            else _extract_single_node_local_names(
+                node,
+                include_globals=False,
+                include_nonlocals=False,
+                include_self_name=False,
+            )
+        )
+        if node.name in node_locals:
+            return inner_prov
+        fn_kind = _classify_func_def_ctx_manager_kind(node, outer_prov)
+        if fn_kind is _FuncDefCtxKind.SUPPRESSOR:
+            return inner_prov.with_suppressor(node.name, allow_positive=False)
+        if fn_kind is _FuncDefCtxKind.SUSPICIOUS:
+            return inner_prov.with_suspicious_alias(node.name)
+        return inner_prov
+
     for idx_enc, enc in enumerate(enclosing_nodes):
+        parent_is_cls = idx_enc > 0 and isinstance(
+            enclosing_nodes[idx_enc - 1], ast.ClassDef
+        )
         if isinstance(enc, ast.ClassDef):
             # Per PEP 227, enclosing class attributes/methods do not bind lexical
             # names inside nested methods or inner classes.
@@ -1574,16 +1619,22 @@ def _seed_scope_suppress_aliases_uncached(
                 strict_with_suppression=strict_with_suppression,
                 extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
             )
-            prov = _apply_class_def_external_effects(enc, prov, cls_ctx).clear_name(
-                enc.name
-            )
+            prov = _apply_class_def_external_effects(enc, prov, cls_ctx)
+            if _class_def_may_suppress_in_exit(enc, prov):
+                prov = prov.with_suppressor(enc.name, allow_positive=False)
+            else:
+                prov = prov.clear_name(enc.name)
             continue
         prov = _advance_prov_through_scope_header(
             enc,
             prov,
             extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
         )
+        outer_enc_prov = prov
         prov = _clear_callable_scope_locals_and_invalidate(prov, enc)
+        prov = _classify_enclosing_fn_self_binding(
+            enc, outer_enc_prov, prov, parent_is_class=parent_is_cls
+        )
         enc_body = getattr(enc, "body", None)
         if isinstance(enc_body, (list, tuple)):
             next_target = (
@@ -1602,15 +1653,26 @@ def _seed_scope_suppress_aliases_uncached(
             )
 
     if fn_node is not eff_mod:
+        fn_parent_is_cls = bool(enclosing_nodes) and isinstance(
+            enclosing_nodes[-1], ast.ClassDef
+        )
         prov = _advance_prov_through_scope_header(
             fn_node,
             prov,
             extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
         )
+        outer_fn_prov = prov
         prov = _clear_callable_scope_locals_and_invalidate(
             prov,
             fn_node,
             explicit_locals=(scope_ctx.fn_locals if scope_ctx is not None else None),
+        )
+        prov = _classify_enclosing_fn_self_binding(
+            fn_node,
+            outer_fn_prov,
+            prov,
+            parent_is_class=fn_parent_is_cls,
+            own_locals=(scope_ctx.fn_locals if scope_ctx is not None else None),
         )
         fn_body = getattr(fn_node, "body", None)
         if isinstance(fn_body, (list, tuple)) and u_start > 0:

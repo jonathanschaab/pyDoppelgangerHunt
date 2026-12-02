@@ -68,6 +68,7 @@ from pydoppelgangerhunt.unit_boundary import (
     START_LINE_KEYS,
     NormalizedUnit,
     normalize_unit_boundary,
+    resolve_unit_kind,
     resolve_unit_source_buffer,
 )
 
@@ -214,7 +215,7 @@ def _unit_cols(
     """Extracts (start_col, end_col) coordinates from a unit dictionary."""
     s_col = _extract_slice_col_offset(unit, _START_COL_KEYS, default=None)
     e_col = _extract_slice_col_offset(unit, _END_COL_KEYS, default=None)
-    u_kind_str = str(unit.get("kind") or "")
+    u_kind_str = resolve_unit_kind(unit)
     is_inline_expr_kind = u_kind_str in (
         "comprehension",
         "complex_expr",
@@ -386,7 +387,7 @@ def resolve_unit_inferred_col_bounds(
     raw_e = _extract_slice_col_offset(unit, _END_COL_KEYS, default=None)
     if (raw_s is not None and raw_s < 0) or (raw_e is not None and raw_e < 0):
         return _ResolvedUnitCols(unit, raw_s, raw_e)
-    if expr_only and unit.get("kind") not in ("comprehension", "complex_expr"):
+    if expr_only and resolve_unit_kind(unit) not in ("comprehension", "complex_expr"):
         return _ResolvedUnitCols(unit, raw_s, raw_e)
 
     if unit_code_lines is None or is_placeholder_origin is None:
@@ -869,6 +870,7 @@ def _matched_ast_cols_compatible(
     paren_slack: int = 0,
     is_expr: bool = False,
     clause_owner: Optional[ast.AST] = None,
+    clause_parent_col: Optional[int] = None,
 ) -> bool:
     """Verifies explicit unit columns fit within the matched backing AST node bounds."""
     if s_col is not None:
@@ -889,6 +891,31 @@ def _matched_ast_cols_compatible(
                 elif s_col > owner_c:
                     return False
                 if _is_invalid_earlier_start_col(u_start, owner_c, owner_c, s_col, span_idx):
+                    return False
+            elif is_match_case_node(clause_owner):
+                pat = getattr(clause_owner, "pattern", None)
+                pat_s = getattr(pat, "lineno", None)
+                pat_c = getattr(pat, "col_offset", None)
+                max_case_col: Optional[int] = None
+                if pat_s == u_start and isinstance(pat_c, int):
+                    # At least the 4-byte `case` keyword precedes the pattern on u_start.
+                    max_case_col = max(0, pat_c - 4)
+                if first_c is not None:
+                    body_bound = max(0, first_c - 1)
+                    max_case_col = (
+                        body_bound
+                        if max_case_col is None
+                        else min(max_case_col, body_bound)
+                    )
+                if max_case_col is not None and s_col > max_case_col:
+                    return False
+                if clause_parent_col is not None and 0 < s_col <= clause_parent_col:
+                    return False
+                if (
+                    pat_s == u_start
+                    and isinstance(pat_c, int)
+                    and _has_preceding_ast_node_on_line(u_start, pat_c, s_col, span_idx)
+                ):
                     return False
         if eff_first_c is not None:
             if s_col > eff_first_c:
@@ -1138,7 +1165,7 @@ def _match_unit_source_code_with_tree(
     s_col = parse_unit_coord(unit, "start_col", default=None)
     e_col = parse_unit_coord(unit, "end_col", default=None)
     has_explicit_cols = s_col is not None or e_col is not None
-    u_kind_str = str(unit.get("kind") or "")
+    u_kind_str = resolve_unit_kind(unit)
     is_inline_expr_kind = u_kind_str in (
         "comprehension",
         "complex_expr",
@@ -1240,6 +1267,12 @@ def _match_unit_source_code_with_tree(
                     if span_dumps == target_dumps and _clause_parent_matches_spec(
                         node, attr_name, in_span, cand, parent_map
                     ):
+                        owner_parent = parent_map.get(node) if clause_header_start else None
+                        owner_parent_col = (
+                            getattr(owner_parent, "col_offset", None)
+                            if owner_parent is not None
+                            else None
+                        )
                         if _matched_ast_cols_compatible(
                             in_span[0],
                             in_span[-1],
@@ -1249,6 +1282,11 @@ def _match_unit_source_code_with_tree(
                             e_col,
                             span_idx,
                             clause_owner=node if clause_header_start else None,
+                            clause_parent_col=(
+                                owner_parent_col
+                                if isinstance(owner_parent_col, int)
+                                else None
+                            ),
                         ):
                             return _TreeSourceMatch.MATCH
                         matched_structurally_with_bad_cols = True
@@ -1378,7 +1416,7 @@ def _is_subroutine_or_nested_expr_unit(
     """Returns True if unit is a subroutine or nested expression requiring closure context."""
     return (
         is_subroutine_unit(unit, source_text=source_text, tree=tree)
-        or str(unit.get("kind") or "") in _LEGACY_SUBROUTINE_OR_EXPR_KINDS
+        or resolve_unit_kind(unit) in _LEGACY_SUBROUTINE_OR_EXPR_KINDS
     )
 
 
@@ -1458,7 +1496,7 @@ def _refine_semicolon_raw_lines(
         not is_placeholder_origin
         and not explicit_col_sliced
         and raw_lines
-        and unit.get("kind") not in ("comprehension", "complex_expr")
+        and resolve_unit_kind(unit) not in ("comprehension", "complex_expr")
         and (not src_code_str or "".join(raw_lines).strip() != src_code_str)
     ):
         return raw_lines, raw_lines_col_sliced
@@ -1566,7 +1604,7 @@ def _validate_unit_source_code_freshness(
     has_boundary_semicolon = bool(
         raw_lines and (";" in raw_lines[0] or ";" in raw_lines[-1])
     )
-    is_expr_or_closure_kind = str(unit.get("kind") or "") in (
+    is_expr_or_closure_kind = resolve_unit_kind(unit) in (
         "comprehension",
         "complex_expr",
         "closure",

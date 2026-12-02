@@ -707,7 +707,10 @@ def _is_setattr_call(node: ast.Call) -> bool:
     """Returns True when node is a direct setattr(...) or builtins.setattr(...) call."""
     has_target_and_value = (
         len(node.args) >= 3
-        or (len(node.args) == 2 and isinstance(node.args[1], ast.Starred))
+        or (
+            len(node.args) == 2
+            and (isinstance(node.args[0], ast.Starred) or isinstance(node.args[1], ast.Starred))
+        )
         or (len(node.args) == 1 and isinstance(node.args[0], ast.Starred))
     )
     if not has_target_and_value:
@@ -742,14 +745,15 @@ def _extract_closure_carrier_mutation_targets_and_values(
         return ({node.target.id}, (node.value,))
     if isinstance(node, ast.Call):
         if _is_setattr_call(node):
-            if len(node.args) == 1 and isinstance(node.args[0], ast.Starred):
+            if node.args and isinstance(node.args[0], ast.Starred):
                 starred_val = node.args[0].value
-                if isinstance(starred_val, (ast.List, ast.Tuple)) and len(starred_val.elts) >= 2:
+                trailing_args = list(node.args[1:])
+                if isinstance(starred_val, (ast.List, ast.Tuple)) and starred_val.elts:
                     receiver_expr: ast.AST = starred_val.elts[0]
-                    arg_vals: Sequence[ast.AST] = starred_val.elts[1:]
+                    arg_vals: Sequence[ast.AST] = [*starred_val.elts[1:], *trailing_args]
                 else:
                     receiver_expr = starred_val
-                    arg_vals = (starred_val,)
+                    arg_vals = [starred_val, *trailing_args]
             else:
                 arg_vals = node.args[2:] if len(node.args) >= 3 else node.args[1:]
                 receiver_expr = node.args[0]
@@ -1921,13 +1925,39 @@ class _CarrierEdge(NamedTuple):
 
 
 class _FnOuterCarrierInfo(NamedTuple):
-    """Outer carrier targets directly receiving nested closures and alias edges from outer free vars."""
+    """Outer carrier targets directly receiving nested closures, outer alias edges, and param-to-carrier edges."""
 
     direct_targets: frozenset[str]
     alias_edges: Tuple[_CarrierEdge, ...] = ()
+    param_target_edges: Tuple[Tuple[str, str, bool], ...] = ()
+    param_signature: Tuple[Tuple[str, ...], Optional[str], Optional[str]] = ((), None, None)
 
 
-_EMPTY_FN_OUTER_CARRIER_INFO = _FnOuterCarrierInfo(frozenset(), ())
+_EMPTY_FN_OUTER_CARRIER_INFO = _FnOuterCarrierInfo(frozenset(), (), (), ((), None, None))
+
+
+def _propagate_local_ref_map(
+    ref_map: Dict[str, Set[str]],
+    local_edges: Sequence[Tuple[str, Set[str]]],
+) -> None:
+    """Propagates local symbol reference sets to a fixed point across local_edges."""
+    if not ref_map or not local_edges:
+        return
+    changed = True
+    while changed:
+        changed = False
+        for tgt, srcs in local_edges:
+            dest: Optional[Set[str]] = None
+            for src in srcs:
+                src_refs = ref_map.get(src)
+                if not src_refs:
+                    continue
+                if dest is None:
+                    dest = ref_map.setdefault(tgt, set())
+                before = len(dest)
+                dest.update(src_refs)
+                if len(dest) > before:
+                    changed = True
 
 
 def _finalize_fn_outer_carrier_info(
@@ -1936,33 +1966,24 @@ def _finalize_fn_outer_carrier_info(
     local_edges: Sequence[Tuple[str, Set[str]]],
     local_outer_refs: Dict[str, Set[str]],
     outer_candidates: Sequence[Tuple[str, bool, Set[str], Set[str]]],
+    *,
+    local_param_refs: Optional[Dict[str, Set[str]]] = None,
+    param_signature: Tuple[Tuple[str, ...], Optional[str], Optional[str]] = ((), None, None),
 ) -> _FnOuterCarrierInfo:
-    """Propagates local closure symbols and outer free-var refs into final outer carrier info."""
+    """Propagates local closure symbols, outer free-var refs, and param refs into final outer carrier info."""
     if not outer_candidates:
         return (
-            _FnOuterCarrierInfo(frozenset(targets), ())
+            _FnOuterCarrierInfo(frozenset(targets), (), (), param_signature)
             if targets
             else _EMPTY_FN_OUTER_CARRIER_INFO
         )
     if local_closure_syms and local_edges:
         _propagate_local_closure_syms(local_closure_syms, local_edges)
-    if local_outer_refs and local_edges:
-        changed = True
-        while changed:
-            changed = False
-            for tgt, srcs in local_edges:
-                dest: Optional[Set[str]] = None
-                for src in srcs:
-                    src_refs = local_outer_refs.get(src)
-                    if not src_refs:
-                        continue
-                    if dest is None:
-                        dest = local_outer_refs.setdefault(tgt, set())
-                    before = len(dest)
-                    dest.update(src_refs)
-                    if len(dest) > before:
-                        changed = True
+    _propagate_local_ref_map(local_outer_refs, local_edges)
+    if local_param_refs is not None:
+        _propagate_local_ref_map(local_param_refs, local_edges)
     alias_edge_map: Dict[Tuple[str, bool], Set[str]] = {}
+    param_edge_set: Set[Tuple[str, str, bool]] = set()
     for t_name, is_rebound, local_refs, direct_outer_refs in outer_candidates:
         if local_refs & local_closure_syms:
             targets.add(t_name)
@@ -1971,6 +1992,11 @@ def _finalize_fn_outer_carrier_info(
             lr_refs = local_outer_refs.get(lr)
             if lr_refs:
                 eff_outer.update(lr_refs)
+            if local_param_refs is not None:
+                p_refs = local_param_refs.get(lr)
+                if p_refs:
+                    for p_name in p_refs:
+                        param_edge_set.add((p_name, t_name, not is_rebound))
         eff_outer.discard(t_name)
         if eff_outer:
             alias_edge_map.setdefault((t_name, not is_rebound), set()).update(eff_outer)
@@ -1978,9 +2004,15 @@ def _finalize_fn_outer_carrier_info(
         _CarrierEdge(tgt, frozenset(srcs), is_mutation=is_mut)
         for (tgt, is_mut), srcs in sorted(alias_edge_map.items())
     )
-    if not targets and not alias_edges:
+    param_target_edges = tuple(sorted(param_edge_set))
+    if not targets and not alias_edges and not param_target_edges:
         return _EMPTY_FN_OUTER_CARRIER_INFO
-    return _FnOuterCarrierInfo(frozenset(targets), alias_edges)
+    return _FnOuterCarrierInfo(
+        frozenset(targets),
+        alias_edges,
+        param_target_edges,
+        param_signature if param_target_edges else ((), None, None),
+    )
 
 
 def _extract_fn_outer_carrier_info_uncached(
@@ -2218,8 +2250,33 @@ def _extract_fn_outer_carrier_info_uncached(
                 (child_node, cur_locals, cur_nl, cur_fn_g, cur_cls_g, cur_cls_shadows)
             )
     _add_local_mutation_back_edges(local_edges, local_rebound_edges, local_mutated)
+    local_param_refs: Optional[Dict[str, Set[str]]] = None
+    param_sig: Tuple[Tuple[str, ...], Optional[str], Optional[str]] = ((), None, None)
+    if isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        fn_args = fn_node.args
+        pos_params = tuple(
+            a.arg for a in (*getattr(fn_args, "posonlyargs", ()), *fn_args.args)
+        )
+        kwonly_params = tuple(a.arg for a in fn_args.kwonlyargs)
+        vararg_name = fn_args.vararg.arg if fn_args.vararg else None
+        kwarg_name = fn_args.kwarg.arg if fn_args.kwarg else None
+        all_p = (
+            set(pos_params)
+            | set(kwonly_params)
+            | ({vararg_name} if vararg_name else set())
+            | ({kwarg_name} if kwarg_name else set())
+        )
+        if all_p:
+            local_param_refs = {p: {p} for p in all_p}
+            param_sig = (pos_params, vararg_name, kwarg_name)
     return _finalize_fn_outer_carrier_info(
-        targets, local_closure_syms, local_edges, local_outer_refs, outer_candidates
+        targets,
+        local_closure_syms,
+        local_edges,
+        local_outer_refs,
+        outer_candidates,
+        local_param_refs=local_param_refs,
+        param_signature=param_sig,
     )
 
 

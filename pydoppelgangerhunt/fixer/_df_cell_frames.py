@@ -93,6 +93,7 @@ class _StackFrame(NamedTuple):
     advance_suppress_header: Optional[
         Tuple[Optional[ast.AST], AbstractSet[str], AbstractSet[str], bool]
     ] = None
+    match_pattern: Optional[ast.AST] = None
 
 
 def _merge_branched_suppress_update(
@@ -186,6 +187,7 @@ def _push_suppress_header_frame(
     post_clear: AbstractSet[str] = frozenset(),
     allow_positive: bool = False,
     is_branched: Optional[bool] = None,
+    match_pattern: Optional[ast.AST] = None,
 ) -> None:
     """Pushes a post-header provenance frame when hdr_expr does not overlap span."""
     if hdr_expr is not None and _node_contains_or_encloses_span(hdr_expr, span):
@@ -204,6 +206,7 @@ def _push_suppress_header_frame(
                 post_clear,
                 allow_positive,
             ),
+            match_pattern=match_pattern,
         )
     )
 
@@ -722,6 +725,7 @@ def _push_match_compound_children(
                     span,
                     pre_clear=pat_names,
                     is_branched=c_br,
+                    match_pattern=pattern if isinstance(pattern, ast.AST) else None,
                 )
         _push_seq(
             stack,
@@ -1112,8 +1116,14 @@ def _push_compound_children(
         return True
 
     if isinstance(curr, ast.IfExp):
-        stack.append(_StackFrame(curr.orelse, True, in_lp, act_nl, force_after_span=f_after))
-        stack.append(_StackFrame(curr.body, True, in_lp, act_nl, force_after_span=f_after))
+        span_in_test = _node_contains_or_encloses_span(curr.test, span)
+        branch_after = f_after or span_in_test
+        stack.append(
+            _StackFrame(curr.orelse, True, in_lp, act_nl, force_after_span=branch_after)
+        )
+        stack.append(
+            _StackFrame(curr.body, True, in_lp, act_nl, force_after_span=branch_after)
+        )
         stack.append(_StackFrame(curr.test, is_br, in_lp, act_nl, force_after_span=f_after))
         return True
 

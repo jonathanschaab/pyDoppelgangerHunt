@@ -7,6 +7,7 @@ import builtins
 from typing import (
     AbstractSet,
     Any,
+    FrozenSet,
     Iterable,
     Iterator,
     List,
@@ -20,9 +21,11 @@ from typing import (
     Union,
 )
 
+from pydoppelgangerhunt._ast_compat import is_match_node, is_type_alias_node
 from pydoppelgangerhunt.fixer._df_cfg import (  # pylint: disable=unused-import,useless-import-alias
     _extract_compound_header_nodes,
     _extract_import_bound_names,
+    _extract_pattern_bound_name,
     _extract_target_bound_names,
     _extract_type_alias_name,
     _extract_type_alias_or_pattern_name,
@@ -44,9 +47,11 @@ from pydoppelgangerhunt.fixer._df_cache import (
 )
 from pydoppelgangerhunt.fixer._df_visitors import (
     _BaseScopeVisitor,
+    _OuterExprVisitor,
     _collect_func_args,
     _collect_func_params as _extract_arg_names,
     _extract_nested_scope_free_reads,
+    _extract_type_alias_free_reads,
     _is_ast_node_within_unit_bounds,
     _record_import_names,
 )
@@ -719,13 +724,18 @@ def _extract_scope_local_names(
         parent_map = _get_scope_ancestor_map(module_tree)
         curr: Optional[ast.AST] = parent_map.get(scope_node)
         if curr is None and not enclosing_scopes:
-            for enc in _resolve_enclosing_scopes_by_coords(
-                scope_node, module_tree, include_classes=True
+            first_coord_enc = not _is_function_like_scope_node(scope_node)
+            for enc in reversed(
+                _resolve_enclosing_scopes_by_coords(
+                    scope_node, module_tree, include_classes=True
+                )
             ):
-                if include_classes or not isinstance(enc, ast.ClassDef):
+                if include_classes or not isinstance(enc, ast.ClassDef) or first_coord_enc:
                     names.update(_get_cached_single_node_local_names(enc))
                 else:
                     names.update(_extract_type_param_names(enc))
+                if isinstance(enc, _ALL_LEXICAL_SCOPE_TYPES):
+                    first_coord_enc = False
             return names
         visited_module_tree = False
         first_anc = not _is_function_like_scope_node(scope_node)
@@ -969,6 +979,24 @@ class _ExprClosureCollector(_BaseScopeVisitor):
             self._record_closure_node(node, include_header=self._genexp_include_header)
 
 
+def _record_type_params_free_reads(
+    stmt_type_params: Sequence[ast.AST],
+    stmt_start: int,
+    stmt_col: int,
+    inner_bound: AbstractSet[str],
+    closures: List[Tuple[_ClosurePos, FrozenSet[str]]],
+) -> None:
+    """Records free reads inside PEP 695 type_params (bounds, constraints, defaults)."""
+    if not stmt_type_params:
+        return
+    tp_vis = _OuterExprVisitor()
+    for tp in stmt_type_params:
+        tp_vis.visit(tp)
+    tp_reads = frozenset(tp_vis.names - inner_bound)
+    if tp_reads:
+        closures.append((_ClosurePos(stmt_start, stmt_col), tp_reads))
+
+
 def _walk_scope_closure_stmts(
     stmts: Iterable[ast.AST],
     *,
@@ -1025,6 +1053,7 @@ def _walk_scope_closure_stmts(
                 eff_shadowed,
             )
             inner_bound = cur_bound | _extract_node_type_param_names(stmt)
+            stmt_type_params = list(getattr(stmt, "type_params", []))
             fn_scoped_exprs = (
                 [
                     arg.annotation
@@ -1032,10 +1061,13 @@ def _walk_scope_closure_stmts(
                     if arg.annotation is not None
                 ]
                 + ([stmt.returns] if stmt.returns is not None else [])
-                + list(getattr(stmt, "type_params", []))
+                + stmt_type_params
             )
             _record_exprs(
                 fn_scoped_exprs, stmt_start, stmt_col, inner_bound, eff_shadowed
+            )
+            _record_type_params_free_reads(
+                stmt_type_params, stmt_start, stmt_col, inner_bound, closures
             )
             body_reads = frozenset(
                 _extract_nested_scope_free_reads(stmt, include_header=False)
@@ -1050,19 +1082,29 @@ def _walk_scope_closure_stmts(
                 stmt.decorator_list, stmt_start, stmt_col, cur_bound, eff_shadowed
             )
             inner_bound = cur_bound | _extract_node_type_param_names(stmt)
+            stmt_type_params = list(getattr(stmt, "type_params", []))
             class_scoped_exprs = (
                 list(stmt.bases)
                 + [kw.value for kw in stmt.keywords]
-                + list(getattr(stmt, "type_params", []))
+                + stmt_type_params
             )
             _record_exprs(
                 class_scoped_exprs, stmt_start, stmt_col, inner_bound, eff_shadowed
+            )
+            _record_type_params_free_reads(
+                stmt_type_params, stmt_start, stmt_col, inner_bound, closures
             )
             inner_cls_shadowed = frozenset(_extract_single_node_local_names(stmt))
             work.extend(
                 (sub_s, inner_bound, inner_cls_shadowed)
                 for sub_s in reversed(stmt.body)
             )
+            continue
+
+        if is_type_alias_node(stmt):
+            ta_reads = frozenset(_extract_type_alias_free_reads(stmt) - cur_bound)
+            if ta_reads:
+                closures.append((_ClosurePos(stmt_start, stmt_col), ta_reads))
             continue
 
         header_bound = cur_bound | _extract_node_type_param_names(stmt)
@@ -1123,9 +1165,13 @@ def _collect_scope_closures_uncached(
     skip_root = isinstance(raw_scope_body, list)
     if not any(
         (not skip_root or n is not scope_node)
-        and isinstance(
-            n,
-            (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.GeneratorExp),
+        and (
+            isinstance(
+                n,
+                (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.GeneratorExp),
+            )
+            or is_type_alias_node(n)
+            or bool(getattr(n, "type_params", ()))
         )
         for n in ast.walk(scope_node)
     ):
@@ -1606,6 +1652,19 @@ def _collect_module_global_bindings(
                     globals_found.update(_extract_target_bound_names(tgt))
             elif isinstance(curr, ast.ExceptHandler) and curr.name:
                 globals_found.add(curr.name)
+            elif is_type_alias_node(curr):
+                ta_name = _extract_type_alias_name(curr)
+                if ta_name is not None:
+                    globals_found.add(ta_name)
+                continue
+            elif is_match_node(curr):
+                for clause in _lower_compound_clauses(curr):
+                    if clause.bound_names:
+                        globals_found.update(clause.bound_names)
+            else:
+                pat_bound = _extract_pattern_bound_name(curr)
+                if pat_bound is not None:
+                    globals_found.add(pat_bound)
             stack.extend(ast.iter_child_nodes(curr))
     return globals_found
 

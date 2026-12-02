@@ -232,6 +232,8 @@ class _ScopeVisitor(ast.NodeVisitor):
         arg_node: Optional[ast.arg],
         default_node: Optional[ast.expr],
         kind: str,
+        *,
+        posonly: bool = False,
     ) -> None:
         if arg_node is None:
             return
@@ -257,12 +259,15 @@ class _ScopeVisitor(ast.NodeVisitor):
                 default_val = None
 
         prefix = "*" if kind == "vararg" else ("**" if kind == "kwarg" else "")
-        self.param_details.append({
+        entry: Dict[str, Any] = {
             "name": f"{prefix}{arg_name}",
             "type": type_val,
             "default": default_val,
             "kind": kind,
-        })
+        }
+        if posonly:
+            entry["posonly"] = True
+        self.param_details.append(entry)
 
     def _process_args(self, node: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> None:
         if node.returns is not None:
@@ -272,6 +277,7 @@ class _ScopeVisitor(ast.NodeVisitor):
                 logger.debug("Failed to unparse return annotation %r: %s", node.returns, exc)
                 self.return_type = None
 
+        num_posonly = len(node.args.posonlyargs)
         pos_and_plain = node.args.posonlyargs + node.args.args
         num_pos = len(pos_and_plain)
         num_defaults = len(node.args.defaults)
@@ -279,7 +285,7 @@ class _ScopeVisitor(ast.NodeVisitor):
 
         for i, a in enumerate(pos_and_plain):
             def_node = node.args.defaults[i - first_default_idx] if i >= first_default_idx else None
-            self._record_arg(a, def_node, "pos")
+            self._record_arg(a, def_node, "pos", posonly=i < num_posonly)
 
         self._record_arg(node.args.vararg, None, "vararg")
 
@@ -378,7 +384,6 @@ class _ScopeVisitor(ast.NodeVisitor):
                 for name in tp_visitor.ordered_names:
                     if (
                         name not in tp_names
-                        and name not in BUILTIN_NAMES
                         and name not in self.type_param_free_vars
                     ):
                         self.type_param_free_vars.append(name)
@@ -520,7 +525,6 @@ class _ScopeVisitor(ast.NodeVisitor):
                 self._check_mangled_ident(keyword.arg)
                 self.visit(keyword)
             self._check_mangled_ident(node.name)
-            self._record_store_name(node.name)
             created_outer = False
             if not self._scope_stack:
                 self._scope_stack.append(_ScopeFrame(names=set(self.unit_top_locals)))
@@ -535,6 +539,7 @@ class _ScopeVisitor(ast.NodeVisitor):
                 self._scope_stack.pop()
                 if created_outer:
                     self._scope_stack.pop()
+            self._record_store_name(node.name)
         finally:
             if tp_names:
                 self._type_param_scopes.pop()
@@ -661,6 +666,13 @@ class _ScopeVisitor(ast.NodeVisitor):
                 and self.class_depth == 0
             ):
                 self._record_load_name(node.id)
+            if (
+                self._scope_stack
+                and self._scope_stack[-1].is_class
+                and node.id not in self._scope_stack[-1].globals
+                and node.id not in self._scope_stack[-1].nonlocals
+            ):
+                self._scope_stack[-1].names.discard(node.id)
             if len(self._scope_stack) <= 1 or (
                 node.id in self._scope_stack[-1].nonlocals
                 and not any(

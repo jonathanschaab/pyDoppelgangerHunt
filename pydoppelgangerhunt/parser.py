@@ -1524,7 +1524,7 @@ def _harvest_function_units(
                         is_async=_node_is_effectively_async(item, fn_is_async),
                     )
 
-    if sliding_window and hasattr(node, "body"):
+    if sliding_window and window_size > 0 and hasattr(node, "body"):
         body_stmts = [s for s in node.body if isinstance(s, ast.stmt)]
         if len(body_stmts) >= window_size:
             for w_idx in range(len(body_stmts) - window_size + 1):

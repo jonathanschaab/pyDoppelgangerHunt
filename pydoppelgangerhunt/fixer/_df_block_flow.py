@@ -50,10 +50,12 @@ from pydoppelgangerhunt.fixer._df_cfg import (
 from pydoppelgangerhunt.fixer._df_closures import _is_irrefutable_pattern
 from pydoppelgangerhunt.fixer._df_prov_exprs import (
     _advance_clause_entry_prov,
+    _advance_match_prior_clause_prov,
     _advance_prov_through_for_header,
     _advance_prov_through_opt_expr,
+    _apply_match_subject_taint,
+    _finalize_handler_provenance,
     _merge_prior_clause_guard_and_binds,
-    _merge_prior_compound_clause_prov,
 )
 from pydoppelgangerhunt.fixer._df_provenance_walk import (
     _ProvenanceWalkContext,
@@ -699,13 +701,14 @@ def _analyze_try_except_handlers(
     handler_scan_prov = handler_base_prov
 
     trystar_acc: Optional[_BranchFlowState] = h_entry if is_trystar else None
+    trystar_surviving_acc: Optional[_BranchFlowState] = h_entry if is_trystar else None
     any_trystar_survives = False
     h_ever_all: Set[str] = set()
     cur_h_entry = h_entry
 
     def _eval_handler(
         h: ast.AST,
-    ) -> Tuple[Tuple[_BranchFlowState, _SuppressProvenance], bool]:
+    ) -> Tuple[Tuple[_BranchFlowState, _SuppressProvenance, _SuppressProvenance], bool]:
         nonlocal cur_h_entry, final_prov, h_mid_prov, handler_scan_prov
         h_body = list(getattr(h, "body", []))
         h_type = getattr(h, "type", None)
@@ -760,18 +763,9 @@ def _analyze_try_except_handlers(
         )
         hd_out = h_res.definite
         hc_out = h_res.conditional
-        h_out_prov = (
-            h_res.prov.clear_name(h_name) if isinstance(h_name, str) else h_res.prov
+        h_out_prov, h_body_mid, final_prov, h_mid_prov = _finalize_handler_provenance(
+            h_res.prov, h_res.mid_prov, h_name, final_prov, h_mid_prov
         )
-        h_body_mid = (
-            h_res.mid_prov.clear_name(h_name)
-            if isinstance(h_name, str)
-            else h_res.mid_prov
-        )
-        final_prov = final_prov.merge_branch_conservative(h_out_prov)
-        h_mid_prov = h_mid_prov.merge_branch_conservative(
-            h_body_mid
-        ).merge_branch_conservative(h_out_prov)
         h_ever_clean = h_ever - h_bound
         h_ever_all.update(h_ever_clean)
         if ctx.ever_bound is not None:
@@ -784,15 +778,16 @@ def _analyze_try_except_handlers(
             hmay_in.update(h_bound)
             hmust_in.update(h_bound)
         h_state = _BranchFlowState(hd_out, hc_out, hmay_in, hmust_in)
-        return (h_state, h_out_prov), h_res.terminated
+        return (h_state, h_out_prov, h_body_mid), h_res.terminated
 
     def _advance_prior(
         h: ast.AST,
-        outcome: Tuple[_BranchFlowState, _SuppressProvenance],
+        outcome: Tuple[_BranchFlowState, _SuppressProvenance, _SuppressProvenance],
         chain_trystar: bool,
+        terminated: bool,
     ) -> None:
-        nonlocal handler_scan_prov, trystar_acc, any_trystar_survives
-        h_state, h_out_prov = outcome
+        nonlocal handler_scan_prov, trystar_acc, trystar_surviving_acc, any_trystar_survives
+        h_state, h_out_prov, h_body_mid = outcome
         h_type = getattr(h, "type", None)
         handler_scan_prov = _merge_prior_clause_guard_and_binds(
             handler_scan_prov,
@@ -801,13 +796,22 @@ def _analyze_try_except_handlers(
             extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
         )
         if chain_trystar:
-            any_trystar_survives = True
+            # PEP 654: subsequent except* handlers execute even after a raising prior handler.
             trystar_acc = (
                 h_state
                 if trystar_acc is None
                 else _join_branch_flow_states((trystar_acc, h_state))
             )
-            handler_scan_prov = handler_scan_prov.merge_branch_conservative(h_out_prov)
+            handler_scan_prov = handler_scan_prov.merge_branch_conservative(
+                h_body_mid
+            ).merge_branch_conservative(h_out_prov)
+            if not terminated:
+                any_trystar_survives = True
+                trystar_surviving_acc = (
+                    h_state
+                    if trystar_surviving_acc is None
+                    else _join_branch_flow_states((trystar_surviving_acc, h_state))
+                )
 
     cfg_res = _run_try_handlers_cfg(
         handlers,
@@ -815,15 +819,15 @@ def _analyze_try_except_handlers(
         eval_handler=_eval_handler,
         advance_prior_handler=_advance_prior,
     )
-    for h_state, _ in cfg_res.handler_outcomes:
+    for h_state, _, _ in cfg_res.handler_outcomes:
         all_branches.append(h_state)
-    for h_state, h_out_prov in cfg_res.surviving_outcomes:
+    for h_state, h_out_prov, _ in cfg_res.surviving_outcomes:
         surviving_provs.append(h_out_prov)
         if not is_trystar:
             surviving.append(h_state)
 
-    if is_trystar and any_trystar_survives and trystar_acc is not None:
-        surviving.append(trystar_acc)
+    if is_trystar and any_trystar_survives and trystar_surviving_acc is not None:
+        surviving.append(trystar_surviving_acc)
 
     post_try_prov = (
         _merge_hazard_provenance(
@@ -895,7 +899,11 @@ def _analyze_try_body_split_flow(
     t_live: Set[str] = set()
     t_ever: Set[str] = set()
     pre_has_exit = bool(safe_prefix and any(_scan_stmts_shallow_exits(safe_prefix)))
+    pre_has_loop_jump = False
     if safe_prefix:
+        if not ctx.loop_control_terminates:
+            pre_exits = _scan_stmts_shallow_exits(safe_prefix)
+            pre_has_loop_jump = pre_exits.has_break or pre_exits.has_continue
         pre_res = _run_child_block(
             safe_prefix,
             definite=t_def,
@@ -964,7 +972,7 @@ def _analyze_try_body_split_flow(
         must_del=t_must,
         live_in_del=t_live,
         ever_bound=t_ever,
-        terminated=suf_res.terminated,
+        terminated=suf_res.terminated and not pre_has_loop_jump,
         try_body_prov=suf_res.prov,
         handler_base_prov=handler_base_prov,
         safe_prefix_len=len(safe_prefix),
@@ -1136,22 +1144,38 @@ def _analyze_try_finally_clause(
         ctx.active_nonlocals,
         ctx.fn_globals,
     )
-    if f_raw_dels and (entry_def - abrupt_entry.definite):
+    has_abrupt_gap = bool(
+        (entry_def - abrupt_entry.definite) or (post_known_safe - abrupt_known_safe)
+    )
+    need_abrupt_pass = has_abrupt_gap and (
+        bool(f_raw_dels)
+        or (f_term and has_unescaped_jump and not ctx.loop_control_terminates)
+    )
+    if need_abrupt_pass:
         if ctx.depth < 8:
             abrupt_live: Set[str] = set()
-            _run_finally(
+            abrupt_may = set(abrupt_entry.may_del)
+            abrupt_res = _run_finally(
                 set(abrupt_entry.definite),
                 set(abrupt_entry.conditional),
-                set(abrupt_entry.may_del),
+                abrupt_may,
                 live_del=abrupt_live,
                 isolate_telemetry=True,
                 safe_names=abrupt_known_safe,
             )
-            live_in_del.update(abrupt_live - abrupt_entry.pre_try_def)
+            if f_raw_dels:
+                live_in_del.update(abrupt_live - abrupt_entry.pre_try_def)
+                may_del.update(abrupt_may - abrupt_entry.may_del)
+            if f_term and has_unescaped_jump and not ctx.loop_control_terminates:
+                f_term = f_term and abrupt_res.terminated
         else:
-            live_in_del.update(
-                (f_raw_dels - abrupt_entry.definite) - abrupt_entry.pre_try_def
-            )
+            if f_raw_dels:
+                live_in_del.update(
+                    (f_raw_dels - abrupt_entry.definite) - abrupt_entry.pre_try_def
+                )
+                may_del.update(f_raw_dels)
+            if f_term and has_unescaped_jump and not ctx.loop_control_terminates:
+                f_term = False
     if ctx.loop_jumps is not None:
         if has_unescaped_jump:
             if ctx.depth < 8:
@@ -1311,7 +1335,11 @@ def _analyze_try_stmt_assignment(
             ctx.ever_bound.update(o_ever)
         live_in_del.update(o_live - body_flow.definite)
         succ_state = _BranchFlowState(o_res.definite, o_res.conditional, o_may, o_must)
-        if o_res.terminated:
+        body_has_loop_jump = False
+        if not ctx.loop_control_terminates:
+            b_exits = _scan_stmts_shallow_exits(t_body)
+            body_has_loop_jump = b_exits.has_break or b_exits.has_continue
+        if o_res.terminated and not body_has_loop_jump:
             succ_term = True
     else:
         succ_state = _BranchFlowState(
@@ -1507,10 +1535,13 @@ def _analyze_match_stmt_assignment(
         case_init_def = pattern_stores | d_g
         if ctx.ever_bound is not None:
             ctx.ever_bound.update(case_init_def | c_g)
+        tainted_scan, rem_binds = _apply_match_subject_taint(
+            scan_prov, subject, clause.pattern, raw_pattern_stores, subject_prov=local_prov
+        )
         case_prov = _advance_clause_entry_prov(
-            scan_prov,
+            tainted_scan,
             guard,
-            raw_pattern_stores,
+            rem_binds,
             bind_before_header=True,
             extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
         )
@@ -1553,9 +1584,11 @@ def _analyze_match_stmt_assignment(
         _lower_compound_clauses(stmt),
         initial_prior=local_prov,
         eval_case=_eval_case,
-        advance_prior=lambda p, cl: _merge_prior_compound_clause_prov(
+        advance_prior=lambda p, cl: _advance_match_prior_clause_prov(
             p,
             cl,
+            subject,
+            subject_prov=local_prov,
             extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
         ),
     )
@@ -1914,7 +1947,11 @@ def _analyze_compound_stmt_assignment(
             live_in_del,
             local_prov,
             body_prov=loop_body_prov,
-            recheck_test=stmt.test if isinstance(stmt, ast.While) else None,
+            recheck_test=(
+                stmt.test
+                if isinstance(stmt, ast.While)
+                else (None if isinstance(stmt.target, ast.Name) else stmt.target)
+            ),
             ctx=ctx,
         )
 

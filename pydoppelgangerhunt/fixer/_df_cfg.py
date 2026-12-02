@@ -251,6 +251,34 @@ _COMP_EXPR_TYPES = (
 )
 
 
+def _default_iter_header_nodes(node: ast.AST) -> Tuple[ast.AST, ...]:
+    """Layer-0 default header expression iterator for def/async def/class/lambda nodes."""
+    hdrs: List[ast.AST] = []
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        hdrs.extend(node.decorator_list)
+        hdrs.extend(node.args.defaults)
+        hdrs.extend(d for d in node.args.kw_defaults if d is not None)
+        for arg in (
+            list(getattr(node.args, "posonlyargs", []))
+            + list(node.args.args)
+            + list(node.args.kwonlyargs)
+            + ([node.args.vararg] if node.args.vararg else [])
+            + ([node.args.kwarg] if node.args.kwarg else [])
+        ):
+            if arg.annotation is not None:
+                hdrs.append(arg.annotation)
+        if node.returns is not None:
+            hdrs.append(node.returns)
+    elif isinstance(node, ast.Lambda):
+        hdrs.extend(node.args.defaults)
+        hdrs.extend(d for d in node.args.kw_defaults if d is not None)
+    elif isinstance(node, ast.ClassDef):
+        hdrs.extend(node.decorator_list)
+        hdrs.extend(node.bases)
+        hdrs.extend(kw.value for kw in node.keywords)
+    return tuple(hdrs)
+
+
 def _collect_shallow_named_expr_targets(
     root: ast.AST,
     out: Set[str],
@@ -259,12 +287,12 @@ def _collect_shallow_named_expr_targets(
     extract_comp_walrus: Optional[Callable[[ast.AST], Iterable[str]]] = None,
 ) -> None:
     """Collects NamedExpr targets binding in the current lexical scope under root."""
+    eff_iter_hdr = _default_iter_header_nodes if iter_header_nodes is None else iter_header_nodes
     stack: List[ast.AST] = [root]
     while stack:
         child = stack.pop()
         if isinstance(child, _NESTED_DEF_SCOPE_TYPES):
-            if iter_header_nodes is not None:
-                stack.extend(iter_header_nodes(child))
+            stack.extend(eff_iter_hdr(child))
             continue
         if is_type_alias_node(child):
             continue
@@ -294,6 +322,7 @@ def _collect_scope_direct_bindings(
     PEP 695 type alias, global/nonlocal, and walrus expressions) is extracted
     symmetrically from a single Layer-0 implementation.
     """
+    eff_iter_hdr = _default_iter_header_nodes if iter_header_nodes is None else iter_header_nodes
     local_names: Set[str] = set()
     global_names: Set[str] = set()
     nonlocal_names: Set[str] = set()
@@ -303,7 +332,7 @@ def _collect_scope_direct_bindings(
             _collect_shallow_named_expr_targets(
                 expr_root,
                 local_names,
-                iter_header_nodes=iter_header_nodes,
+                iter_header_nodes=eff_iter_hdr,
                 extract_comp_walrus=extract_comp_walrus,
             )
 
@@ -313,8 +342,7 @@ def _collect_scope_direct_bindings(
         for stmt in seq:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 local_names.add(stmt.name)
-                if iter_header_nodes is not None:
-                    _collect_walrus_from(iter_header_nodes(stmt))
+                _collect_walrus_from(eff_iter_hdr(stmt))
                 continue
             if isinstance(stmt, (ast.Import, ast.ImportFrom)):
                 if include_imports:
@@ -866,7 +894,7 @@ def _run_try_handlers_cfg(
     *,
     is_trystar: bool,
     eval_handler: Callable[[ast.AST], Tuple[_T, bool]],
-    advance_prior_handler: Callable[[ast.AST, _T, bool], None],
+    advance_prior_handler: Callable[[ast.AST, _T, bool, bool], None],
 ) -> _TryHandlersCfgResult[_T]:
     """Runs canonical Try/TryStar handler sequencing including except* sequential chaining."""
     handler_outcomes: List[_T] = []
@@ -878,7 +906,7 @@ def _run_try_handlers_cfg(
         if not terminated:
             all_handlers_terminated = False
             surviving_outcomes.append(outcome)
-        advance_prior_handler(h_node, outcome, is_trystar and not terminated)
+        advance_prior_handler(h_node, outcome, is_trystar, terminated)
     return _TryHandlersCfgResult(
         all_handlers_terminated=all_handlers_terminated,
         handler_outcomes=tuple(handler_outcomes),

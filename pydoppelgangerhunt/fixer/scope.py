@@ -62,6 +62,7 @@ from pydoppelgangerhunt.fixer._df_cell_hazards import (
 )
 from pydoppelgangerhunt.fixer._df_cell_traversal import (
     _find_enclosing_chain_definite_pre_bound,
+    _find_scope_definite_pre_bound,
 )
 from pydoppelgangerhunt.fixer._df_closures import (  # pylint: disable=unused-import
     _COMPREHENSION_TYPES,
@@ -147,6 +148,7 @@ from pydoppelgangerhunt.fixer.source import (
 from pydoppelgangerhunt.source_lines import is_non_string_sequence
 from pydoppelgangerhunt.unit_boundary import (
     normalize_unit_boundary,
+    resolve_unit_kind,
     resolve_unit_source_buffer,
 )
 
@@ -603,6 +605,10 @@ def _check_type_param_closure_capture(
                         )
                     )
     has_class_scoped_type_params = False
+    unit_kind = resolve_unit_kind(unit)
+    has_non_builtin_tp_fv = any(
+        fv not in BUILTIN_NAMES for fv in visitor.type_param_free_vars
+    )
     if has_enclosing_fn and any(
         fv in enclosing_fn_locals for fv in visitor.type_param_free_vars
     ):
@@ -610,7 +616,8 @@ def _check_type_param_closure_capture(
     elif (
         not has_enclosing_fn
         and not has_enclosing_cls
-        and unit.get("kind") == "closure"
+        and unit_kind == "closure"
+        and has_non_builtin_tp_fv
     ):
         hazards.append("type_param_closure_capture")
     if has_enclosing_cls and any(
@@ -618,12 +625,16 @@ def _check_type_param_closure_capture(
     ):
         has_class_scoped_type_params = True
         if (
-            has_enclosing_fn or unit.get("kind") == "closure"
+            has_enclosing_fn or unit_kind == "closure"
         ) and "type_param_closure_capture" not in hazards:
             hazards.append("type_param_closure_capture")
-    elif not has_enclosing_cls and (
-        unit.get("enclosing_class")
-        or unit.get("kind") in ("method", "async_method")
+    elif (
+        not has_enclosing_cls
+        and has_non_builtin_tp_fv
+        and (
+            unit.get("enclosing_class")
+            or unit_kind in ("method", "async_method")
+        )
     ):
         has_class_scoped_type_params = True
     return has_class_scoped_type_params
@@ -832,65 +843,35 @@ def _analyze_subroutine_conditional_live_ins(
                             extra_non_suppressing_ctx_managers=extra_non_sup,
                         )
                     )
-                else:
-                    mod_body = (
-                        mod_tree.body if isinstance(mod_tree, ast.Module) else ()
+                elif isinstance(mod_tree, ast.Module):
+                    def_pre_bound = _find_scope_definite_pre_bound(
+                        mod_tree,
+                        u_start,
+                        u_end,
+                        u_start_col=u_start_col,
+                        u_end_col=u_end_col,
+                        mod_tree=mod_tree,
+                        strict_with_suppression=strict_with_flag,
+                        extra_non_suppressing_ctx_managers=extra_non_sup,
                     )
-                    prior_mod_stmts = [
-                        stmt
-                        for stmt in mod_body
-                        if int(
-                            getattr(stmt, "end_lineno", None)
-                            or getattr(stmt, "lineno", 0)
-                            or 0
-                        )
-                        < u_start
-                    ]
-                    if prior_mod_stmts:
-                        mod_sup_prov = _apply_exit_protocol_patch_scan(
-                            _seed_scope_suppress_aliases(
-                                mod_tree,
-                                mod_tree=mod_tree,
-                                u_start=1,
-                                extra_non_suppressing_ctx_managers=extra_non_sup,
-                                strict_with_suppression=strict_with_flag,
-                            ),
-                            scan_exit_protocol_patches(mod_tree),
-                        )
-                        mod_def_assigned, _ = _analyze_block_assignment(
-                            prior_mod_stmts,
-                            suppress_aliases=mod_sup_prov,
-                            strict_with_suppression=strict_with_flag,
-                            extra_non_suppressing_ctx_managers=extra_non_sup,
-                        )
-                        def_pre_bound = set(mod_def_assigned)
-                    else:
-                        def_pre_bound = set()
+                else:
+                    def_pre_bound = set()
                 if isinstance(imm_scope, ast.ClassDef):
-                    prior_cls_stmts = [
-                        stmt
-                        for stmt in imm_scope.body
-                        if int(
-                            getattr(stmt, "end_lineno", None)
-                            or getattr(stmt, "lineno", 0)
-                            or 0
-                        )
-                        < u_start
-                    ]
-                    if prior_cls_stmts:
-                        cls_sup_prov = _seed_scope_suppress_aliases(
+                    def_pre_bound.update(
+                        _find_scope_definite_pre_bound(
                             imm_scope,
+                            u_start,
+                            u_end,
+                            u_start_col=u_start_col,
+                            u_end_col=u_end_col,
                             mod_tree=mod_tree,
-                            extra_non_suppressing_ctx_managers=extra_non_sup,
-                            strict_with_suppression=strict_with_flag,
-                        )
-                        cls_def_assigned, _ = _analyze_block_assignment(
-                            prior_cls_stmts,
-                            suppress_aliases=cls_sup_prov,
+                            enclosing_scopes=tuple(
+                                c_node for _, _, c_node in enclosing_chain
+                            ),
                             strict_with_suppression=strict_with_flag,
                             extra_non_suppressing_ctx_managers=extra_non_sup,
                         )
-                        def_pre_bound.update(cls_def_assigned)
+                    )
             write_only_cond_cands = {
                 v
                 for v in cond_escaping_cands
@@ -1006,7 +987,14 @@ def _analyze_subroutine_conditional_live_ins(
                     and v not in enc_escaping
                 ):
                     rejected_escaping_vars.add(v)
-                    if v in pre_bound or in_loop:
+                    if (
+                        v in pre_bound
+                        or in_loop
+                        or (
+                            v in visitor.read_before_write
+                            and v in (enclosing_chain_locals | enc_nonlocals)
+                        )
+                    ):
                         if "severed_closure_cell" not in hazards:
                             hazards.append("severed_closure_cell")
                         if "conditional_live_in" not in closure_hazard_reasons:
@@ -1167,9 +1155,10 @@ def _evaluate_unit_closure_and_lexical_hazards(
         if "invalid_lexical_declaration" not in closure_hazard_reasons:
             closure_hazard_reasons.append("invalid_lexical_declaration")
 
+    unit_kind = resolve_unit_kind(unit)
     if not (
         is_subroutine
-        or unit.get("kind") in ("closure", "comprehension", "complex_expr")
+        or unit_kind in ("closure", "comprehension", "complex_expr")
     ):
         return
     if u_start > 0 and mod_tree is not None:
@@ -1178,7 +1167,7 @@ def _evaluate_unit_closure_and_lexical_hazards(
                 tree.body
                 if (
                     not is_subroutine
-                    and unit.get("kind") == "closure"
+                    and unit_kind == "closure"
                     and isinstance(tree, ast.Module)
                     and len(tree.body) == 1
                     and isinstance(
@@ -1197,7 +1186,7 @@ def _evaluate_unit_closure_and_lexical_hazards(
                         u_start_col=resolved_s_col,
                         u_end_col=resolved_e_col,
                         is_subroutine=is_subroutine,
-                        unit_kind=str(unit.get("kind") or ""),
+                        unit_kind=unit_kind,
                         inputs=inputs,
                         outputs=outputs,
                         stores=visitor.stores,
@@ -1225,7 +1214,7 @@ def _evaluate_unit_closure_and_lexical_hazards(
                         closure_hazard_reasons.append(r)
     elif "severed_closure_cell" not in hazards:
         if bool(get_full_source()) or (
-            unit.get("kind") == "closure" and bool(free_vars)
+            unit_kind == "closure" and bool(free_vars)
         ):
             hazards.append("severed_closure_cell")
             if "unresolved_span_bounds" not in closure_hazard_reasons:
@@ -1249,19 +1238,20 @@ def _resolve_unit_effective_async(
     get_full_source: Callable[[], Optional[str]],
 ) -> Optional[bool]:
     """Resolves whether a unit executes inside an async context."""
-    if visitor.is_async or unit.get("kind") in ("async_function", "async_method"):
+    unit_kind = resolve_unit_kind(unit)
+    if visitor.is_async or unit_kind in ("async_function", "async_method"):
         return True
     if "is_async" in unit and unit.get("is_async") is not None:
         return bool(unit.get("is_async"))
     if getattr(visitor, "_has_processed_top_func", False):
         return False
-    is_sub_or_inner = is_subroutine or unit.get("kind") in (
+    is_sub_or_inner = is_subroutine or unit_kind in (
         "comprehension",
         "complex_expr",
         "class",
         "data_table",
     )
-    if not is_sub_or_inner and unit.get("kind") in (
+    if not is_sub_or_inner and unit_kind in (
         "function",
         "method",
         "closure",
@@ -1363,6 +1353,8 @@ class _UnitInputsAndReceivers(NamedTuple):
     has_class_binding: bool
     binding_kind: Optional[str]
     has_receiver_access: bool
+    type_param_free_vars: List[str]
+    rank_receivers: Tuple[str, ...] = ()
 
 
 def _collect_enclosing_locals_and_shadowed_builtins(
@@ -1448,6 +1440,9 @@ def _compute_unit_inputs_and_receivers(
     is_class_rec = rec_kind == "class"
     unshadowed_builtins = BUILTIN_NAMES - set(shadowed_builtins)
     unshadowed_nested_globals = set(visitor.nested_globals) - set(enclosing_fn_locals)
+    filtered_tp_free_vars = [
+        name for name in visitor.type_param_free_vars if name not in unshadowed_builtins
+    ]
     free_vars = [
         name
         for name in visitor.loads
@@ -1478,6 +1473,8 @@ def _compute_unit_inputs_and_receivers(
             has_class_binding=False,
             binding_kind=None,
             has_receiver_access=False,
+            type_param_free_vars=filtered_tp_free_vars,
+            rank_receivers=(),
         )
 
     if rec_param:
@@ -1491,6 +1488,7 @@ def _compute_unit_inputs_and_receivers(
         rank_receivers = (first_param,) if first_param in all_receivers else ()
     else:
         rank_receivers = tuple(all_receivers)
+    rank_receiver_set = set(rank_receivers)
     inputs.sort(
         key=lambda v: _rank_param_kind(
             v, param_map, receiver_names=rank_receivers
@@ -1501,18 +1499,24 @@ def _compute_unit_inputs_and_receivers(
         or r in visitor.params
         or any(a.startswith(f"{r}.") for a in all_attrs)
         for r in inst_receivers
-        if r in ("self", "this")
-        or (rec_param and r == rec_param and rec_kind == "instance")
-        or any(a.startswith(f"{r}.") for a in all_attrs)
+        if r in rank_receiver_set
+        and (
+            r in ("self", "this")
+            or (rec_param and r == rec_param and rec_kind == "instance")
+            or any(a.startswith(f"{r}.") for a in all_attrs)
+        )
     )
     has_class_binding = any(
         r in visitor.loads
         or r in visitor.params
         or any(a.startswith(f"{r}.") for a in all_attrs)
         for r in class_receivers
-        if r in ("cls", "klass")
-        or (rec_param and r == rec_param and is_class_rec)
-        or any(a.startswith(f"{r}.") for a in all_attrs)
+        if r in rank_receiver_set
+        and (
+            r in ("cls", "klass")
+            or (rec_param and r == rec_param and is_class_rec)
+            or any(a.startswith(f"{r}.") for a in all_attrs)
+        )
     )
     binding_kind = _determine_binding_kind(has_instance_binding, has_class_binding)
     primary_rec = rec_param or ("cls" if is_class_rec else None)
@@ -1522,8 +1526,11 @@ def _compute_unit_inputs_and_receivers(
         any(
             r in visitor.loads or any(a.startswith(f"{r}.") for a in all_attrs)
             for r in all_receivers
-            if r in ("self", "cls", "this", "klass")
-            or any(a.startswith(f"{r}.") for a in all_attrs)
+            if r in rank_receiver_set
+            and (
+                r in ("self", "cls", "this", "klass")
+                or any(a.startswith(f"{r}.") for a in all_attrs)
+            )
         )
     )
     return _UnitInputsAndReceivers(
@@ -1534,6 +1541,8 @@ def _compute_unit_inputs_and_receivers(
         has_class_binding=has_class_binding,
         binding_kind=binding_kind,
         has_receiver_access=has_receiver_access,
+        type_param_free_vars=filtered_tp_free_vars,
+        rank_receivers=rank_receivers,
     )
 
 
@@ -1594,16 +1603,24 @@ def _build_unit_scope_result_dict(
         "instance_attrs": [
             a
             for a in io_info.all_attrs
-            if any(a.startswith(f"{r}.") for r in inst_receivers)
+            if any(
+                a.startswith(f"{r}.")
+                for r in inst_receivers
+                if r in io_info.rank_receivers
+            )
         ],
         "class_attrs": [
             a
             for a in io_info.all_attrs
-            if any(a.startswith(f"{r}.") for r in class_receivers)
+            if any(
+                a.startswith(f"{r}.")
+                for r in class_receivers
+                if r in io_info.rank_receivers
+            )
         ],
         "outputs_ambiguous": outputs_ambiguous,
         "type_params": list(visitor.type_params),
-        "type_param_free_vars": list(visitor.type_param_free_vars),
+        "type_param_free_vars": list(io_info.type_param_free_vars),
         "has_class_scoped_type_params": has_class_scoped_type_params,
         "deleted_names": sorted(may_deleted),
         "scope_schema_version": SCOPE_SCHEMA_VERSION,
@@ -1676,7 +1693,7 @@ def _run_unit_visitor_and_initial_hazards(
         source_lines=split_source_lines(parsed.cand_text),
         is_subroutine=is_subroutine,
         receiver_names=tuple(all_receivers),
-        is_closure=not is_subroutine and unit.get("kind") == "closure",
+        is_closure=not is_subroutine and resolve_unit_kind(unit) == "closure",
     )
     visitor.visit(parsed.tree)
 
@@ -1808,7 +1825,7 @@ def _inspect_unit_scope_impl(
         prep.dedented,
         unwrap_single_func=not is_subroutine,
         allow_paren_expr=prep.normalized.explicit_kind
-        in ("comprehension", "complex_expr"),
+        in ("comprehension", "complex_expr", "closure"),
     )
     if parsed.tree is None:
         if parsed.had_resource_error:
@@ -1862,7 +1879,7 @@ def _inspect_unit_scope_impl(
                 visitor,
                 enc,
                 is_subroutine=is_subroutine,
-                unit_kind=str(unit.get("kind") or ""),
+                unit_kind=prep.normalized.explicit_kind,
             )
         )
 
@@ -2323,8 +2340,8 @@ def _combine_unit_scope_dicts(
             & set(info2.get("non_suppressing_ctx_managers", ()))
         )
     else:
-        inputs = info1["inputs"]
-        outputs = info1["outputs"]
+        inputs = list(info1["inputs"])
+        outputs = list(info1["outputs"])
         return_type = info1["return_type"]
         is_safe = info1["is_control_flow_safe"]
         local_imports_by_unit = [info1["local_imports"]]

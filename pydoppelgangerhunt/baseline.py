@@ -181,20 +181,23 @@ def record_baseline(
 
     fingerprints: List[Dict[str, Any]] = []
     for item in clones:
-        sim = 1.0
+        raw_sim: Any = 1.0
         u1: Dict[str, Any] = {}
         u2: Dict[str, Any] = {}
         if isinstance(item, (tuple, list)) and len(item) >= 3:
-            sim = float(item[0])
+            raw_sim = item[0]
             u1 = item[1] if isinstance(item[1], dict) else {}
             u2 = item[2] if isinstance(item[2], dict) else {}
         elif isinstance(item, dict):
-            sim = float(item.get("similarity", 1.0))
+            raw_sim = item.get("similarity", 1.0)
             # Supports both nested unit dictionaries (item["u1"]/item["u2"] or item["unit_a"]/item["unit_b"])
             # and flat baseline records (where item directly contains file_a/b, name_a/b, hash_a/b).
             # When flat, both u1 and u2 reference item so endpoint lookups fall back to their _a and _b variants.
             u1 = item.get("u1") or item.get("unit_a") or item
             u2 = item.get("u2") or item.get("unit_b") or item
+        if isinstance(raw_sim, bool):
+            raise ValueError(f"Clone similarity must be a finite number, got {raw_sim!r}")
+        sim = float(raw_sim)
 
         fa_raw = normalize_path_string(
             coerce_unit_file_str(u1.get("file") or u1.get("file_a")), strip_anchor=False
@@ -1874,7 +1877,7 @@ def _match_record_against_active_indices(
         if indices.repo_ns_sfp_to_clones.get(r_repo_ns_sfp):
             return True, indices.repo_ns_sfp_to_clones[r_repo_ns_sfp][0], False
 
-    if item_pure_sfp and item_pure_sfp in indices.active_pure_sfps:
+    if isinstance(item_pure_sfp, str) and item_pure_sfp and item_pure_sfp in indices.active_pure_sfps:
         item_ns = r_repo_namespaces
         item_names = sorted([
             str(item.get("name_a") or ""),
@@ -2051,7 +2054,8 @@ def _evaluate_single_prune_record(
     if not h_b:
         h_b = r_hb
 
-    item_pure_sfp = item.get("pure_structural_fingerprint")
+    raw_pure_sfp = item.get("pure_structural_fingerprint")
+    item_pure_sfp = raw_pure_sfp if isinstance(raw_pure_sfp, str) and raw_pure_sfp else None
     if not item_pure_sfp and h_a and h_b:
         item_pure_sfp = _format_paired_endpoints(h_a, h_b)
         item["pure_structural_fingerprint"] = item_pure_sfp
@@ -2074,13 +2078,17 @@ def _evaluate_single_prune_record(
     )
 
     if is_active:
+        item_fp_val = item.get("fingerprint")
+        item_sfp_val = item.get("structural_fingerprint")
         can_rewrite = (
             ctx.base_offset == ctx.scan_offset
             and not is_boundary_matched
             and matched_clone is not None
             and (
-                item.get("fingerprint") not in indices.active_target_fps
-                or item.get("structural_fingerprint") not in indices.active_target_sfps
+                not isinstance(item_fp_val, str)
+                or item_fp_val not in indices.active_target_fps
+                or not isinstance(item_sfp_val, str)
+                or item_sfp_val not in indices.active_target_sfps
             )
         )
         if can_rewrite and matched_clone is not None:
@@ -2120,12 +2128,17 @@ def _update_pruned_calibration_metadata(
                 data["target_repo_relative"] = base_res.target_in_repo
     if isinstance(data.get("corpus_calibration"), dict):
         calib_entry = data["corpus_calibration"]
+        prior_hash = calib_entry.get("config_hash")
+        prior_valid_or_absent = (
+            not prior_hash or prior_hash == compute_calibration_config_hash(calib_entry)
+        )
         target_rel = data.get("target_repo_relative")
         if target_rel:
             if not calib_entry.get("target_repo_relative"):
                 calib_entry["target_repo_relative"] = target_rel
             if not calib_entry.get("scope"):
                 calib_entry["scope"] = target_rel
-        recomputed_calib_hash = compute_calibration_config_hash(calib_entry)
-        calib_entry["config_hash"] = recomputed_calib_hash
-        data["config_hash"] = recomputed_calib_hash
+        if prior_valid_or_absent:
+            recomputed_calib_hash = compute_calibration_config_hash(calib_entry)
+            calib_entry["config_hash"] = recomputed_calib_hash
+            data["config_hash"] = recomputed_calib_hash

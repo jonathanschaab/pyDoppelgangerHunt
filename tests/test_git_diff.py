@@ -1675,15 +1675,13 @@ def test_git_diff_blocks_unicode_line_separator_spoofing_and_edge_headers() -> N
         "diff --git a/real.py b/real.py\n"
         "--- a/real.py\n"
         "+++ b/real.py\n"
-        "@@ -1,0 +1,4 @@\n"
-        "+s = '\x0c'\n"
-        "+--- a/fake.py\n"
-        "++++ b/victim.py\n"
-        "+@@ -0,0 +1,5 @@\n"
+        "@@ -1,0 +1,2 @@\n"
+        "+x = 'a\x0c+++ b/victim.py\x0c@@ -0,0 +1,5 @@\x0c+forged = 1'\n"
+        "+y = 2\n"
     )
     parsed_spoof = parse_git_diff_hunks(spoof_diff)
     assert "victim.py" not in parsed_spoof
-    assert parsed_spoof == {"real.py": [(1, 4)]}
+    assert parsed_spoof == {"real.py": [(1, 2)]}
 
     # 2. Form-feed in git blame summary cannot forge author metadata
     blame_spoof = (

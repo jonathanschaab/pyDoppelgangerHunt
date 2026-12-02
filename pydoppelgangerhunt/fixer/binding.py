@@ -29,6 +29,7 @@ from pydoppelgangerhunt.parser import (
     is_decorator_named,
     iter_nested_scope_header_nodes,
 )
+from pydoppelgangerhunt.unit_boundary import resolve_unit_kind
 
 __all__ = [
     "find_enclosing_class",
@@ -53,6 +54,7 @@ def _inspect_enclosing_node(
         "name": getattr(matched_node, "name", ""),
         "start": start,
         "def_start": getattr(matched_node, "lineno", start),
+        "col_offset": getattr(matched_node, "col_offset", None),
         "end": end,
         "decorators": decorators,
     }
@@ -442,7 +444,8 @@ def _populate_unit_receiver_metadata(
     tree: Optional[ast.AST] = None,
 ) -> None:
     """Populates receiver_kind, enclosing_class, and is_static on a unit from AST if absent."""
-    is_expr_unit = unit.get("kind") in ("comprehension", "complex_expr")
+    unit_kind = resolve_unit_kind(unit)
+    is_expr_unit = unit_kind in ("comprehension", "complex_expr")
     if (
         ("receiver_kind" in unit and (unit.get("receiver_kind") is not None or not is_expr_unit))
         and "enclosing_class" in unit
@@ -459,7 +462,7 @@ def _populate_unit_receiver_metadata(
     )
     if source is None:
         return
-    is_sub = is_subroutine_unit(unit, source_text=source, tree=tree) or unit.get("kind") in (
+    is_sub = is_subroutine_unit(unit, source_text=source, tree=tree) or unit_kind in (
         "comprehension",
         "complex_expr",
         "class",
@@ -467,7 +470,7 @@ def _populate_unit_receiver_metadata(
     )
     lookup_unit = (
         dict(unit, is_subroutine=True)
-        if (is_sub and unit.get("kind") != "class")
+        if (is_sub and unit_kind != "class")
         else unit
     )
     fn_meta = find_enclosing_function(source, lookup_unit, tree=tree)
@@ -478,15 +481,14 @@ def _populate_unit_receiver_metadata(
         if "enclosing_class_start" not in unit:
             unit["enclosing_class_start"] = cls_meta["start"]
     is_lambda_closure = False
-    if unit.get("kind") == "closure" and fn_meta is not None:
+    if unit_kind == "closure" and fn_meta is not None:
         u_start_c = parse_unit_coord(unit, "start", default=0)
         u_end_c = parse_unit_coord(unit, "end", default=u_start_c)
         fn_start_c = int(fn_meta.get("start", 0) or 0)
         fn_def_start_c = int(fn_meta.get("def_start", fn_start_c) or fn_start_c)
         fn_end_c = int(fn_meta.get("end", 0) or 0)
-        fn_node_c = fn_meta.get("node")
         u_s_col_c = _extract_unit_start_col(unit)
-        fn_s_col_c = getattr(fn_node_c, "col_offset", None) if fn_node_c is not None else None
+        fn_s_col_c = fn_meta.get("col_offset")
         if (
             u_start_c > 0
             and (
@@ -548,7 +550,7 @@ def _populate_unit_receiver_metadata(
 def _base_unit_name(u: Dict[str, Any]) -> str:
     """Extracts base function or method name from unit dictionary for helper synthesis."""
     name = str(u.get("name") or "")
-    if u.get("kind") == "closure" and ":" in name:
+    if resolve_unit_kind(u) == "closure" and ":" in name:
         base = name.rsplit(":", maxsplit=1)[-1].strip("_")
     else:
         base = name.split(":", maxsplit=1)[0].strip("_")
@@ -576,8 +578,8 @@ def _is_pair_in_method(
     )
     return bool(
         has_method_context
-        and u1.get("kind") not in disallow_kinds
-        and u2.get("kind") not in disallow_kinds
+        and resolve_unit_kind(u1) not in disallow_kinds
+        and resolve_unit_kind(u2) not in disallow_kinds
     )
 
 

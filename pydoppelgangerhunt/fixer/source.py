@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import io
 import logging
+import re
 import textwrap
 import tokenize
 import warnings
@@ -65,6 +66,7 @@ from pydoppelgangerhunt.unit_boundary import (
     END_LINE_KEYS as _END_LINE_KEYS,
     START_COL_KEYS as _START_COL_KEYS,
     START_LINE_KEYS as _START_LINE_KEYS,
+    resolve_unit_kind,
     resolve_unit_source_buffer,
 )
 
@@ -124,9 +126,7 @@ def _is_sliced_excerpt_for_file(unit: Dict[str, Any], lines: Sequence[str]) -> b
         return True
     if unit.get("source_lines_is_sliced") is False:
         return False
-    if is_sliced_unit_source_lines(unit, lines):
-        return True
-    return False
+    return is_sliced_unit_source_lines(unit, lines)
 
 
 _SUBROUTINE_KINDS: frozenset[str] = frozenset(
@@ -186,7 +186,7 @@ def is_subroutine_unit(
         return False
     if "is_subroutine" in unit and unit.get("is_subroutine") is not None:
         return bool(unit["is_subroutine"])
-    kind = str(unit.get("kind") or "")
+    kind = resolve_unit_kind(unit)
     if kind in _SUBROUTINE_KINDS:
         return True
     if kind in _WHOLE_UNIT_KINDS:
@@ -418,7 +418,7 @@ def _find_multiline_string_continuation_lines(
 def _dedent_preserving_multiline_strings(text: str) -> str:
     """Dedents source text while leaving multiline string continuation lines untouched."""
     cont_lines = _find_multiline_string_continuation_lines(text)
-    if not cont_lines:
+    if not cont_lines and "\r" not in text:
         return textwrap.dedent(text)
     raw_lines = split_source_lines(text)
     masked_lines = [
@@ -454,8 +454,8 @@ def dedent_source_text(text: str) -> str:
 
 def _extract_unit_body_lines(unit: Dict[str, Any], raw_lines: List[str]) -> List[str]:
     """Extracts executable body lines for a unit, stripping function headers and docstrings for whole functions."""
-    kind = unit.get("kind")
-    if kind is None:
+    kind = resolve_unit_kind(unit)
+    if not kind:
         if unit.get("is_subroutine"):
             return raw_lines
     elif kind not in (
@@ -488,7 +488,7 @@ def _extract_unit_body_lines(unit: Dict[str, Any], raw_lines: List[str]) -> List
             top_body[0], (ast.FunctionDef, ast.AsyncFunctionDef)
         ):
             fn_node = top_body[0]
-            if kind is None:
+            if not kind:
                 raw_name = str(unit.get("name") or "")
                 base_name = raw_name.rsplit(".", maxsplit=1)[-1]
                 if raw_name and (
@@ -523,7 +523,14 @@ def _extract_unit_body_lines(unit: Dict[str, Any], raw_lines: List[str]) -> List
                     ):
                         prefix = _slice_utf8_line(extracted[0], 0, b_col)
                         if prefix.strip():
-                            extracted[0] = _slice_utf8_line(extracted[0], b_col)
+                            tail = _slice_utf8_line(extracted[0], b_col)
+                            if len(extracted) > 1:
+                                leading_ws = extracted[0][
+                                    : len(extracted[0]) - len(extracted[0].lstrip(" \t"))
+                                ]
+                                extracted[0] = leading_ws + tail.lstrip(" \t")
+                            else:
+                                extracted[0] = tail
                     return [
                         ln.rstrip("\r\n")
                         for ln in split_source_lines(dedent_source_text("\n".join(extracted)))
@@ -686,7 +693,7 @@ def _slice_unit_token_lines(
     ``start_col`` / ``end_col`` coordinates fail closed by returning ``None`` so
     callers can distinguish column-slicing failures from legitimately empty inputs.
     """
-    if not lines or unit.get("kind") not in ("comprehension", "complex_expr"):
+    if not lines or resolve_unit_kind(unit) not in ("comprehension", "complex_expr"):
         return lines
     raw_s_col = _extract_slice_col_offset(unit, _START_COL_KEYS, default=None)
     e_col = _extract_slice_col_offset(unit, _END_COL_KEYS, default=None)
@@ -802,6 +809,14 @@ def _get_module_imported_names(
     return imported
 
 
+_FUTURE_IMPORT_LINE_RE = re.compile(r"^from\s+__future__\s+import\b")
+
+
+def _is_future_import_line(line: str) -> bool:
+    """Returns True when a single import statement line is a genuine `from __future__ import ...`."""
+    return _FUTURE_IMPORT_LINE_RE.match(line.strip()) is not None
+
+
 def _insert_imports_into_module(
     orig_lines: List[str],
     import_lines: List[str],
@@ -820,12 +835,8 @@ def _insert_imports_into_module(
         if s not in existing_stripped and s not in seen:
             seen.add(s)
             deduped_imports.append(imp)
-    future_imps = [
-        imp for imp in deduped_imports if imp.strip().startswith("from __future__")
-    ]
-    other_imps = [
-        imp for imp in deduped_imports if not imp.strip().startswith("from __future__")
-    ]
+    future_imps = [imp for imp in deduped_imports if _is_future_import_line(imp)]
+    other_imps = [imp for imp in deduped_imports if not _is_future_import_line(imp)]
     deduped_imports = future_imps + other_imps
     if not deduped_imports:
         return orig_lines
@@ -879,7 +890,7 @@ def _insert_imports_into_module(
         last_future_idx = -1
         for idx in range(insert_idx, len(orig_lines)):
             line = orig_lines[idx].strip()
-            if line.startswith("from __future__"):
+            if _is_future_import_line(line):
                 last_future_idx = idx
             elif line.startswith("#") or not line:
                 continue
@@ -981,7 +992,7 @@ def extract_unit_comments_and_pragmas(
 
     lines = split_source_lines(source_text)
     min_check_line = start_line
-    if include_leading and start_line > 1:
+    if include_leading and 1 < start_line <= len(lines) + 1:
         curr = start_line - 1
         while curr >= 1:
             stripped = lines[curr - 1].strip()
@@ -1240,7 +1251,7 @@ def compute_unit_spans(
     prefix_is_whitespace = not first_line[:start_c].strip()
     suffix_code = last_line[end_c:line_code_len].strip()
     suffix_is_boundary_only = not suffix_code or suffix_code.startswith("#")
-    is_expr_kind = unit.get("kind") in ("comprehension", "complex_expr")
+    is_expr_kind = resolve_unit_kind(unit) in ("comprehension", "complex_expr")
     is_column_bounded = bool(
         (start_col is not None or end_col is not None)
         and (is_expr_kind or not (prefix_is_whitespace and suffix_is_boundary_only))
@@ -1420,7 +1431,7 @@ def resolve_unit_replacement(
             start_col=unit_span.start_col_char,
             end_col=unit_span.end_col_char,
         )
-        is_expr_rep = is_column_bounded or unit.get("kind") in (
+        is_expr_rep = is_column_bounded or resolve_unit_kind(unit) in (
             "comprehension",
             "complex_expr",
         )
@@ -1707,7 +1718,7 @@ def _find_innermost_enclosing_node(
                     candidates.append((n_end - earliest_start, node, earliest_start, n_end))
 
     is_sub_kind = (
-        bool(unit.get("is_subroutine")) or unit.get("kind") in _NESTED_UNIT_KINDS
+        bool(unit.get("is_subroutine")) or resolve_unit_kind(unit) in _NESTED_UNIT_KINDS
     )
     if is_sub_kind and candidates:
         u_start_col = _extract_slice_col_offset(unit, _START_COL_KEYS, default=None)

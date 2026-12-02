@@ -136,6 +136,11 @@ def _fallback_parse_gates_toml(text: str) -> Dict[str, Any]:
                 closed = False
                 while idx < len(lines):
                     next_line = _strip_toml_comment(lines[idx]).strip()
+                    if next_line.startswith("[") and re.match(
+                        r"^\[\s*[a-zA-Z0-9_\-]+(?:\s*\.\s*[a-zA-Z0-9_\-]+)*\s*\]$",
+                        next_line,
+                    ):
+                        break
                     idx += 1
                     if next_line:
                         parts.append(next_line)
@@ -369,8 +374,11 @@ def main() -> None:
 
     spec_path = Path(args.spec)
     if not spec_path.is_absolute():
-        repo_root = Path(__file__).resolve().parent.parent
-        spec_path = repo_root / args.spec
+        if spec_path.is_file():
+            spec_path = spec_path.resolve()
+        else:
+            repo_root = Path(__file__).resolve().parent.parent
+            spec_path = repo_root / args.spec
 
     exit_code = run_gates(
         spec_path=spec_path,

@@ -3437,3 +3437,80 @@ def test_host_local_def_shadowing_collections_abc_typing_and_future_level_guards
     assert _has_future_annotations("from .__future__ import annotations\n") is False
     assert _has_future_annotations("def f():\n    from __future__ import annotations\n") is False
     assert _has_future_annotations("from __future__ import annotations\n") is True
+
+
+def test_queued_host_typing_collisions_slot_any_reversed_guarded_and_unresolvable_rel(
+    tmp_path: Path,
+) -> None:
+    """Verifies queued host non-typing imports, slot-exact Any/cast guards, reversed guarded submodules, and bad rel imports."""
+    from pydoppelgangerhunt.fixer._patch_delegation import (  # pylint: disable=import-outside-toplevel
+        _FilePatchPlan,
+    )
+    from pydoppelgangerhunt.fixer._patch_imports import (  # pylint: disable=import-outside-toplevel
+        _canonicalize_helper_relative_imports,
+        _collect_host_missing_imports,
+    )
+
+    # 1. Queued host missing_imports on a new file are scanned into non_typing_symbols
+    host_queued = _FilePatchPlan(tmp_path / "_common.py", "_common.py", "", is_new_file=True)
+    host_queued.missing_imports.append("from pkg.custom_ops import Union")
+    with pytest.raises(ValueError, match="collides with non-typing definition 'Union'"):
+        _collect_host_missing_imports(
+            host_plan=host_queued,
+            helper_code="def _shared(x: Union[int, str]) -> Union[int, str]:\n    return x\n",
+            scope={"param_details": [{"name": "x", "type": "int"}], "return_type": "int"},
+            extra_scopes=[{"param_details": [{"name": "x", "type": "str"}], "return_type": "str"}],
+            source_texts=[("def a(x: int) -> int:\n    return x\n", "pkg.a", False)],
+            host_mod="pkg._common",
+        )
+
+    # 2. Slot-exact Any collision rejects unannotated slot `b: Any` even when `a: Any` was user-authored,
+    # while body-only `cast(Union, x)` does NOT trigger a false-positive signature collision.
+    plan_any = _FilePatchPlan(tmp_path / "any_mod.py", "any_mod.py", "Any = 42\n")
+    with pytest.raises(ValueError, match="collides with non-typing definition 'Any'"):
+        _collect_host_missing_imports(
+            host_plan=plan_any,
+            helper_code="def _shared(a: Any, b: Any) -> Any:\n    return b + 1\n",
+            scope={
+                "param_details": [
+                    {"name": "a", "type": "Any"},
+                    {"name": "b", "type": None},
+                ],
+                "return_type": None,
+            },
+            source_texts=[(plan_any.orig_text, "any_mod", False)],
+            host_mod="any_mod",
+        )
+
+    plan_cast = _FilePatchPlan(
+        tmp_path / "cast_mod.py",
+        "cast_mod.py",
+        "class Union:\n    pass\ndef cast(t, v):\n    return v\n",
+    )
+    missing_cast = _collect_host_missing_imports(
+        host_plan=plan_cast,
+        helper_code="def _shared(x: int) -> int:\n    return cast(Union, x) + 1\n",
+        scope={"param_details": [{"name": "x", "type": "int"}], "return_type": "int"},
+        source_texts=[(plan_cast.orig_text, "cast_mod", False)],
+        host_mod="cast_mod",
+    )
+    assert not any("Union" in stmt for stmt in missing_cast)
+
+    # 3. Reversed guarded-before-unconditional additive submodule import fails closed
+    src_rev = "USE_NET = True\nif USE_NET:\n    import urllib.request\nimport urllib.parse\n"
+    host_new = _FilePatchPlan(tmp_path / "_common_rev.py", "_common_rev.py", "", is_new_file=True)
+    with pytest.raises(ValueError, match="runtime-guarded import"):
+        _collect_host_missing_imports(
+            host_plan=host_new,
+            helper_code="def _shared(u):\n    return urllib.request.Request(urllib.parse.quote(u))\n",
+            scope={"globals": [], "local_imports": []},
+            source_texts=[(src_rev, "mod_a", False), (src_rev, "mod_b", False)],
+            host_mod="_common_rev",
+        )
+
+    # 4. Unresolvable relative import raises ValueError instead of silently skipping
+    with pytest.raises(ValueError, match="unresolvable relative import"):
+        _canonicalize_helper_relative_imports(
+            "def _shared():\n    from .. import util\n    return util()\n",
+            [("pkg.sub.a", False), ("pkg.b", False)],
+        )

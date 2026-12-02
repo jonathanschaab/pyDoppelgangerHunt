@@ -1232,7 +1232,12 @@ def extract_unit_source_lines_with_state(
                 n_d,
             )
             return unavailable_placeholder, SourceLinesOrigin.PLACEHOLDER
-        if not from_source_text and is_sliced_unit_source_lines(unit, source_lines):
+        slice_check = is_sliced_lines_fn or is_sliced_unit_source_lines
+        if (
+            not from_source_text
+            and unit.get("source_lines_is_sliced") is not False
+            and slice_check(unit, source_lines)
+        ):
             return (
                 [_ensure_trailing_lf(ln) for ln in source_lines],
                 SourceLinesOrigin.PRE_SLICED,

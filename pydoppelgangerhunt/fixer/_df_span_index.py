@@ -23,6 +23,7 @@ from typing import (
 from pydoppelgangerhunt._ast_compat import (
     is_cpython_parser_stack_overflow,
     is_match_case_node,
+    is_type_alias_node,
 )
 from pydoppelgangerhunt.fixer._df_cfg import (  # pylint: disable=unused-import,useless-import-alias
     _extract_import_bound_names,
@@ -1030,6 +1031,11 @@ def _scope_has_use_before_lexical_declaration(
         if isinstance(node, ast.ExceptHandler):
             if isinstance(node.name, str) and node.name in target_decls:
                 seen_in_scope.add(node.name)
+        elif is_type_alias_node(node):
+            pat_name = _extract_type_alias_or_pattern_name(node)
+            if pat_name is not None and pat_name in target_decls:
+                seen_in_scope.add(pat_name)
+            continue
         else:
             pat_name = _extract_type_alias_or_pattern_name(node)
             if pat_name is not None and pat_name in target_decls:

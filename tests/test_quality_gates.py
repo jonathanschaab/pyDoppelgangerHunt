@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import sys
 from typing import Any
 
 import pytest
@@ -237,7 +238,27 @@ def test_check_py39_compat_rejects_py310_plus_syntax(
 
     syntax_errs, _ = mod.check_paths(tmp_path, root_names=("pydoppelgangerhunt",))
     assert syntax_errs
-    assert any(expected_substr in err for err in syntax_errs)
+    if sys.version_info >= (3, 10):
+        assert any(expected_substr in err for err in syntax_errs)
+    else:
+        assert any("syntax" in err.lower() for err in syntax_errs)
+
+
+def test_find_py310_parenthesized_with_errors_direct() -> None:
+    """Verifies tokenizer-based parenthesized with detector on all Python versions."""
+    mod = _load_script_module("check_py39_compat.py")
+    bad_multi = "def f(a, b):\n    with (a() as x, b() as y):\n        return x, y\n"
+    bad_as = "def f(a):\n    with (a() as x):\n        return x\n"
+    good_single = "def f(a):\n    with (a()):\n        return 1\n"
+    assert any(
+        "Parenthesized 'with (...)'" in err
+        for err in mod._find_py310_parenthesized_with_errors(bad_multi, "m.py")
+    )
+    assert any(
+        "Parenthesized 'with (...)'" in err
+        for err in mod._find_py310_parenthesized_with_errors(bad_as, "m.py")
+    )
+    assert mod._find_py310_parenthesized_with_errors(good_single, "m.py") == []
 
 
 def test_check_py39_compat_allows_version_and_try_guards(tmp_path: Path) -> None:
@@ -363,4 +384,122 @@ def test_quality_gates_spec_and_powershell_wrapper_contracts() -> None:
     assert "$Fast" not in ps1_text
     assert '$PSBoundParameters.ContainsKey("Gate")' in ps1_text
     assert "[string]$Spec" in ps1_text
+
+
+@pytest.mark.parametrize(
+    ("code", "expect_syntax", "expect_runtime"),
+    [
+        pytest.param(
+            "class C:\n    def zip(self, a, b):\n        return list(zip(a, b, strict=True))\n",
+            False,
+            True,
+            id="class_method_named_zip_does_not_shadow_builtin_in_method_body",
+        ),
+        pytest.param(
+            "from dataclasses import dataclass, field\n"
+            "@dataclass\nclass C:\n    field: str = field(default='', kw_only=True)\n",
+            False,
+            True,
+            id="class_annassign_rhs_evaluated_before_target_binds",
+        ),
+        pytest.param(
+            "from __future__ import annotations\nCoord = int | str\n",
+            False,
+            True,
+            id="runtime_pep604_union_without_none",
+        ),
+        pytest.param(
+            "from typing import TypeVar\nT = TypeVar('T', default=int)\n",
+            False,
+            True,
+            id="typevar_default_kwarg_py313",
+        ),
+        pytest.param(
+            "a = (1, 2)\nx = [0][*a]\n",
+            True,
+            False,
+            id="pep646_starred_subscript",
+        ),
+        pytest.param(
+            "import itertools\ntry:\n    def load():\n        import tomllib\n        return tomllib\n"
+            "    fn = lambda xs: list(itertools.pairwise(xs))\n"
+            "except (ModuleNotFoundError, AttributeError):\n    pass\n",
+            False,
+            True,
+            id="try_guard_does_not_leak_into_deferred_def_or_lambda",
+        ),
+        pytest.param(
+            "from . import enum\nfrom .models import field\n"
+            "x = enum.property\ny = field(kw_only=True)\n",
+            False,
+            False,
+            id="control_relative_imports_shadow_stdlib_names",
+        ),
+        pytest.param(
+            "from typing import Annotated\nREGISTRY = {3: (int, str)}\n"
+            "def f(x: Annotated[int, 1 | 2], a: set, b: set) -> bool:\n"
+            "    return isinstance(x, tuple(a | b)) or isinstance(x, REGISTRY[1 | 2])\n",
+            False,
+            False,
+            id="control_bitwise_and_set_or_in_annotated_and_isinstance_allowed",
+        ),
+    ],
+)
+def test_check_py39_compat_scope_runtime_and_syntax_invariants(
+    tmp_path: Path,
+    code: str,
+    expect_syntax: bool,
+    expect_runtime: bool,
+) -> None:
+    """Verifies PEP 227 class visibility, runtime PEP 604/646/696 checks, try-guard scoping, and value-or controls."""
+    mod = _load_script_module("check_py39_compat.py")
+    pkg = tmp_path / "pydoppelgangerhunt"
+    pkg.mkdir()
+    (pkg / "sample.py").write_text(code, encoding="utf-8")
+
+    syntax_errs, runtime_errs = mod.check_paths(tmp_path, root_names=("pydoppelgangerhunt",))
+    assert bool(syntax_errs) is expect_syntax, syntax_errs
+    assert bool(runtime_errs) is expect_runtime, runtime_errs
+
+
+def test_check_py39_compat_pep701_fstring_and_fallback_toml_section_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies PEP 701 f-string rejection, unterminated array before next section, and CWD relative --spec."""
+    compat = _load_script_module("check_py39_compat.py")
+    pkg = tmp_path / "pydoppelgangerhunt"
+    pkg.mkdir()
+    (pkg / "pep701.py").write_text(
+        'd = {"k": 1}\nx = f"{d["k"]}"\ny = f"{\'\\n\'.join([\'a\'])}"\n',
+        encoding="utf-8",
+    )
+    syn_bad, _ = compat.check_paths(tmp_path, root_names=("pydoppelgangerhunt",))
+    assert syn_bad
+
+    (pkg / "pep701.py").write_text('d = {"k": 1}\nx = f"{d[\'k\']}"\n', encoding="utf-8")
+    syn_ok, run_ok = compat.check_paths(tmp_path, root_names=("pydoppelgangerhunt",))
+    assert syn_ok == [] and run_ok == []
+
+    runner = _load_script_module("run_quality_gates.py")
+    unterminated = (
+        '[gates.1]\nid = "first"\ncommands = [\n    "python -V",\n'
+        '[gates.2]\nid = "second"\ncommand = "python -V"\n'
+    )
+    with pytest.raises(ValueError, match="Unterminated TOML array"):
+        runner._fallback_parse_gates_toml(unterminated)  # pylint: disable=protected-access
+
+    custom_dir = tmp_path / "custom_cwd"
+    custom_dir.mkdir()
+    (custom_dir / "local_gates.toml").write_text(
+        '[gates.1]\nid = "cwd-gate"\nname = "CWD Gate"\ncommand = "python -V"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(custom_dir)
+    monkeypatch.setattr(sys, "argv", ["run_quality_gates.py", "--spec", "local_gates.toml", "--list"])
+    with pytest.raises(SystemExit) as exc_info:
+        runner.main()
+    assert exc_info.value.code == 0
+    ps1_text = (
+        Path(__file__).resolve().parents[1] / "scripts" / "check_quality_gates.ps1"
+    ).read_text(encoding="utf-8")
     assert '$PSBoundParameters.ContainsKey("Spec")' in ps1_text

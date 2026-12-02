@@ -4050,21 +4050,46 @@ def test_toml_fallback_multiline_and_cli_config_and_output_hardening(
     cm_repo = tmp_path / "cm_repo"
     cm_repo.mkdir()
     cm_code = (
-        "def run_a(mgr, compute):\n"
+        "def run_a(mgr, compute, flag):\n"
         "    with mgr():\n"
         "        v = compute()\n"
-        "    cb = lambda: v\n"
-        "    return cb()\n"
+        "    if flag:\n"
+        "        a = v + 1\n"
+        "        b = a * 2\n"
+        "        c = b + 3\n"
+        "        return c\n"
+        "    return 0\n"
     )
     (cm_repo / "m1.py").write_text(cm_code, encoding="utf-8")
     (cm_repo / "m2.py").write_text(cm_code.replace("run_a", "run_b"), encoding="utf-8")
-    with caplog.at_level(logging.INFO):
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="pydoppelgangerhunt.config"):
         with heuristic_ctx_manager_session(warn=False):
-            cli_main([str(cm_repo), "--min-lines", "4", "--min-tokens", "5", "--suggest"])
-    assert not any(
-        rec.levelno >= logging.WARNING and "unknown context manager" in rec.getMessage().lower()
+            cli_main([
+                str(cm_repo), "--min-lines", "4", "--min-tokens", "5",
+                "--closure-strictness", "strict", "--suggest",
+            ])
+    info_msgs = [
+        rec for rec in caplog.records
+        if rec.levelno == logging.INFO and "unproven context manager" in rec.getMessage().lower()
+    ]
+    warn_msgs = [
+        rec for rec in caplog.records
+        if rec.levelno >= logging.WARNING and "unproven context manager" in rec.getMessage().lower()
+    ]
+    assert info_msgs, "Expected heuristic summary at INFO under warn=False"
+    assert not warn_msgs, "warn=False must suppress WARNING escalation"
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="pydoppelgangerhunt.config"):
+        with heuristic_ctx_manager_session(warn=True):
+            cli_main([
+                str(cm_repo), "--min-lines", "4", "--min-tokens", "5",
+                "--closure-strictness", "strict", "--suggest",
+            ])
+    assert any(
+        rec.levelno >= logging.WARNING and "unproven context manager" in rec.getMessage().lower()
         for rec in caplog.records
-    )
+    ), "Negative control: warn=True must emit heuristic summary at WARNING"
 
     # 6. _resolve_frequency_option treats calibration 0.0 as None & --audit-tests preserves non-test dirs
     assert _resolve_frequency_option(None, {}, {"max_index_frequency": 0.0}, False) is None

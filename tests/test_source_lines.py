@@ -3168,3 +3168,47 @@ def test_nbformat_buffer_distinguishes_valid_python_dict_literals_from_corrupt_j
     assert origin is getattr(SourceLinesOrigin, expect_origin)
     if expect_origin in {"FULL_BUFFER", "PRE_SLICED"}:
         assert lines == ['{"nbformat": 4, "data": x}\n']
+
+
+def test_source_lines_forwards_slice_predicate_and_canonical_path_invariants() -> None:
+    """Verifies is_sliced_lines_fn forwarding, DiffPathKeySet intrinsic caching, and lexical path normalization."""
+    from pydoppelgangerhunt.canonical_path import (  # pylint: disable=import-outside-toplevel
+        CanonicalPathResolver,
+        DiffPathKeySet,
+        lexical_relative_to,
+        normalize_lexical_posix,
+    )
+    from pydoppelgangerhunt.source_lines import (  # pylint: disable=import-outside-toplevel
+        SourceLinesOrigin,
+        extract_unit_source_lines_with_state,
+    )
+
+    u_slice = {
+        "file": "m.py",
+        "start": 10,
+        "end": 12,
+        "source_lines": ["x = 1\n", "y = 2\n", "z = 3\n"],
+    }
+    seen_calls: list[int] = []
+
+    def _never_sliced(_u: Any, _lines: Any) -> bool:
+        seen_calls.append(1)
+        return False
+
+    _, origin = extract_unit_source_lines_with_state(
+        u_slice, is_sliced_lines_fn=_never_sliced
+    )
+    assert seen_calls and origin is SourceLinesOrigin.PLACEHOLDER
+
+    # CanonicalPathResolver isolates cached diff keys per call without cross-call cache pollution
+    reg = CanonicalPathResolver(target_root="/repo", repo_root="/repo")
+    keys_a = DiffPathKeySet(["target:sub/app.py"])
+    keys_b = {"target:other/app.py"}
+    assert reg.matches_diff("sub/app.py", keys_a) is True
+    assert reg.matches_diff("sub/app.py", keys_b) is False
+    assert reg.matches_diff("other/app.py", keys_b) is True
+    assert reg.matches_diff("other/app.py", keys_a) is False
+
+    # Lexical relative collapse and non-ASCII drive prefix handling
+    assert lexical_relative_to("/repo/a/../b/mod.py", "/repo/b") == "mod.py"
+    assert normalize_lexical_posix("é:/sub/file.py") == "é:/sub/file.py"

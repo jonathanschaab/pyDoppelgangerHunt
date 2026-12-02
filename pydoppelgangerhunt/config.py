@@ -1286,7 +1286,7 @@ _TOML_BASIC_ESCAPES: Mapping[str, str] = {
 }
 
 
-def _unescape_toml_basic_string(raw: str) -> str:
+def _unescape_toml_basic_string(raw: str, *, multiline: bool = False) -> str:
     """Decodes TOML 1.0 basic-string escapes in a single pass."""
     if "\\" not in raw:
         return raw
@@ -1300,6 +1300,15 @@ def _unescape_toml_basic_string(raw: str) -> str:
             idx += 1
             continue
         nxt = raw[idx + 1]
+        if multiline and nxt in (" ", "\t", "\r", "\n"):
+            scan = idx + 1
+            while scan < length and raw[scan] in (" ", "\t"):
+                scan += 1
+            if scan < length and raw[scan] in ("\r", "\n"):
+                while scan < length and raw[scan] in (" ", "\t", "\r", "\n"):
+                    scan += 1
+                idx = scan
+                continue
         if nxt in _TOML_BASIC_ESCAPES:
             out.append(_TOML_BASIC_ESCAPES[nxt])
             idx += 2
@@ -1339,7 +1348,7 @@ def _parse_toml_scalar_value(v_str: str) -> Tuple[bool, Any]:
     """Parses a TOML scalar literal, returning (parsed_ok, value)."""
     if v_str.startswith('"""') and v_str.endswith('"""') and len(v_str) >= 6:
         inner = _strip_toml_multiline_leading_newline(v_str[3:-3])
-        return True, _unescape_toml_basic_string(inner)
+        return True, _unescape_toml_basic_string(inner, multiline=True)
     if v_str.startswith("'''") and v_str.endswith("'''") and len(v_str) >= 6:
         return True, _strip_toml_multiline_leading_newline(v_str[3:-3])
     if v_str.startswith('"') and v_str.endswith('"') and len(v_str) >= 2:
@@ -1356,6 +1365,8 @@ def _parse_toml_scalar_value(v_str: str) -> Tuple[bool, Any]:
     if v_str.startswith("{"):
         return True, {"__inline_table__": v_str}
     try:
+        if low.startswith(("0x", "0o", "0b")):
+            return True, int(v_str, 0)
         is_float = any(ch in v_str for ch in (".", "e", "E"))
         return True, float(v_str) if is_float else int(v_str)
     except ValueError:
@@ -1532,7 +1543,11 @@ def _load_raw_toml_section(target_path: Path, section_name: str) -> Dict[str, An
         tool_sec = data.get("tool", {}) if isinstance(data, dict) else {}
         if isinstance(tool_sec, dict) and isinstance(tool_sec.get(section_name), dict):
             return dict(tool_sec[section_name])
-        if isinstance(data, dict) and any(k in data for k in _CONFIG_KEY_NAMES):
+        if (
+            isinstance(data, dict)
+            and not any(isinstance(v, dict) for v in data.values())
+            and any(k in data for k in _CONFIG_KEY_NAMES)
+        ):
             return dict(data)
         return {}
 

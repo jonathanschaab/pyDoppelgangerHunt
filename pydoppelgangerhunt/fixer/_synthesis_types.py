@@ -261,15 +261,12 @@ def _normalize_pipe_unions(type_str: Optional[str]) -> str:
                     closes_at_end = idx == len(cleaned) - 1
                     break
         if closes_at_end:
-            if prefix in ("Literal", "typing.Literal", "typing_extensions.Literal"):
+            leaf_prefix = prefix.rsplit(".", 1)[-1]
+            if leaf_prefix == "Literal":
                 return cleaned
             inner_args = _split_type_args(cleaned)
             if inner_args:
-                if prefix in (
-                    "Annotated",
-                    "typing.Annotated",
-                    "typing_extensions.Annotated",
-                ):
+                if leaf_prefix == "Annotated":
                     norm_first = _normalize_pipe_unions(inner_args[0])
                     all_annotated = [norm_first] + list(inner_args[1:])
                     return f"{prefix}[{', '.join(all_annotated)}]"
@@ -658,13 +655,25 @@ def _format_helper_parameters(
             and (k1 or "pos") != (k2 or "pos")
         ):
             kind = "pos"
+        elif not m1 and k2 in ("kwonly", "vararg", "kwarg"):
+            # Free variables in u1 are passed positionally by delegation calls, so do not
+            # promote them to kwonly/vararg/kwarg solely from u2's parameter metadata.
+            kind = "pos"
         else:
             kind = k1 or k2 or "pos"
+        is_renamed = bool(
+            inputs2 is not None
+            and len(inputs2) == len(inputs)
+            and inputs2[idx] != var
+        )
         descriptors.append({
             "var": var,
             "type": resolved_type,
             "default": resolved_default,
             "kind": kind,
+            "posonly": bool(m1.get("posonly")) or bool(m2.get("posonly")),
+            "renamed": is_renamed,
+            "free_var": not m1 or not m2,
         })
 
     # Validate and ensure canonical argument kind ordering (active receiver -> pos -> vararg -> kwonly -> kwarg)
@@ -719,8 +728,18 @@ def _format_helper_parameters(
             if desc["kind"] == "pos":
                 desc["default"] = None
 
+    has_kwarg = any(desc["kind"] == "kwarg" for desc in descriptors)
+    last_posonly_idx: Optional[int] = None
+    for idx, desc in enumerate(descriptors):
+        if desc["kind"] != "pos":
+            continue
+        if desc.get("posonly") or (
+            has_kwarg and (desc.get("renamed") or desc.get("free_var"))
+        ):
+            last_posonly_idx = idx
+
     # Render formatted parameters
-    for desc in descriptors:
+    for idx, desc in enumerate(descriptors):
         var = desc["var"]
         resolved_type = (
             _normalize_pipe_unions(desc["type"]) if desc.get("type") else "Any"
@@ -752,6 +771,9 @@ def _format_helper_parameters(
             params.append(f"{var_name}: {resolved_type} = {resolved_default}")
         else:
             params.append(f"{var_name}: {resolved_type}")
+
+        if last_posonly_idx is not None and idx == last_posonly_idx:
+            params.append("/")
 
     return params
 

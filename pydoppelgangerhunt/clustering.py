@@ -218,13 +218,14 @@ def cluster_clone_families(
     if linkage == "quasi_complete" and effective_tolerance == 0.0:
         effective_tolerance = 0.05
 
+    _cluster_eps = 1e-12
     raw_clusters: List[List[str]] = []
     medoid_cache: Dict[Tuple[str, ...], Tuple[str, float]] = {}
 
     if linkage == "single":
         uf = UnionFind()
         for sim, k1, k2 in sorted_pairs:
-            if sim >= floor:
+            if sim + _cluster_eps >= floor:
                 uf.union(k1, k2)
 
         groups: Dict[str, List[str]] = {}
@@ -252,7 +253,7 @@ def cluster_clone_families(
                         can_merge = False
                         break
                     edge_sim = sim_matrix[(u, v)]
-                    if edge_sim < min_allowed_edge:
+                    if edge_sim + _cluster_eps < min_allowed_edge:
                         can_merge = False
                         break
                     total_cross_sim += edge_sim
@@ -261,7 +262,7 @@ def cluster_clone_families(
 
             if can_merge and effective_tolerance > 0.0:
                 avg_cross_sim = total_cross_sim / (len(c1) * len(c2))
-                if avg_cross_sim < floor:
+                if avg_cross_sim + _cluster_eps < floor:
                     can_merge = False
 
             if can_merge:
@@ -283,7 +284,7 @@ def cluster_clone_families(
             total_cross_sim = sum(sim_matrix.get((u, v), 0.0) for u in c1 for v in c2)
             avg_cross_sim = total_cross_sim / (len(c1) * len(c2))
 
-            if avg_cross_sim >= floor:
+            if avg_cross_sim + _cluster_eps >= floor:
                 merged = c1 | c2
                 for node in merged:
                     cluster_map[node] = merged
@@ -305,7 +306,7 @@ def cluster_clone_families(
             )
 
             can_merge = all(
-                (node == cand_medoid or sim_matrix.get((node, cand_medoid), 0.0) >= floor)
+                (node == cand_medoid or sim_matrix.get((node, cand_medoid), 0.0) + _cluster_eps >= floor)
                 for node in candidate_merged
             )
 

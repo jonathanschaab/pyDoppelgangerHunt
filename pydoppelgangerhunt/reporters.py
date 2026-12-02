@@ -383,7 +383,7 @@ def _prepare_effective_suggestion_unit(
         source_text=eff_src,
         tree=eff_tree,
         lines=_extract_unit_lines_for_report(
-            u_eff, repo_root, eff_src, preloaded=was_preloaded
+            u_eff, repo_root, eff_src, preloaded=is_preloaded_miss
         ),
         is_preloaded_miss=is_preloaded_miss,
     )
@@ -837,7 +837,10 @@ def _utf8_byte_offset_to_1based_char_col(line: str, byte_offset: int) -> int:
 
 
 def _resolve_unit_1based_char_columns(
-    unit: Dict[str, Any], start_line: int, end_line: int
+    unit: Dict[str, Any],
+    start_line: int,
+    end_line: int,
+    repo_root: Optional[Union[str, os.PathLike[str]]] = None,
 ) -> Tuple[Optional[int], Optional[int]]:
     """Resolves 1-based Unicode character (start_col, end_col) with inverted-column protection."""
     sc = _safe_unit_coord(unit, "start_col")
@@ -846,7 +849,8 @@ def _resolve_unit_1based_char_columns(
     ec = _safe_unit_coord(unit, "end_col")
     start_text: Optional[str] = None
     end_text: Optional[str] = None
-    buf = resolve_unit_source_buffer(unit, include_lines=True)
+    repo_root_str = coerce_unit_file_str(repo_root) if repo_root is not None else None
+    buf = resolve_unit_source_buffer(unit, repo_root=repo_root_str or None, include_lines=True)
     if buf.lines and buf.origin != SourceLinesOrigin.PLACEHOLDER:
         start_text = buf.lines[0]
         end_text = buf.lines[-1] if end_line >= start_line else buf.lines[0]
@@ -868,7 +872,10 @@ def _resolve_unit_1based_char_columns(
 
 
 def _build_sarif_physical_location(
-    unit: Dict[str, Any], start_line: int, end_line: int
+    unit: Dict[str, Any],
+    start_line: int,
+    end_line: int,
+    repo_root: Optional[Union[str, os.PathLike[str]]] = None,
 ) -> Dict[str, Any]:
     """Builds a SARIF 2.1.0 physicalLocation with RFC 3986 URI encoding and validated region bounds."""
     raw_uri = normalize_path_string(unit_file_str(unit), strip_anchor=True)
@@ -890,7 +897,9 @@ def _build_sarif_physical_location(
         "startLine": start_line,
         "endLine": end_line,
     }
-    sc_1, ec_1 = _resolve_unit_1based_char_columns(unit, start_line, end_line)
+    sc_1, ec_1 = _resolve_unit_1based_char_columns(
+        unit, start_line, end_line, repo_root=repo_root
+    )
     if sc_1 is not None:
         region["startColumn"] = sc_1
         if ec_1 is not None:
@@ -905,9 +914,17 @@ def format_sarif_report(
     clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
     target: Union[str, os.PathLike[str]],
     threshold: float,
+    repo_root: Optional[Union[str, os.PathLike[str]]] = None,
 ) -> Dict[str, Any]:
     """Formats detected clones into OASIS SARIF 2.1.0 standard schema for GitHub Code Scanning."""
     target_str = coerce_unit_file_str(target)
+    effective_root: Optional[Union[str, os.PathLike[str]]] = repo_root
+    if effective_root is None and target_str:
+        t_path = Path(target_str)
+        if t_path.is_dir():
+            effective_root = t_path
+        elif t_path.is_file():
+            effective_root = t_path.parent
     results: List[Dict[str, Any]] = []
     for idx, (sim, u1, u2) in enumerate(clones):
         f1_norm = normalize_path_string(unit_file_str(u1), strip_anchor=False)
@@ -930,14 +947,18 @@ def format_sarif_report(
             "message": {"text": message},
             "locations": [
                 {
-                    "physicalLocation": _build_sarif_physical_location(u1, s1, e1)
+                    "physicalLocation": _build_sarif_physical_location(
+                        u1, s1, e1, repo_root=effective_root
+                    )
                 }
             ],
             "relatedLocations": [
                 {
                     "id": idx + 1,
                     "message": {"text": f"Clone twin: '{n2}' in {f2_norm}:{s2}-{e2}"},
-                    "physicalLocation": _build_sarif_physical_location(u2, s2, e2),
+                    "physicalLocation": _build_sarif_physical_location(
+                        u2, s2, e2, repo_root=effective_root
+                    ),
                 }
             ],
             "properties": {
@@ -1138,11 +1159,14 @@ def _build_single_github_annotation(
     unit_file: str,
     unit_bounds: Tuple[int, int],
     message: str,
+    repo_root: Optional[Union[str, os.PathLike[str]]] = None,
 ) -> str:
     """Formats a single escaped GitHub Actions ::warning annotation command."""
     s_line, e_line = unit_bounds
     col_part = ""
-    sc_1, ec_1 = _resolve_unit_1based_char_columns(unit, s_line, e_line)
+    sc_1, ec_1 = _resolve_unit_1based_char_columns(
+        unit, s_line, e_line, repo_root=repo_root
+    )
     if sc_1 is not None:
         col_part += f",col={sc_1}"
         if ec_1 is not None:
@@ -1156,7 +1180,8 @@ def _build_single_github_annotation(
 
 
 def format_github_annotations(
-    clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]]
+    clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
+    repo_root: Optional[Union[str, os.PathLike[str]]] = None,
 ) -> List[str]:
     """Generates GitHub Actions workflow commands to annotate PR line diffs."""
     annotations: List[str] = []
@@ -1168,9 +1193,13 @@ def format_github_annotations(
         n1 = str(u1.get("name") or "unit1")
         n2 = str(u2.get("name") or "unit2")
         msg1 = f"Structural clone ({sim:.1%}) matching {f2}:{b2[0]}-{b2[1]} ({n2})"
-        annotations.append(_build_single_github_annotation(u1, f1, b1, msg1))
+        annotations.append(
+            _build_single_github_annotation(u1, f1, b1, msg1, repo_root=repo_root)
+        )
         msg2 = f"Structural clone ({sim:.1%}) matching {f1}:{b1[0]}-{b1[1]} ({n1})"
-        annotations.append(_build_single_github_annotation(u2, f2, b2, msg2))
+        annotations.append(
+            _build_single_github_annotation(u2, f2, b2, msg2, repo_root=repo_root)
+        )
     return annotations
 
 

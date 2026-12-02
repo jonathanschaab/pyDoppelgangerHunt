@@ -334,7 +334,7 @@ def test_synthesize_helper_with_pragma_and_import_preservation(tmp_path: Path) -
     assert "# type: ignore[operator]" in helper
 
 def test_mixed_binding_preserves_cls_argument(tmp_path: Path) -> None:
-    """Verifies that mixed instance and class binding retains cls in helper call arguments."""
+    """Verifies non-receiver cls parameters stay instance-bound and mixed-receiver subroutines report mixed."""
     f = tmp_path / "factory.py"
     code = (
         "class WidgetFactory:\n"
@@ -345,9 +345,25 @@ def test_mixed_binding_preserves_cls_argument(tmp_path: Path) -> None:
     f.write_text(code, encoding="utf-8")
     u = {"file": str(f), "start": 2, "end": 4, "name": "build_item", "kind": "function", "enclosing_class": "WidgetFactory"}
     scope = analyze_unit_variable_scope(u, repo_root=str(tmp_path))
-    assert scope.get("binding_kind") == "mixed"
+    assert scope.get("binding_kind") == "instance"
     assert scope.get("has_instance_binding") is True
-    assert scope.get("has_class_binding") is True
+    assert scope.get("has_class_binding") is False
+    assert scope.get("inputs") == ["self", "cls", "item_id"]
+
+    # A subroutine referencing both instance and class receivers has genuine mixed binding.
+    sub_f = tmp_path / "mixed_sub.py"
+    sub_code = (
+        "def run(self, cls, item_id):\n"
+        "    self.count += 1\n"
+        "    out = cls.prefix + item_id\n"
+        "    return out\n"
+    )
+    sub_f.write_text(sub_code, encoding="utf-8")
+    u_sub = {"file": str(sub_f), "start": 2, "end": 3, "kind": "subroutine"}
+    sub_scope = analyze_unit_variable_scope(u_sub, repo_root=str(tmp_path))
+    assert sub_scope.get("binding_kind") == "mixed"
+    assert sub_scope.get("has_instance_binding") is True
+    assert sub_scope.get("has_class_binding") is True
 
 def test_closure_returns_not_classified_as_control_flow_hazards(tmp_path: Path) -> None:
     """Verifies that whole closure units with return statements are not flagged as embedded_return hazards."""
@@ -2661,3 +2677,105 @@ def test_subroutine_legacy_kinds_single_line_def_cols_and_scope_invariants() -> 
         tree=ast.parse(clause_tree_src),
     )
     assert "invalid_unit_columns" in sc_bad_clause["control_flow_hazards"]
+
+
+def test_scope_legacy_type_deleted_live_in_multiline_lambda_cr_dedent_and_case_cols() -> None:
+    """Verifies legacy type alias, deleted live-in rejection, multiline lambda, CR dedent, module pre-bound, and case cols."""
+    from pydoppelgangerhunt.fixer.binding import (  # pylint: disable=import-outside-toplevel
+        _populate_unit_receiver_metadata,
+    )
+    from pydoppelgangerhunt.fixer.source import (  # pylint: disable=import-outside-toplevel
+        dedent_source_text,
+        extract_unit_comments_and_pragmas,
+    )
+
+    # 1. Single-line lambda inside async method does not inherit receiver_kind or is_async
+    async_src = "class Svc:\n    async def make(self, x): return lambda y: x + y\n"
+    ln2 = async_src.splitlines()[1]
+    u_lam: dict[str, Any] = {
+        "file": "svc.py",
+        "kind": "closure",
+        "start": 2,
+        "end": 2,
+        "start_col": ln2.index("lambda"),
+        "end_col": len(ln2),
+        "source_text": async_src,
+    }
+    _populate_unit_receiver_metadata(u_lam, source_text=async_src)
+    assert u_lam["receiver_kind"] is None and u_lam["is_async"] is False
+
+    # 2. Legacy `type="closure"` key enforces closure-cell hazard checks
+    cl_src = "def outer():\n    x = 1\n    def inner():\n        return x\n    x = 2\n    return inner\n"
+    sc_legacy = inspect_single_unit_scope(
+        {"file": "m.py", "type": "closure", "start": 3, "end": 4, "source_text": cl_src}
+    )
+    assert sc_legacy["is_control_flow_safe"] is False
+
+    # 3. Unconditionally deleted enclosing local triggers conditional_live_in
+    del_src = (
+        "def outer(flag):\n    x = 1\n    del x\n    if flag:\n"
+        "        y = x + 1\n    else:\n        y = 0\n    return y\n"
+    )
+    sc_del = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "subroutine", "start": 4, "end": 7, "source_text": del_src}
+    )
+    assert sc_del["is_control_flow_safe"] is False
+    assert "conditional_live_in" in sc_del["closure_hazard_reasons"]
+
+    # 4. Multiline parenthesized lambda closure extracts free_vars and flags late mutation
+    ml_lam_src = (
+        "def outer():\n    a = 1\n    fn = (\n        lambda x:\n        x + a\n    )\n"
+        "    a = 2\n    return fn\n"
+    )
+    sc_ml = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "closure", "start": 4, "end": 5, "source_text": ml_lam_src}
+    )
+    assert "a" in sc_ml["free_vars"] and sc_ml["is_control_flow_safe"] is False
+
+    # 5. Non-receiver `self` parameter does not mutate caller s1["inputs"] in analyze_unit_variable_scope
+    fn_src = "def f(x, self):\n    return x - self\n"
+    uf = {"file": "f.py", "kind": "function", "name": "f", "start": 1, "end": 2, "source_text": fn_src}
+    s1 = inspect_single_unit_scope(uf)
+    assert s1["inputs"] == ["x", "self"]
+    comb = analyze_unit_variable_scope(uf, scope1=s1)
+    assert comb["inputs"] == ["x", "self"] and s1["inputs"] == ["x", "self"]
+
+    # 6. Lone-CR and CRLF dedent + module compound-block definite pre-bound + out-of-range comment line
+    assert dedent_source_text("    x = 1\r\n\r\n    y = 2\r\n") == "x = 1\r\n\r\ny = 2\r\n"
+    assert dedent_source_text("    a = 1\r    b = 2\r") == "a = 1\rb = 2\r"
+    main_src = "if __name__ == '__main__':\n    x = 10\n    if flag:\n        y = x + 1\n"
+    sc_main = inspect_single_unit_scope(
+        {"file": "script.py", "kind": "subroutine", "start": 3, "end": 4, "source_text": main_src}
+    )
+    assert sc_main["is_control_flow_safe"] is True
+    assert extract_unit_comments_and_pragmas("x = 1\n", start_line=10, end_line=12, include_leading=True) == []
+
+    # 7. Class-body `del x` exposes subsequent outer read `y = x`
+    cls_del_src = "def outer(x):\n    class C:\n        x = 1\n        del x\n        y = x\n    return C\n"
+    sc_cls_del = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "subroutine", "start": 2, "end": 5, "source_text": cls_del_src}
+    )
+    assert "x" in sc_cls_del["free_vars"]
+
+    if sys.version_info >= (3, 10):
+        case_src = "def f(v):\n    match v:\n        case 1:\n            x = 2\n    return x\n"
+        sc_case = inspect_single_unit_scope(
+            {
+                "file": "m.py",
+                "kind": "clause_branch",
+                "start": 3,
+                "end": 4,
+                "start_col": 999,
+                "source_code": "case 1:\n    x = 2\n",
+            },
+            tree=ast.parse(case_src),
+            allow_disk_read=False,
+        )
+        assert "invalid_unit_columns" in sc_case["control_flow_hazards"]
+
+    if sys.version_info >= (3, 12):
+        tp_src = "def outer(Base):\n    id = Base\n    def inner[T: id](x: T) -> T:\n        return x\n    return inner\n"
+        sc_tp = inspect_single_unit_scope(
+            {"file": "m.py", "kind": "closure", "start": 3, "end": 4, "source_text": tp_src}
+        )
+        assert "type_param_closure_capture" in sc_tp["control_flow_hazards"]

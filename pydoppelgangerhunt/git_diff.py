@@ -734,6 +734,7 @@ def is_unit_in_modified_ranges(
     min_overlap_ratio: float = 0.0,
     policy: str = "any",
     unit_basis: str = "repo",
+    repo_root: Optional[Union[str, os.PathLike[str]]] = None,
 ) -> bool:
     """Checks if AST unit overlaps with git-modified line ranges according to the partial hunk policy.
 
@@ -743,7 +744,7 @@ def is_unit_in_modified_ranges(
         - "new": Overlaps if at least 80% of the unit lines are modified (or min_overlap_ratio if > 0).
     """
     overlap_count, ratio = compute_unit_diff_overlap(
-        unit, modified_ranges, unit_basis=unit_basis
+        unit, modified_ranges, unit_basis=unit_basis, repo_root=repo_root
     )
     if overlap_count == 0:
         return False
@@ -765,6 +766,7 @@ def filter_clones_by_git_diff(
     min_overlap_ratio: float = 0.0,
     both_units: bool = False,
     unit_basis: str = "repo",
+    repo_root: Optional[Union[str, os.PathLike[str]]] = None,
 ) -> List[Tuple[float, Dict[str, Any], Dict[str, Any]]]:
     """Filters clones based on git-modified line ranges and partial hunk policy."""
     if not modified_ranges:
@@ -775,10 +777,20 @@ def filter_clones_by_git_diff(
     for sim, u1, u2 in clones:
         total_units_count += 2
         u1_mod = is_unit_in_modified_ranges(
-            u1, modified_ranges, min_overlap_ratio=min_overlap_ratio, policy=policy, unit_basis=unit_basis
+            u1,
+            modified_ranges,
+            min_overlap_ratio=min_overlap_ratio,
+            policy=policy,
+            unit_basis=unit_basis,
+            repo_root=repo_root,
         )
         u2_mod = is_unit_in_modified_ranges(
-            u2, modified_ranges, min_overlap_ratio=min_overlap_ratio, policy=policy, unit_basis=unit_basis
+            u2,
+            modified_ranges,
+            min_overlap_ratio=min_overlap_ratio,
+            policy=policy,
+            unit_basis=unit_basis,
+            repo_root=repo_root,
         )
         if u1_mod:
             matched_units_count += 1

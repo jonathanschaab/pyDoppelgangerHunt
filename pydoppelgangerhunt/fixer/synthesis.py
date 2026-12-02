@@ -745,7 +745,7 @@ class _CanonicalRenameTransformer(ast.NodeTransformer):
             frame = self._stack[idx]
             if skip_comp and frame.is_comp:
                 continue
-            if frame.is_class and idx < top_idx:
+            if frame.is_class and (idx < top_idx or skip_top_n > 0):
                 continue
             if name in frame.globals:
                 return name
@@ -868,7 +868,14 @@ class _CanonicalRenameTransformer(ast.NodeTransformer):
             self.visit(d) if d is not None else None for d in node.args.kw_defaults
         ]
         p_map = self._bind_arg_list(node.args)
-        self._stack.append(_CanonicalScopeFrame(mapping=p_map))
+        walrus_binds = _collect_scope_direct_bindings(
+            [ast.Expr(value=node.body)]
+        ).locals
+        self._stack.append(
+            _CanonicalScopeFrame(
+                mapping=p_map, local_binds=set(walrus_binds - set(p_map))
+            )
+        )
         try:
             node.body = self.visit(node.body)
         finally:
@@ -1046,6 +1053,8 @@ def _has_incompatible_param_kinds(
     m2 = {p["name"].lstrip("*"): str(p.get("kind") or "pos") for p in param_details2}
     use_pos = positional_target_map or set(inputs1) != set(inputs2)
     pairs = list(zip(inputs1, inputs2)) if use_pos else [(v, v) for v in inputs1]
+    has_kwarg = False
+    has_renamed_kwonly = False
     for v1, v2 in pairs:
         c1, c2 = v1.lstrip("*"), v2.lstrip("*")
         k1 = (
@@ -1060,7 +1069,11 @@ def _has_incompatible_param_kinds(
         )
         if (k1 in ("vararg", "kwarg") or k2 in ("vararg", "kwarg")) and k1 != k2:
             return True
-    return False
+        if k1 == "kwarg" or k2 == "kwarg":
+            has_kwarg = True
+        if k1 == "kwonly" and c1 != c2:
+            has_renamed_kwonly = True
+    return has_kwarg and has_renamed_kwonly
 
 
 def _resolve_pair_input_mapping(
@@ -1970,7 +1983,7 @@ def synthesize_shared_helper_code(
             helper_outputs2 if len(helper_outputs2) == len(helper_outputs) else None
         ),
     )
-    params_str = ", ".join(params) if params else "*args: Any, **kwargs: Any"
+    params_str = ", ".join(params)
 
     has_explicit_outputs = bool(
         outputs is not None

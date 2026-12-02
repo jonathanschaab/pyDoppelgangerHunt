@@ -657,20 +657,19 @@ def _parse_source_imports(
         elif isinstance(node, ast.ImportFrom):
             level = getattr(node, "level", 0) or 0
             raw_mod = getattr(node, "module", None)
-            if level > 0:
-                resolved = _resolve_relative_import_path(
+            base_mod = (
+                _resolve_relative_import_path(
                     current_mod, level, raw_mod, is_package=is_package
                 )
-                if resolved:
-                    imports.add(resolved)
-                    for alias in node.names:
-                        if alias.name != "*":
-                            imports.add(f"{resolved}.{alias.name}")
-            elif raw_mod:
-                imports.add(raw_mod)
+                if level > 0
+                else raw_mod
+            )
+            if base_mod:
+                if not node.names or any(alias.name == "*" for alias in node.names):
+                    imports.add(base_mod)
                 for alias in node.names:
                     if alias.name != "*":
-                        imports.add(f"{raw_mod}.{alias.name}")
+                        imports.add(f"{base_mod}.{alias.name}")
     return imports
 
 
@@ -913,17 +912,15 @@ class ModuleDependencyGraph:
         if from_canon == to_canon:
             return [from_mod, to_mod]
 
-        ignored: Optional[Set[Tuple[str, str]]] = None
-        if to_canon.startswith(f"{from_canon}."):
-            # from_canon is an ancestor package of to_canon and is already executing.
-            # Implicit ancestor initialization edges back to from_canon (or ancestors of from_canon)
-            # do not trigger circular imports unless explicitly imported in code.
-            ignored = {
-                (u, v)
-                for (u, v) in self._ancestor_edges
-                if (u == to_canon or to_canon.startswith(f"{u}."))
-                and (v == from_canon or from_canon.startswith(f"{v}."))
-            }
+        # Implicit ancestor-initialization edges from to_canon (or its ancestor packages)
+        # back to from_canon (or its ancestor packages) do not trigger circular imports
+        # because from_canon's ancestor packages are already loaded or initializing.
+        ignored: Optional[Set[Tuple[str, str]]] = {
+            (u, v)
+            for (u, v) in self._ancestor_edges
+            if (u == to_canon or to_canon.startswith(f"{u}."))
+            and (v == from_canon or from_canon.startswith(f"{v}."))
+        } or None
 
         existing_path = self.find_cycle_path(
             from_mod=to_canon, to_mod=from_canon, ignored_edges=ignored

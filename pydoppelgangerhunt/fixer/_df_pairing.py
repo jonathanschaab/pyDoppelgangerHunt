@@ -813,8 +813,14 @@ def resolve_clone_pair_outputs(
         fails or safety invariants are violated (or CloneOutputResolution if return_details=True).
     """
     with analysis_session():
-        is_sub1 = is_subroutine_unit(u1, source_text=source_text1, tree=tree1)
-        is_sub2 = is_subroutine_unit(u2, source_text=source_text2, tree=tree2)
+        eff_src1 = source_text1
+        eff_src2 = source_text2
+        if eff_src1 is None and tree1 is None and not unit_has_inline_source_buffers(u1):
+            eff_src1 = _load_unit_file_text(u1, repo_root=repo_root)
+        if eff_src2 is None and tree2 is None and not unit_has_inline_source_buffers(u2):
+            eff_src2 = _load_unit_file_text(u2, repo_root=repo_root)
+        is_sub1 = is_subroutine_unit(u1, source_text=eff_src1, tree=tree1)
+        is_sub2 = is_subroutine_unit(u2, source_text=eff_src2, tree=tree2)
         if is_sub1 != is_sub2:
             logger.debug(
                 "Rejecting clone pair output resolution: mismatched subroutine kinds "
@@ -828,6 +834,8 @@ def resolve_clone_pair_outputs(
                 else None
             )
         is_sub = is_sub1
+        source_text1 = eff_src1
+        source_text2 = eff_src2
 
         decl_out1 = resolve_unit_declared_outputs(u1)
         decl_out2 = resolve_unit_declared_outputs(u2)

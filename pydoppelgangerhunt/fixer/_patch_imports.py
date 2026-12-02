@@ -18,7 +18,7 @@ from typing import (
     Union,
 )
 
-from pydoppelgangerhunt._ast_compat import is_type_alias_node, safe_parse_ast
+from pydoppelgangerhunt._ast_compat import safe_parse_ast
 from pydoppelgangerhunt.fixer._df_cfg import (
     _collect_scope_direct_bindings,
     _extract_arg_names,
@@ -319,6 +319,16 @@ def _extract_module_import_statements(
                             stmts[name] = merged
                             continue
                         rebound_conflicts.add(name)
+                    elif name in guarded_names and stmts.get(name) != stmt_str:
+                        merged = _merge_additive_submodule_import(
+                            stmts[name], stmt_str, name
+                        )
+                        if merged is not None:
+                            stmts[name] = merged
+                            guarded_additive_names.add(name)
+                            unconditional_names.add(name)
+                            continue
+                        rebound_conflicts.add(name)
                     stmts[name] = stmt_str
                     unconditional_names.add(name)
             else:
@@ -423,14 +433,19 @@ def _canonicalize_helper_relative_imports(
             resolved = _resolve_relative_import_path(
                 s_mod, node.level, node.module, is_package=s_ispkg
             )
-            if resolved:
-                resolved_targets.add(resolved)
+            if not resolved:
+                raise ValueError(
+                    "unresolvable relative import in helper"
+                )
+            resolved_targets.add(resolved)
         if len(resolved_targets) > 1:
             raise ValueError(
                 "conflicting relative import in helper across clone sources"
             )
         if not resolved_targets:
-            continue
+            raise ValueError(
+                "unresolvable relative import in helper"
+            )
         resolved = next(iter(resolved_targets))
 
         if node.lineno is None:
@@ -1312,51 +1327,6 @@ def _reconcile_symbol_imports_with_host(
                 missing.append(stmt)
 
 
-def _collect_user_authored_typing_symbols(
-    scopes: Sequence[Dict[str, Any]],
-    helper_tree: Optional[ast.AST],
-) -> Set[str]:
-    """Collects typing symbol names originating from user annotations or helper body code."""
-    authored: Set[str] = set()
-    for sc in scopes:
-        for param in sc.get("param_details", ()) or ():
-            if isinstance(param, dict):
-                p_type = param.get("type")
-                if isinstance(p_type, str) and p_type.strip():
-                    authored.update(_extract_required_typing_imports(p_type))
-        ret_type = sc.get("return_type")
-        if isinstance(ret_type, str) and ret_type.strip():
-            authored.update(_extract_required_typing_imports(ret_type))
-    if isinstance(helper_tree, ast.Module):
-        for stmt in helper_tree.body:
-            if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            for body_stmt in stmt.body:
-                for node in ast.walk(body_stmt):
-                    if isinstance(node, ast.AnnAssign) and node.annotation is not None:
-                        _collect_typing_names_from_annotation(node.annotation, authored)
-                    elif is_type_alias_node(node):
-                        val = getattr(node, "value", None)
-                        if isinstance(val, ast.AST):
-                            _collect_typing_names_from_annotation(val, authored)
-                    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        if node.returns is not None:
-                            _collect_typing_names_from_annotation(node.returns, authored)
-                        nested_args = (
-                            list(getattr(node.args, "posonlyargs", ()))
-                            + list(node.args.args)
-                            + list(node.args.kwonlyargs)
-                            + ([node.args.vararg] if node.args.vararg else [])
-                            + ([node.args.kwarg] if node.args.kwarg else [])
-                        )
-                        for arg in nested_args:
-                            if arg.annotation is not None:
-                                _collect_typing_names_from_annotation(
-                                    arg.annotation, authored
-                                )
-    return authored
-
-
 def _collect_subscripted_typing_exprs(
     node: ast.AST,
     out: Dict[str, Set[str]],
@@ -1382,51 +1352,116 @@ def _collect_subscripted_typing_exprs(
                     )
 
 
-def _collect_user_subscripted_typing_exprs(
+def _collect_slot_typing_info(
+    ann_node: ast.AST,
+) -> Tuple[Set[str], Dict[str, Set[str]]]:
+    """Extracts typing symbol names and subscripted synthesized typing expressions from one annotation AST."""
+    names: Set[str] = set()
+    _collect_typing_names_from_annotation(ann_node, names)
+    subs: Dict[str, Set[str]] = {}
+    _collect_subscripted_typing_exprs(ann_node, subs)
+    return names, subs
+
+
+def _merge_slot_typing_info(
+    dest_names: Set[str],
+    dest_subs: Dict[str, Set[str]],
+    src_names: Set[str],
+    src_subs: Dict[str, Set[str]],
+) -> None:
+    """Merges annotation symbol names and subscript expressions into destination slot maps."""
+    dest_names.update(src_names)
+    for key, vals in src_subs.items():
+        dest_subs.setdefault(key, set()).update(vals)
+
+
+def _find_synthesized_typing_collision(
+    helper_tree: Optional[ast.AST],
     scopes: Sequence[Dict[str, Any]],
-) -> Dict[str, Set[str]]:
-    """Collects subscripted typing expressions authored in unit parameter/return annotations."""
-    authored: Dict[str, Set[str]] = {}
+    non_typing_symbols: AbstractSet[str],
+) -> Optional[str]:
+    """Returns the first synthesized helper-signature typing symbol colliding with non_typing_symbols."""
+    target_syms = _SYNTHESIZED_TYPING_SYMBOLS & non_typing_symbols
+    if not target_syms or not isinstance(helper_tree, ast.Module):
+        return None
+    helper_fns = [
+        stmt
+        for stmt in helper_tree.body
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    if not helper_fns:
+        return None
+
+    user_param_by_name: Dict[str, Tuple[Set[str], Dict[str, Set[str]]]] = {}
+    user_param_by_idx: Dict[int, Tuple[Set[str], Dict[str, Set[str]]]] = {}
+    user_ret_names: Set[str] = set()
+    user_ret_subs: Dict[str, Set[str]] = {}
     for sc in scopes:
-        type_strs: List[str] = []
-        for param in sc.get("param_details", ()) or ():
-            if isinstance(param, dict):
-                p_type = param.get("type")
-                if isinstance(p_type, str) and p_type.strip():
-                    type_strs.append(p_type.strip())
+        for p_idx, param in enumerate(sc.get("param_details", ()) or ()):
+            if not isinstance(param, dict):
+                continue
+            p_type = param.get("type")
+            if not isinstance(p_type, str) or not p_type.strip():
+                continue
+            parsed = safe_parse_ast(p_type.strip(), mode="eval")
+            if not isinstance(parsed, ast.Expression):
+                continue
+            p_names, p_subs = _collect_slot_typing_info(parsed.body)
+            clean_name = str(param.get("name") or "").lstrip("*")
+            if clean_name:
+                e_names, e_subs = user_param_by_name.setdefault(
+                    clean_name, (set(), {})
+                )
+                _merge_slot_typing_info(e_names, e_subs, p_names, p_subs)
+            i_names, i_subs = user_param_by_idx.setdefault(p_idx, (set(), {}))
+            _merge_slot_typing_info(i_names, i_subs, p_names, p_subs)
         ret_type = sc.get("return_type")
         if isinstance(ret_type, str) and ret_type.strip():
-            type_strs.append(ret_type.strip())
-        for t_str in type_strs:
-            parsed = safe_parse_ast(t_str, mode="eval")
-            if isinstance(parsed, ast.Expression):
-                _collect_subscripted_typing_exprs(parsed.body, authored)
-    return authored
+            parsed_r = safe_parse_ast(ret_type.strip(), mode="eval")
+            if isinstance(parsed_r, ast.Expression):
+                r_names, r_subs = _collect_slot_typing_info(parsed_r.body)
+                _merge_slot_typing_info(
+                    user_ret_names, user_ret_subs, r_names, r_subs
+                )
 
+    def _slot_collision(
+        ann: Optional[ast.AST],
+        u_names: Set[str],
+        u_subs: Dict[str, Set[str]],
+    ) -> Optional[str]:
+        if ann is None:
+            return None
+        h_names, h_subs = _collect_slot_typing_info(ann)
+        for sym in sorted(h_names & target_syms):
+            new_subs = h_subs.get(sym, set()) - u_subs.get(sym, set())
+            if sym not in u_names or new_subs:
+                return sym
+        return None
 
-def _collect_helper_sig_subscripted_typing_exprs(
-    helper_tree: Optional[ast.AST],
-) -> Dict[str, Set[str]]:
-    """Collects subscripted typing expressions appearing in the synthesized helper's signature."""
-    sig_exprs: Dict[str, Set[str]] = {}
-    if not isinstance(helper_tree, ast.Module):
-        return sig_exprs
-    for stmt in helper_tree.body:
-        if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        if stmt.returns is not None:
-            _collect_subscripted_typing_exprs(stmt.returns, sig_exprs)
+    for fn in helper_fns:
         all_args = (
-            list(getattr(stmt.args, "posonlyargs", ()))
-            + list(stmt.args.args)
-            + list(stmt.args.kwonlyargs)
-            + ([stmt.args.vararg] if stmt.args.vararg else [])
-            + ([stmt.args.kwarg] if stmt.args.kwarg else [])
+            list(getattr(fn.args, "posonlyargs", ()))
+            + list(fn.args.args)
+            + list(fn.args.kwonlyargs)
+            + ([fn.args.vararg] if fn.args.vararg else [])
+            + ([fn.args.kwarg] if fn.args.kwarg else [])
         )
-        for arg in all_args:
-            if arg.annotation is not None:
-                _collect_subscripted_typing_exprs(arg.annotation, sig_exprs)
-    return sig_exprs
+        for idx, arg in enumerate(all_args):
+            if arg.annotation is None:
+                continue
+            if arg.arg in user_param_by_name:
+                u_names, u_subs = user_param_by_name[arg.arg]
+            elif idx in user_param_by_idx:
+                u_names, u_subs = user_param_by_idx[idx]
+            else:
+                u_names, u_subs = set(), {}
+            coll = _slot_collision(arg.annotation, u_names, u_subs)
+            if coll is not None:
+                return coll
+        ret_coll = _slot_collision(fn.returns, user_ret_names, user_ret_subs)
+        if ret_coll is not None:
+            return ret_coll
+    return None
 
 
 def _collect_host_missing_imports(
@@ -1499,25 +1534,26 @@ def _collect_host_missing_imports(
         for name, stmt in host_imp_res.stmts.items():
             if not _is_typing_module_import(stmt, name):
                 non_typing_symbols.add(name)
+    if host_plan.missing_imports:
+        queued_imp_res = _extract_module_import_statements(
+            "\n".join(host_plan.missing_imports),
+            source_mod=host_mod,
+            is_package=is_host_pkg,
+        )
+        for name, stmt in queued_imp_res.stmts.items():
+            if not _is_typing_module_import(stmt, name):
+                non_typing_symbols.add(name)
 
     helper_tree = safe_parse_ast(dedent_source_text(helper_code))
     needed_typing = _extract_required_typing_imports(helper_code)
     all_user_scopes = [scope, *extra_scopes]
-    user_authored_typing = _collect_user_authored_typing_symbols(
-        all_user_scopes, helper_tree
+    colliding_sym = _find_synthesized_typing_collision(
+        helper_tree, all_user_scopes, non_typing_symbols
     )
-    user_subscripted_typing = _collect_user_subscripted_typing_exprs(all_user_scopes)
-    helper_sig_subscripted = _collect_helper_sig_subscripted_typing_exprs(helper_tree)
-    for sym in needed_typing:
-        if sym in non_typing_symbols and sym in _SYNTHESIZED_TYPING_SYMBOLS:
-            introduces_new_subscript = bool(
-                helper_sig_subscripted.get(sym, set())
-                - user_subscripted_typing.get(sym, set())
-            )
-            if sym not in user_authored_typing or introduces_new_subscript:
-                raise ValueError(
-                    f"synthesized typing symbol '{sym}' collides with non-typing definition '{sym}'"
-                )
+    if colliding_sym is not None:
+        raise ValueError(
+            f"synthesized typing symbol '{colliding_sym}' collides with non-typing definition '{colliding_sym}'"
+        )
     missing_typing = [
         s
         for s in needed_typing

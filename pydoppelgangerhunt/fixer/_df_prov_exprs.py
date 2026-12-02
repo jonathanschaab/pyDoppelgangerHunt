@@ -17,7 +17,7 @@ from typing import (
     cast,
 )
 
-from pydoppelgangerhunt.fixer._df_cfg import _CompoundClause
+from pydoppelgangerhunt.fixer._df_cfg import _CompoundClause, _iter_target_leaves
 from pydoppelgangerhunt.fixer._df_closures import (
     _COMPREHENSION_TYPES,
     _INNER_SCOPE_TYPES,
@@ -30,7 +30,6 @@ from pydoppelgangerhunt.fixer._df_suppress_prov import (
     _ident_has_suspicious_suppress_token,
 )
 from pydoppelgangerhunt.fixer._df_with_rules import (
-    _extract_definite_target_names,
     _find_ctx_manager_wildcard_match,
     _format_ctx_manager_display_name,
     _is_builtin_or_io_open_target,
@@ -40,6 +39,7 @@ from pydoppelgangerhunt.fixer._df_with_rules import (
     _is_proven_non_suppressing_target_expr,
     _is_pure_literal_iter_expr,
     _is_pure_non_mutating_ctx_call,
+    _is_pure_non_mutating_ctx_expr,
     _is_suppress_alias_target_expr,
     _iter_comp_target_eval_exprs,
     _looks_like_suppressing_ctx_manager,
@@ -228,7 +228,8 @@ def _update_suppress_provenance_from_expr_walrus(
                     if comp_entry.cross_scope_mutated:
                         comp_entry = comp_entry.apply_cross_scope_invalidation()
                     for t_name in _collect_comp_walrus_targets(w_curr):
-                        comp_entry = comp_entry.with_suspicious_alias(t_name)
+                        if t_name not in comp_entry.suppressors:
+                            comp_entry = comp_entry.with_suspicious_alias(t_name)
                 prov = comp_entry
                 continue
             if isinstance(w_curr, ast.DictComp):
@@ -356,11 +357,13 @@ def _bind_expr_target_provenance(
             and value_expr.id in prov.non_suppressor_instances
             and value_expr.id not in prov.suppressors
         ):
+            is_pure_inst = _is_pure_non_mutating_ctx_expr(value_expr, prov)
             return out_prov.with_non_suppressor_instance(
                 name,
                 allow_positive=allow_positive,
                 imported_qualname=target_qual or wc_qual,
                 wildcard_pattern=matched_wc,
+                is_pure_non_mutating=is_pure_inst,
             )
         if _is_proven_non_suppressing_target_expr(
             value_expr,
@@ -660,6 +663,38 @@ def _is_literal_non_mutating_iter(expr: ast.AST) -> bool:
     return False
 
 
+def _advance_prov_through_target_leaves(
+    targets: Sequence[ast.AST],
+    prov: _SuppressProvenance,
+    *,
+    allow_positive: bool,
+    is_conditional: bool = False,
+    leaf_name_mode: str = "clear",
+    extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
+) -> _SuppressProvenance:
+    """Evaluates target expressions and updates bound Name leaves in exact left-to-right Python order."""
+    cur = prov
+    for target in targets:
+        for leaf in _iter_target_leaves(target):
+            if isinstance(leaf, ast.Name):
+                if leaf_name_mode == "suppress":
+                    next_p = cur.with_suppressor(leaf.id, allow_positive=True)
+                elif leaf_name_mode == "suspicious":
+                    next_p = cur.with_suspicious_alias(leaf.id)
+                else:
+                    next_p = cur.clear_name(leaf.id)
+                cur = cur.merge_branch_conservative(next_p) if is_conditional else next_p
+            else:
+                expr_p = _advance_prov_through_exprs(
+                    (leaf,),
+                    cur,
+                    allow_positive=allow_positive and not is_conditional,
+                    extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+                )
+                cur = cur.merge_branch_conservative(expr_p) if is_conditional else expr_p
+    return cur
+
+
 def _advance_prov_through_for_header(
     stmt: Union[ast.For, ast.AsyncFor],
     prov: _SuppressProvenance,
@@ -678,24 +713,25 @@ def _advance_prov_through_for_header(
         isinstance(stmt, ast.AsyncFor) or not _is_literal_non_mutating_iter(stmt.iter)
     ):
         post_iter = post_iter.apply_cross_scope_invalidation()
-    post_target = _advance_prov_through_exprs(
-        (stmt.target,),
-        post_iter,
-        allow_positive=False,
-        extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
-    )
     iter_is_proven_sup = _is_suppress_alias_target_expr(stmt.iter, post_iter)
     iter_is_suspicious = (
         not iter_is_proven_sup
         and _unpack_fallback_rhs_is_suspicious(stmt.iter, post_iter)
     )
-    for t_name in sorted(_extract_definite_target_names(stmt.target)):
-        if iter_is_proven_sup and isinstance(stmt.target, ast.Name):
-            post_target = post_target.with_suppressor(t_name, allow_positive=True)
-        elif iter_is_proven_sup or iter_is_suspicious:
-            post_target = post_target.with_suspicious_alias(t_name)
-        else:
-            post_target = post_target.clear_name(t_name)
+    if iter_is_proven_sup and isinstance(stmt.target, ast.Name):
+        leaf_mode = "suppress"
+    elif iter_is_proven_sup or iter_is_suspicious:
+        leaf_mode = "suspicious"
+    else:
+        leaf_mode = "clear"
+    post_target = _advance_prov_through_target_leaves(
+        (stmt.target,),
+        post_iter,
+        allow_positive=False,
+        is_conditional=False,
+        leaf_name_mode=leaf_mode,
+        extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+    )
     return post_iter, post_target
 
 
@@ -800,3 +836,92 @@ def _update_import_stmt_provenance(
         else:
             prov = prov.clear_name(bound)
     return prov
+
+
+def _apply_match_subject_taint(
+    prov: _SuppressProvenance,
+    subject: Optional[ast.AST],
+    pattern: Optional[ast.AST],
+    bound_names: Iterable[str],
+    *,
+    subject_prov: Optional[_SuppressProvenance] = None,
+) -> Tuple[_SuppressProvenance, Tuple[str, ...]]:
+    """Propagates suppressor or suspicious-alias taint from a Match subject into pattern-bound names."""
+    names_tuple = tuple(bound_names)
+    if not names_tuple or not isinstance(subject, ast.AST):
+        return prov, names_tuple
+    eval_prov = prov if subject_prov is None else subject_prov
+    subj_is_sup = _is_suppress_alias_target_expr(subject, eval_prov)
+    subj_is_susp = not subj_is_sup and _unpack_fallback_rhs_is_suspicious(
+        subject, eval_prov
+    )
+    if not (subj_is_sup or subj_is_susp):
+        return prov, names_tuple
+    is_direct_capture = (
+        subj_is_sup
+        and pattern is not None
+        and type(pattern).__name__ == "MatchAs"
+        and getattr(pattern, "pattern", None) is None
+        and isinstance(getattr(pattern, "name", None), str)
+    )
+    tainted = prov
+    for b_name in names_tuple:
+        if is_direct_capture:
+            tainted = tainted.with_suppressor(b_name, allow_positive=True)
+        else:
+            tainted = tainted.with_suspicious_alias(b_name)
+    return tainted, ()
+
+
+def _advance_match_prior_clause_prov(
+    prior_prov: _SuppressProvenance,
+    clause: _CompoundClause,
+    subject: Optional[ast.AST],
+    *,
+    subject_prov: _SuppressProvenance,
+    extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
+) -> _SuppressProvenance:
+    """Advances prior-case match provenance across a failed case clause and subject taint."""
+    updated = _merge_prior_compound_clause_prov(
+        prior_prov,
+        clause,
+        extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+    )
+    tainted, _ = _apply_match_subject_taint(
+        prior_prov,
+        subject,
+        clause.pattern,
+        clause.bound_names,
+        subject_prov=subject_prov,
+    )
+    return updated.merge_branch_conservative(tainted)
+
+
+def _finalize_handler_provenance(
+    handler_prov: _SuppressProvenance,
+    handler_mid_prov: _SuppressProvenance,
+    handler_name: Optional[str],
+    final_prov: _SuppressProvenance,
+    mid_prov: _SuppressProvenance,
+) -> Tuple[
+    _SuppressProvenance,
+    _SuppressProvenance,
+    _SuppressProvenance,
+    _SuppressProvenance,
+]:
+    """Clears an except-handler bound name and folds exit/mid provenance into accumulators."""
+    h_exit = (
+        handler_prov.clear_name(handler_name)
+        if isinstance(handler_name, str)
+        else handler_prov
+    )
+    h_mid = (
+        handler_mid_prov.clear_name(handler_name)
+        if isinstance(handler_name, str)
+        else handler_mid_prov
+    )
+    next_final = final_prov.merge_branch_conservative(h_exit)
+    next_mid = mid_prov.merge_branch_conservative(h_mid).merge_branch_conservative(
+        h_exit
+    )
+    return h_exit, h_mid, next_final, next_mid
