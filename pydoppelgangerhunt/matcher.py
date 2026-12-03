@@ -290,19 +290,25 @@ def _update_merged_unit_columns(
     donor_end: int,
 ) -> None:
     """Propagates outer column boundaries when merging two adjacent or overlapping units."""
-    for key, d_pos, t_pos, is_expanded, agg in (
-        ("start_col", donor_start, target_start, donor_start < target_start, min),
-        ("end_col", donor_end, target_end, donor_end > target_end, max),
+    for key, aliases, d_pos, t_pos, is_expanded, agg in (
+        ("start_col", ("start_col_offset", "col_offset"), donor_start, target_start, donor_start < target_start, min),
+        ("end_col", ("end_col_offset",), donor_end, target_end, donor_end > target_end, max),
     ):
+        donor_val = parse_unit_coord(donor_unit, key, default=None)
         if is_expanded:
-            target_unit[key] = donor_unit.get(key)
-        elif d_pos == t_pos and donor_unit.get(key) is not None:
+            target_unit[key] = donor_val
+            if donor_val is None:
+                for alias in aliases:
+                    target_unit.pop(alias, None)
+        elif d_pos == t_pos:
             curr_val = parse_unit_coord(target_unit, key, default=None)
-            donor_val = parse_unit_coord(donor_unit, key, default=None)
             if curr_val is not None and donor_val is not None:
                 target_unit[key] = agg(curr_val, donor_val)
-            elif donor_val is not None:
-                target_unit[key] = donor_val
+            elif curr_val is not None:
+                # donor_val is None (unbounded): widen target boundary to unbounded
+                target_unit[key] = None
+                for alias in aliases:
+                    target_unit.pop(alias, None)
 
 
 def _check_column_bounds_relationship(

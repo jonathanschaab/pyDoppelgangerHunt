@@ -2454,3 +2454,76 @@ def test_abrupt_finally_and_mid_handler_deletions_preserved() -> None:
         live_ts: set[str] = set()
         _analyze_block_assignment(ast.parse(src_trystar).body, live_in_deleted=live_ts)
         assert "y" in live_ts
+
+
+def test_loop_exhaustion_after_try_finally_and_must_killed_live_in_deleted() -> None:
+    """Verifies loop exhaustion clears deleted definite names after try/finally and must_killed avoids spurious live_in_deleted."""
+    from pydoppelgangerhunt.fixer._df_block_flow import (  # pylint: disable=import-outside-toplevel
+        _analyze_block_assignment_impl,
+    )
+
+    # 1. Name present in both definite and may_del before loop is cleared when loop body deletes it
+    loop_after_try = (
+        "from contextlib import suppress\n"
+        "with suppress(Exception):\n"
+        "    try:\n"
+        "        x = 1\n"
+        "        del x\n"
+        "    finally:\n"
+        "        x = 2\n"
+        "for _ in range(1):\n"
+        "    del x\n"
+        "y = 1\n"
+    )
+    res_loop = _analyze_block_assignment_impl(ast.parse(loop_after_try).body)
+    assert "x" not in res_loop.definite
+    assert "y" in res_loop.definite
+
+    # 2. Unconditional local write before conditional deletes does not add variable to subroutine inputs
+    unit_src = (
+        "def run(cond):\n"
+        "    x = 1\n"
+        "    if cond:\n"
+        "        del x\n"
+        "    if not cond:\n"
+        "        del x\n"
+        "    x = 2\n"
+        "    return x\n"
+    )
+    sc = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "subroutine", "start": 2, "end": 7, "source_text": unit_src}
+    )
+    assert sc["inputs"] == ["cond"]
+    assert sc["is_control_flow_safe"] is True
+
+    # Negative control: deleting an outer variable without binding it first still records live_in_deleted
+    outer_del_src = (
+        "def run(cond, x):\n"
+        "    if cond:\n"
+        "        del x\n"
+        "    if not cond:\n"
+        "        del x\n"
+        "    return 1\n"
+    )
+    sc_outer = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "subroutine", "start": 2, "end": 5, "source_text": outer_del_src}
+    )
+    assert "x" in sc_outer["inputs"]
+
+    # 3. Abrupt finally deletion after normal-path must_del still records live_in_deleted, while class nonlocal inherits must_killed
+    from pydoppelgangerhunt.fixer._df_block_flow import (  # pylint: disable=import-outside-toplevel
+        _analyze_block_assignment,
+    )
+
+    for abrupt_src in (
+        "try:\n    risky()\n    x = 1\n    del x\nfinally:\n    del x\n",
+        "try:\n    risky()\n    return 1\nexcept ValueError as x:\n    pass\nfinally:\n    del x\n",
+    ):
+        live_abrupt: set[str] = set()
+        _analyze_block_assignment(ast.parse(abrupt_src).body, live_in_deleted=live_abrupt)
+        assert "x" in live_abrupt, abrupt_src
+
+    cls_nonlocal_src = "x = 1\nif cond:\n    del x\nclass C:\n    nonlocal x\n    del x\n"
+    live_cls: set[str] = set()
+    _analyze_block_assignment(ast.parse(cls_nonlocal_src).body, live_in_deleted=live_cls)
+    assert "x" not in live_cls

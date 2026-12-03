@@ -3320,18 +3320,21 @@ def test_core_paths_cli_matcher_coverage_and_baseline_boundary_invariants(
     )
     u_nb_c1 = {"file": "analysis.ipynb#cell_1", "start": 1, "end": 2, "name": "c1"}
     u_nb_c1_twin = {"file": "analysis.ipynb#cell_1", "start": 1, "end": 2, "name": "c1_twin"}
+    u_nb_c2 = {"file": "analysis.ipynb#cell_2", "start": 1, "end": 2, "name": "c2"}
+    u_nb_c2_twin = {"file": "analysis.ipynb#cell_2", "start": 1, "end": 2, "name": "c2_twin"}
     with mock.patch(
         "pydoppelgangerhunt.cli.get_git_modified_line_ranges",
         return_value={"pkg/analysis.ipynb": [(c2_line, c2_line)]},
     ), mock.patch("pydoppelgangerhunt.cli.get_git_repo_root", return_value=str(repo_dir)):
         filtered, _ = _apply_baseline_and_diff_filters(
-            [(1.0, u_nb_c1, u_nb_c1_twin)],
+            [(1.0, u_nb_c1, u_nb_c1_twin), (1.0, u_nb_c2, u_nb_c2_twin)],
             nb_args,
             {},
             target_repo_root=str(pkg_dir),
             repo_root=str(repo_dir),
         )
-    assert filtered == []
+    assert len(filtered) == 1
+    assert filtered[0][1]["file"] == "analysis.ipynb#cell_2"
 
     # 4. Matcher calibration int_bounds validates bool/<=0/malformed even on matching config_hash
     valid_calib = compute_corpus_calibration([], sliding_window=True, window_size=5, min_lines=8)
@@ -3420,3 +3423,156 @@ def test_core_paths_cli_matcher_coverage_and_baseline_boundary_invariants(
     bp.write_text(json.dumps(raw), encoding="utf-8")
     loaded = load_baseline(str(bp))
     assert _find_calibration_mode_mismatch(loaded.corpus_calibration, sliding_window=True, window_size=5, min_lines=8) is not None
+
+
+def test_matcher_unbounded_end_col_three_way_merge_and_baseline_partial_hash_alignment(
+    tmp_path: Path,
+) -> None:
+    """Verifies three-way unbounded end_col widening, partial hash alignment, and nameless Pass 5/6 pruning."""
+    from pydoppelgangerhunt.baseline import (  # pylint: disable=import-outside-toplevel
+        BaselineFingerprints,
+        filter_clones_by_baseline,
+        load_baseline,
+        prune_baseline,
+    )
+    from pydoppelgangerhunt.matcher import merge_adjacent_clones  # pylint: disable=import-outside-toplevel
+
+    # 1. Three-way merge with unbounded end_col=None widens finite merged target and preserves tokens
+    def _make_merge_u(
+        fname: str, name: str, start: int, end: int, scol: Any, ecol: Any, toks: Any
+    ) -> dict[str, Any]:
+        return {
+            "file": fname,
+            "name": name,
+            "start": start,
+            "end": end,
+            "start_col": scol,
+            "end_col": ecol,
+            "tokens": list(toks),
+            "token_count": len(toks),
+            "shingles": set(zip(toks, toks[1:], toks[2:])),
+            "vector": {t: toks.count(t) for t in set(toks)},
+        }
+
+    u_a = _make_merge_u("a.py", "fn:w1", 1, 5, None, None, ["A", "B", "C", "D", "E"])
+    u_b = _make_merge_u("a.py", "fn:w2", 1, 5, 0, 10, ["A", "B"])
+    u_c = _make_merge_u("a.py", "fn:w3", 3, 5, 12, 20, ["C", "D"])
+    merged = merge_adjacent_clones(
+        [
+            (1.0, u_a, dict(u_a, file="b.py")),
+            (1.0, u_b, dict(u_b, file="b.py")),
+            (1.0, u_c, dict(u_c, file="b.py")),
+        ]
+    )
+    assert len(merged) == 1
+    assert merged[0][1]["end_col"] is None
+    assert merged[0][1]["tokens"] == ["A", "B", "C", "D", "E"]
+
+    # Self-overlap refuses merging an unbounded end_col=None span into an adjacent same-file span
+    s1a = _make_merge_u("a.py", "fn:w1", 1, 5, 0, 10, ["A", "B", "C"])
+    s2a = _make_merge_u("a.py", "fn:w3", 5, 10, 15, 30, ["A", "B", "C"])
+    s1b = _make_merge_u("a.py", "fn:w2", 3, 5, 4, None, ["B", "C", "D"])
+    s2b = _make_merge_u("a.py", "fn:w4", 6, 10, 0, 30, ["B", "C", "D"])
+    merged_self = merge_adjacent_clones([(1.0, s1a, s2a), (1.0, s1b, s2b)])
+    assert len(merged_self) == 2
+    assert merged_self[0][1]["end_col"] == 10
+
+    # 2. Partial baseline record with hash_a=bbbb2222 > missing hash_b=aaaa1111 aligns via pure_structural_fingerprint
+    rec_partial = {
+        "file_a": "old/a.py",
+        "file_b": "old/b.py",
+        "name_a": "foo",
+        "name_b": "bar",
+        "hash_a": "bbbb2222",
+        "hash_b": None,
+        "pure_structural_fingerprint": "aaaa1111 <===> bbbb2222",
+    }
+    clone_partial = (
+        1.0,
+        {"file": "new/a.py", "name": "foo", "structural_hash": "bbbb2222"},
+        {"file": "new/b.py", "name": "bar", "structural_hash": "aaaa1111"},
+    )
+    rem_p, supp_p = filter_clones_by_baseline(
+        [clone_partial],
+        BaselineFingerprints({"aaaa1111 <===> bbbb2222"}, records=[rec_partial]),
+    )
+    assert rem_p == [] and supp_p == 1
+    bp_partial = tmp_path / "partial_hash.json"
+    bp_partial.write_text(json.dumps({"version": "1.5.0", "fingerprints": [rec_partial]}), encoding="utf-8")
+    loaded_p = load_baseline(str(bp_partial))
+    assert loaded_p.records[0]["hash_b"] == "aaaa1111"
+    assert prune_baseline(str(bp_partial), [clone_partial], unstaged_modified_ranges={}).retained_count == 1
+
+    # 3. Pass 6 aligns structural_fingerprint hashes; Pass 5 retains nameless pure_structural_fingerprint records
+    rec_sfp = {
+        "file_a": "repo_sub/z.py",
+        "file_b": "repo_sub/a.py",
+        "structural_fingerprint": "repo_sub/a.py#aaaa1111 <===> repo_sub/z.py#zzzz2222",
+    }
+    clone_sfp = (
+        1.0,
+        {"file": "z.py", "name": "f_z", "structural_hash": "zzzz2222"},
+        {"file": "a.py", "name": "f_a", "structural_hash": "aaaa1111"},
+    )
+    bp_sfp = tmp_path / "sfp.json"
+    bp_sfp.write_text(json.dumps({"version": "1.5.0", "fingerprints": [rec_sfp]}), encoding="utf-8")
+    assert prune_baseline(str(bp_sfp), [clone_sfp], unstaged_modified_ranges={}).retained_count == 1
+
+    rec_nameless = {
+        "file_a": "old_pkg/z.py",
+        "file_b": "old_pkg/a.py",
+        "pure_structural_fingerprint": "aaaa1111 <===> zzzz2222",
+    }
+    clone_moved = (
+        1.0,
+        {"file": "new_pkg/z.py", "name": "f_z", "structural_hash": "zzzz2222"},
+        {"file": "new_pkg/a.py", "name": "f_a", "structural_hash": "aaaa1111"},
+    )
+    bp_nameless = tmp_path / "nameless.json"
+    bp_nameless.write_text(json.dumps({"version": "1.5.0", "fingerprints": [rec_nameless]}), encoding="utf-8")
+    assert prune_baseline(str(bp_nameless), [clone_moved], unstaged_modified_ranges={}).retained_count == 1
+
+
+def test_load_baseline_aligns_null_hashes_from_structural_fingerprint_before_pure(
+    tmp_path: Path,
+) -> None:
+    """Verifies load_baseline aligns null hash_a/hash_b using structural_fingerprint before pure_structural_fingerprint."""
+    from pydoppelgangerhunt.baseline import (  # pylint: disable=import-outside-toplevel
+        _get_rec_repo_data,
+        filter_clones_by_baseline,
+        load_baseline,
+    )
+
+    rec = {
+        "file_a": "sub_z/z.py",
+        "file_b": "sub_a/a.py",
+        "name_a": "f_z",
+        "name_b": "f_a",
+        "hash_a": None,
+        "hash_b": None,
+        "structural_fingerprint": "sub_a/a.py#aaaa1111 <===> sub_z/z.py#bbbb2222",
+        "pure_structural_fingerprint": "aaaa1111 <===> bbbb2222",
+    }
+    bp = tmp_path / "aligned_null.json"
+    bp.write_text(json.dumps({"version": "1.5.0", "fingerprints": [rec]}), encoding="utf-8")
+    loaded = load_baseline(str(bp))
+    assert (loaded.records[0]["hash_a"], loaded.records[0]["hash_b"]) == ("bbbb2222", "aaaa1111")
+    repo_data = _get_rec_repo_data(loaded.records[0], None)
+    assert repo_data[3] == "sub_a/a.py#aaaa1111 <===> sub_z/z.py#bbbb2222"
+    assert repo_data[4] == "sub_a#aaaa1111 <===> sub_z#bbbb2222"
+    assert (repo_data[6], repo_data[7]) == ("bbbb2222", "aaaa1111")
+
+    # Pass 1 exact structural match suppresses the aligned clone without being inverted
+    c_old = (
+        1.0,
+        {"file": "sub_z/z.py", "name": "f_z_v2", "structural_hash": "bbbb2222"},
+        {"file": "sub_a/a.py", "name": "f_a_v2", "structural_hash": "aaaa1111"},
+    )
+    c_other = (
+        1.0,
+        {"file": "other_z/z.py", "name": "x1", "structural_hash": "aaaa1111"},
+        {"file": "other_a/a.py", "name": "x2", "structural_hash": "bbbb2222"},
+    )
+    remaining, suppressed = filter_clones_by_baseline([c_other, c_old], loaded)
+    assert suppressed == 1
+    assert [(u1["file"], u2["file"]) for _, u1, u2 in remaining] == [("other_z/z.py", "other_a/a.py")]

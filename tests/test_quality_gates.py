@@ -523,23 +523,80 @@ def test_check_py39_compat_pep701_fstring_and_fallback_toml_section_boundary(
         pytest.param(
             "from __future__ import annotations\n"
             "from collections.abc import Sequence, Mapping\n"
+            "A = Sequence[int] | Mapping[str, int]\n",
+            False,
+            True,
+            id="collections_abc_imported_name_pep604_union_detected",
+        ),
+        pytest.param(
+            "from __future__ import annotations\n"
             "import collections.abc as cabc\n"
-            "A = Sequence[int] | Mapping[str, int]\n"
             "B = cabc.Iterable | cabc.Sized\n",
             False,
             True,
-            id="collections_abc_runtime_pep604_union_detected",
+            id="collections_abc_module_attr_pep604_union_detected",
         ),
         pytest.param(
             "from dataclasses import dataclass, field\n"
             "@dataclass\nclass C:\n"
             "    field: str\n"
-            "    other: int = field(default=0, kw_only=True)\n\n"
+            "    other: int = field(default=0, kw_only=True)\n",
+            False,
+            True,
+            id="bare_class_pep526_annotation_does_not_shadow_enclosing_symbol",
+        ),
+        pytest.param(
             "zip: object\n"
             "xs = list(zip([1], [2], strict=True))\n",
             False,
             True,
-            id="bare_pep526_annotations_do_not_shadow_module_or_class_symbols",
+            id="bare_module_pep526_annotation_does_not_shadow_builtin",
+        ),
+        pytest.param(
+            "def my_zip(*a, **kw):\n    return a\n"
+            "zip: object = my_zip\n"
+            "xs = list(zip([1], [2], strict=True))\n",
+            False,
+            False,
+            id="value_assigned_pep526_annotation_shadows_builtin",
+        ),
+        pytest.param(
+            "from typing import TYPE_CHECKING\n"
+            "x = TYPE_CHECKING | 1\n",
+            False,
+            False,
+            id="type_checking_name_bitwise_or_is_valid_py39",
+        ),
+        pytest.param(
+            "import typing\n"
+            "x = typing.TYPE_CHECKING | 1\n",
+            False,
+            False,
+            id="typing_type_checking_attr_bitwise_or_is_valid_py39",
+        ),
+        pytest.param(
+            "(x): int | str\n",
+            False,
+            True,
+            id="non_simple_parenthesized_module_annassign_evaluated_at_runtime",
+        ),
+        pytest.param(
+            "a = {}\na[0]: int | str\n",
+            False,
+            True,
+            id="non_simple_subscript_module_annassign_evaluated_at_runtime",
+        ),
+        pytest.param(
+            "class C:\n    a = {}\n    a[0]: int | str\n",
+            False,
+            True,
+            id="non_simple_subscript_class_annassign_evaluated_at_runtime",
+        ),
+        pytest.param(
+            "# a\x0cb\na = (2, 3)\nd = {(1, 2, 3): 0}\nx = d[(1, *a)]\n",
+            False,
+            False,
+            id="form_feed_comment_does_not_shift_parenthesized_starred_subscript",
         ),
         pytest.param(
             "from typing_extensions import TypeVar\nT = TypeVar('T', default=int)\n",
@@ -571,19 +628,33 @@ def test_check_py39_compat_starred_subscripts_collections_abc_and_bare_annotatio
     assert bool(run) is expect_runtime, run
 
 
-def test_check_py39_compat_pep701_nested_fstring_and_multiline_string_holes() -> None:
-    """Verifies PEP 701 detection catches nested f-string quotes/backslashes, inner string quotes, and triple-quoted newlines."""
+def test_check_py39_compat_pep701_nested_fstring_and_multiline_string_holes(
+    tmp_path: Path,
+) -> None:
+    """Verifies PEP 701 detection catches nested f-string quotes/backslashes, line continuations, and allows valid Py3.9 format specs."""
     compat = _load_script_module("check_py39_compat.py")
+    pkg = tmp_path / "pydoppelgangerhunt"
+    pkg.mkdir()
+    sample = pkg / "fstr_sample.py"
+
     invalid_cases = [
         'x = f"{f\'a\\nb\'}"\n',
         'x = f"{f\'hello "world"\'}"\n',
         'x = f"{\'a"b\'}"\n',
         'x = f"{1:{\">5\"}}"\n',
         "x = f\"{'''a\nb'''}\"\n",
+        'x = f"{1 + \\\n2}"\n',
+        'x = f"""{1 + \\\n2}"""\n',
+        'x = f"{1\\\n:>5}"\n',
+        'x = f"{f\'{1:\\t<5}\'}"\n',
     ]
     for idx, src in enumerate(invalid_cases, start=1):
-        errs = compat._find_py312_pep701_fstring_errors(src, f"bad_{idx}.py")  # pylint: disable=protected-access
-        assert errs, f"Expected PEP 701 error for {src!r}"
+        sample.write_text(src, encoding="utf-8")
+        syn, _ = compat.check_paths(tmp_path, root_names=("pydoppelgangerhunt",))
+        assert syn, f"Expected syntax error via check_paths for {src!r}"
+        if sys.version_info >= (3, 12):
+            errs = compat._find_py312_pep701_fstring_errors(src, f"bad_{idx}.py")  # pylint: disable=protected-access
+            assert errs, f"Expected PEP 701 error for {src!r}"
 
     valid_cases = [
         'x = f"a\\nb"\n',
@@ -591,7 +662,17 @@ def test_check_py39_compat_pep701_nested_fstring_and_multiline_string_holes() ->
         "x = f\"{f'hello'}\"\n",
         'x = f"""{"hello"}"""\n',
         'x = f"{1:\'>5}"\n',
+        'x = f"{1:\\t<5}"\n',
+        'x = f"{dt:%Y\\n%m}"\n',
+        'x = f"{1:\\"<5}"\n',
+        'x = f"{1:a\\\\b}"\n',
+        'x = rf"{1:\\<5}"\n',
+        'x = f"""{1 +\n2}"""\n',
     ]
     for idx, src in enumerate(valid_cases, start=1):
-        errs = compat._find_py312_pep701_fstring_errors(src, f"ok_{idx}.py")  # pylint: disable=protected-access
-        assert errs == [], f"Unexpected PEP 701 error for {src!r}: {errs}"
+        sample.write_text(src, encoding="utf-8")
+        syn, _ = compat.check_paths(tmp_path, root_names=("pydoppelgangerhunt",))
+        assert syn == [], f"Unexpected syntax error via check_paths for {src!r}: {syn}"
+        if sys.version_info >= (3, 12):
+            errs = compat._find_py312_pep701_fstring_errors(src, f"ok_{idx}.py")  # pylint: disable=protected-access
+            assert errs == [], f"Unexpected PEP 701 error for {src!r}: {errs}"

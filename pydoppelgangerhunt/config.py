@@ -1330,11 +1330,6 @@ def _unescape_toml_basic_string(raw: str, *, multiline: bool = False) -> str:
     return "".join(out)
 
 
-def _advance_toml_multiline_str(line: str, active_delim: Optional[str]) -> Optional[str]:
-    """Tracks opening/closing triple-quoted TOML multiline string delimiters across lines."""
-    return _scan_toml_line(line, active_delim, 0)[0]
-
-
 def _strip_toml_multiline_leading_newline(inner: str) -> str:
     """Trims a single immediate newline following an opening TOML triple-quote delimiter."""
     if inner.startswith("\r\n"):

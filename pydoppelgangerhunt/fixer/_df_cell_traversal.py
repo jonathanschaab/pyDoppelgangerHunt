@@ -466,11 +466,11 @@ def _collect_comprehension_carrier_edges(
             g_reads, g_muts, g_loads = _extract_carrier_value_closure_and_load_info(
                 (gen.iter,), g_ctx, called_names_out=g_calls
             )
-            eff_reads = set(g_reads)
+            eff_reads = set(g_reads) - active_excl
             eff_muts = set(g_muts)
             eff_loads = set(g_loads) - active_excl
             eff_calls = set(g_calls) - active_excl
-            for ref in (g_loads | g_calls) & active_excl:
+            for ref in (g_loads | g_calls | g_reads) & active_excl:
                 if ref in comp_target_closures:
                     eff_reads.update(comp_target_closures[ref][0])
                     eff_muts.update(comp_target_closures[ref][1])
@@ -562,10 +562,10 @@ def _collect_comprehension_carrier_edges(
             if not eff_targets:
                 continue
             c_calls: Set[str] = set()
-            _, _, c_loads = _extract_carrier_value_closure_and_load_info(
+            c_reads, _, c_loads = _extract_carrier_value_closure_and_load_info(
                 c_values, c_ctx, called_names_out=c_calls
             )
-            matched_comp_refs = (c_loads | c_calls) & c_excluded
+            matched_comp_refs = (c_loads | c_calls | c_reads) & c_excluded
             if not matched_comp_refs:
                 continue
             resolved_reads: Set[str] = set()
@@ -584,14 +584,46 @@ def _collect_comprehension_carrier_edges(
                     bufs.sibling_closures.append(
                         (t_name, set(resolved_reads), set(resolved_muts))
                     )
-                if resolved_loads:
+                edge_srcs = set(resolved_loads)
+                if is_mut and (resolved_reads or resolved_muts):
+                    edge_srcs.add(t_name)
+                if edge_srcs:
                     bufs.alias_edges.append(
-                        _CarrierEdge(t_name, frozenset(resolved_loads), is_mutation=is_mut)
+                        _CarrierEdge(t_name, frozenset(edge_srcs), is_mutation=is_mut)
                     )
                 if resolved_calls:
                     bufs.call_edges.append(
                         _CarrierEdge(t_name, frozenset(resolved_calls), is_mutation=is_mut)
                     )
+
+
+def _record_lambda_direct_carrier_targets(
+    lam_node: ast.Lambda,
+    lam_info: _FnOuterCarrierInfo,
+    sibling_closures: List[Tuple[Optional[str], Set[str], Set[str]]],
+    alias_edges: List[_CarrierEdge],
+    *,
+    excluded_names: AbstractSet[str] = frozenset(),
+    fn_globals: AbstractSet[str] = frozenset(),
+    precomputed_free: Optional[Set[str]] = None,
+) -> None:
+    """Propagates outer-carrier direct_targets and alias_edges discovered inside a lambda body."""
+    if lam_info.alias_edges:
+        alias_edges.extend(lam_info.alias_edges)
+    if not lam_info.direct_targets:
+        return
+    lam_free = (
+        precomputed_free
+        if precomputed_free is not None
+        else _extract_expr_scope_free_reads(lam_node, include_header=False)
+    )
+    if not lam_free:
+        return
+    for dt in lam_info.direct_targets:
+        if dt in excluded_names or dt in fn_globals:
+            continue
+        sibling_closures.append((dt, set(lam_free), set()))
+        alias_edges.append(_CarrierEdge(dt, frozenset((dt,)), is_mutation=True))
 
 
 def _handle_nested_scope_node(
@@ -619,6 +651,18 @@ def _handle_nested_scope_node(
         )
         free_r = _extract_expr_scope_free_reads(curr, include_header=False)
         bufs.sibling_closures.append((None, free_r, set()))
+        if bufs.alias_edges is not None:
+            lam_info = _extract_fn_outer_carrier_info(
+                curr, bufs.state.fn_globals, bufs.scope_ctx
+            )
+            _record_lambda_direct_carrier_targets(
+                curr,
+                lam_info,
+                bufs.sibling_closures,
+                bufs.alias_edges,
+                fn_globals=bufs.state.fn_globals,
+                precomputed_free=free_r,
+            )
         if span_in_hdr or frame.in_loop or _is_frame_after_span(c_line, c_col, span, frame):
             bufs.state.post_reads.update(free_r)
         else:
@@ -739,8 +783,14 @@ def _record_carrier_closures_and_aliases(
                 lam_info = _extract_fn_outer_carrier_info(
                     lam_node, fn_globals, scope_ctx
                 )
-                if lam_info.alias_edges:
-                    alias_edges.extend(lam_info.alias_edges)
+                _record_lambda_direct_carrier_targets(
+                    lam_node,
+                    lam_info,
+                    sibling_closures,
+                    alias_edges,
+                    excluded_names=excluded_names,
+                    fn_globals=fn_globals,
+                )
                 if lam_info.param_target_edges:
                     for t_name in valid_targets:
                         helper_param_carriers.setdefault(t_name, []).append(lam_info)

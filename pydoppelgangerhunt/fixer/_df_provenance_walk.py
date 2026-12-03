@@ -9,6 +9,7 @@ from typing import (
     AbstractSet,
     Any,
     Callable,
+    Dict,
     Iterable,
     Iterator,
     List,
@@ -83,8 +84,8 @@ from pydoppelgangerhunt.fixer._df_visitors import (
 from pydoppelgangerhunt.fixer._df_suppress_prov import (
     _EMPTY_SUPPRESS_PROVENANCE,
     _SAFE_EXCEPTION_TYPE_NAMES,
-    _SHADOWABLE_BUILTIN_CTX_NAMES,
     _SUPPRESSING_CTX_MANAGER_NAMES,
+    _TRACKED_SHADOW_NAMES,
     _SuppressProvenance,
     _coerce_suppress_provenance,
     _ident_has_suspicious_suppress_token,
@@ -237,16 +238,29 @@ class _CrossScopeMutationAcc(NamedTuple):
     susp_targets: Set[str]
 
 
+_PASSTHROUGH_CTX_ENTER_KWARG: Dict[str, str] = {
+    "contextlib.nullcontext": "enter_result",
+    "contextlib.closing": "thing",
+    "contextlib.aclosing": "thing",
+}
+
+
 def _iter_nullcontext_enter_result_exprs(
     expr: ast.AST,
     prov: _SuppressProvenance,
 ) -> Tuple[Tuple[ast.AST, bool], ...]:
-    """Returns candidate (enter_result_expr, is_direct) pairs for a contextlib.nullcontext(...) call."""
+    """Returns candidate (enter_result_expr, is_direct) pairs for passthrough stdlib context managers."""
     while isinstance(expr, ast.NamedExpr):
         expr = expr.value
     if not isinstance(expr, ast.Call):
         return ()
-    if _resolve_tracked_factory_qualname(expr.func, prov) != "contextlib.nullcontext":
+    func_head: ast.AST = expr.func
+    while isinstance(func_head, ast.NamedExpr):
+        func_head = func_head.value
+    kw_name = _PASSTHROUGH_CTX_ENTER_KWARG.get(
+        _resolve_tracked_factory_qualname(func_head, prov) or ""
+    )
+    if kw_name is None:
         return ()
     candidates: List[Tuple[ast.AST, bool]] = []
     all_pos_starred = True
@@ -259,7 +273,7 @@ def _iter_nullcontext_enter_result_exprs(
             break
     if all_pos_starred:
         for kw in expr.keywords:
-            if kw.arg == "enter_result":
+            if kw.arg == kw_name:
                 candidates.append((kw.value, True))
             elif kw.arg is None:
                 candidates.append((kw.value, False))
@@ -272,13 +286,16 @@ def _classify_nullcontext_enter_result_mode(
     call_prov: _SuppressProvenance,
     eval_prov: _SuppressProvenance,
 ) -> str:
-    """Classifies how a contextlib.nullcontext(...) enter_result taints optional_vars."""
+    """Classifies how a passthrough context manager enter_result taints optional_vars."""
     candidates = _iter_nullcontext_enter_result_exprs(expr, call_prov)
     if not candidates:
         return "clear"
     mode = "clear"
     for enter_expr, is_direct in candidates:
-        enter_is_sup = _is_suppress_alias_target_expr(enter_expr, eval_prov)
+        enter_head: ast.AST = enter_expr
+        while isinstance(enter_head, ast.NamedExpr):
+            enter_head = enter_head.value
+        enter_is_sup = _is_direct_suppressor_expr(enter_head, eval_prov)
         if enter_is_sup and is_direct and isinstance(target, ast.Name):
             return "suppress"
         if enter_is_sup or _unpack_fallback_rhs_is_suspicious(enter_expr, eval_prov):
@@ -499,7 +516,9 @@ def _extract_nested_cross_scope_mutations(
             own_locals = (
                 (
                     _extract_arg_names(curr_scope.args)
-                    | _extract_single_node_local_names(curr_scope)
+                    | _extract_single_node_local_names(
+                        curr_scope, include_self_name=False
+                    )
                 )
                 - sc_globs
                 - sc_nonlocs
@@ -979,12 +998,13 @@ def _update_scope_def_stmt_provenance(
         _class_def_is_proven_non_suppressing_in_exit(stmt, prov)
         and stmt.name not in _SUPPRESSING_CTX_MANAGER_NAMES
     ):
+        allow_sym_qual = allow_pos and stmt.name not in _TRACKED_SHADOW_NAMES
         return prov.with_non_suppressor(
             stmt.name,
             allow_positive=allow_pos,
-            imported_qualname=stmt.name if allow_pos else None,
+            imported_qualname=stmt.name if allow_sym_qual else None,
         )
-    if allow_pos and stmt.name not in _SHADOWABLE_BUILTIN_CTX_NAMES:
+    if allow_pos and stmt.name not in _TRACKED_SHADOW_NAMES:
         return prov.with_imported_symbol(stmt.name, stmt.name, allow_positive=True)
     return prov.clear_name(stmt.name)
 
@@ -1386,12 +1406,14 @@ def _update_match_stmt_provenance(
 ) -> _ProvWalkResult:
     """Updates provenance and termination across a Python 3.10+ Match statement."""
     subj = getattr(stmt, "subject", None)
+    pre_subj_prov = prov
     prov = _advance_prov_through_opt_expr(
         subj,
         prov,
         allow_positive=not ctx.in_branch,
         extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
     )
+    subject_prov = pre_subj_prov.merge_branch_conservative(prov)
     clauses = _lower_compound_clauses(stmt)
     if not clauses:
         return _ProvWalkResult(prov, prov, False)
@@ -1403,7 +1425,7 @@ def _update_match_stmt_provenance(
     ) -> Tuple[_SuppressProvenance, bool]:
         nonlocal mid_prov
         case_base, rem_binds = _apply_match_subject_taint(
-            scan_prov, subj, clause.pattern, clause.bound_names, subject_prov=prov
+            scan_prov, subj, clause.pattern, clause.bound_names, subject_prov=subject_prov
         )
         c_res = _update_clause_branch_provenance_with_term(
             case_base,
@@ -1426,7 +1448,7 @@ def _update_match_stmt_provenance(
             p,
             cl,
             subj,
-            subject_prov=prov,
+            subject_prov=subject_prov,
             extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
         ),
     )

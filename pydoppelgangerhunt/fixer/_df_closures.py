@@ -543,12 +543,10 @@ def _resolve_enclosing_scopes_by_coords(
             scope_node, parent_map, module_tree, include_classes=include_classes
         )
     is_fn_like = _is_function_like_scope_node(scope_node)
-    body = getattr(scope_node, "body", None)
-    if isinstance(body, (list, tuple)):
-        stmts = [s for s in body if isinstance(s, ast.AST)]
-    elif isinstance(scope_node, ast.AST) and not isinstance(
-        scope_node, ast.Module
-    ):
+    stmts: List[ast.AST]
+    if isinstance(scope_node, ast.Module):
+        stmts = [s for s in scope_node.body if isinstance(s, ast.AST)]
+    elif isinstance(scope_node, ast.AST):
         stmts = [scope_node]
     else:
         stmts = []
@@ -602,7 +600,14 @@ def _resolve_enclosing_scopes_by_coords(
             ):
                 n_start = getattr(node, "lineno", 0) or 0
                 n_end = getattr(node, "end_lineno", n_start) or n_start
-                if n_start <= s_line and e_line <= n_end and not _is_span_in_scope_header(
+                is_enclosed = (
+                    _node_strictly_encloses_bounds(
+                        node, s_line, e_line, u_start_col=eff_s_col, u_end_col=eff_e_col
+                    )
+                    if (eff_s_col is not None or eff_e_col is not None)
+                    else (n_start <= s_line and e_line <= n_end)
+                )
+                if is_enclosed and not _is_span_in_scope_header(
                     node, s_line, e_line, u_start_col=eff_s_col, u_end_col=eff_e_col
                 ):
                     matched_fns.append(node)

@@ -376,28 +376,24 @@ def _find_enclosing_pre_bound_names(
             c_col = getattr(curr, "col_offset", None)
             c_end = getattr(curr, "end_lineno", c_start)
             c_end_col = getattr(curr, "end_col_offset", c_col)
-            if isinstance(curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                estart, ecol = _node_earliest_start_pos(curr)
-                if _is_before_unit(estart, ecol) and (
-                    (
-                        curr in active_scopes
-                        and not isinstance(curr, ast.ClassDef)
-                    )
-                    or _is_before_unit(c_end, c_end_col)
-                ):
-                    target_bound.add(curr.name)
-                if not is_class_scope:
-                    stack.extend(
-                        (hdr, is_branched)
-                        for hdr in reversed(list(iter_nested_scope_header_nodes(curr)))
-                    )
-                continue
-            if isinstance(curr, ast.Lambda):
-                if not is_class_scope:
-                    stack.extend(
-                        (hdr, is_branched)
-                        for hdr in reversed(list(iter_nested_scope_header_nodes(curr)))
-                    )
+            if isinstance(
+                curr,
+                (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
+            ):
+                if not isinstance(curr, ast.Lambda):
+                    estart, ecol = _node_earliest_start_pos(curr)
+                    if _is_before_unit(estart, ecol) and (
+                        (
+                            curr in active_scopes
+                            and not isinstance(curr, ast.ClassDef)
+                        )
+                        or _is_before_unit(c_end, c_end_col)
+                    ):
+                        target_bound.add(curr.name)
+                stack.extend(
+                    (hdr, is_branched)
+                    for hdr in reversed(list(iter_nested_scope_header_nodes(curr)))
+                )
                 continue
             if isinstance(
                 curr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)

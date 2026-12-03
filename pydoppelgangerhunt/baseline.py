@@ -509,11 +509,12 @@ def load_baseline(baseline_path: str) -> BaselineFingerprints:
             if isinstance(raw_pure_sfp, str) and raw_pure_sfp:
                 pure_sfp = raw_pure_sfp
                 fps.add(pure_sfp)
-                if ("hash_a" not in rec or "hash_b" not in rec) and " <===> " in pure_sfp:
-                    h_parts = pure_sfp.split(" <===> ")
-                    if len(h_parts) == 2:
-                        rec.setdefault("hash_a", h_parts[0])
-                        rec.setdefault("hash_b", h_parts[1])
+                if not rec.get("hash_a") or not rec.get("hash_b"):
+                    fh_a, fh_b = _extract_record_structural_hashes(rec)
+                    if not rec.get("hash_a") and fh_a:
+                        rec["hash_a"] = fh_a
+                    if not rec.get("hash_b") and fh_b:
+                        rec["hash_b"] = fh_b
             elif "hash_a" in item and "hash_b" in item and item["hash_a"] and item["hash_b"]:
                 pure_sfp = _format_paired_endpoints(str(item["hash_a"]), str(item["hash_b"]))
                 rec["pure_structural_fingerprint"] = pure_sfp
@@ -1220,19 +1221,35 @@ def _match_exact_and_namespaced_passes(
     return None
 
 
+def _fill_missing_hash_pair(h_a: str, h_b: str, p0: str, p1: str) -> Tuple[str, str]:
+    """Fills missing hash endpoints from a two-hash pair without duplicating an existing side."""
+    if not h_a and not h_b:
+        return p0, p1
+    if not h_b:
+        return h_a, (p1 if h_a == p0 else p0)
+    if not h_a:
+        return (p1 if h_b == p0 else p0), h_b
+    return h_a, h_b
+
+
 def _extract_record_structural_hashes(rec: Dict[str, Any]) -> Tuple[str, str]:
     """Extracts endpoint structural hashes from explicit fields or fingerprint fallbacks."""
     h_a = str(rec.get("hash_a") or "")
     h_b = str(rec.get("hash_b") or "")
-    if (not h_a or not h_b) and rec.get("structural_fingerprint"):
-        _, p_ha, _, p_hb = _parse_structural_fingerprint(str(rec["structural_fingerprint"]))
-        h_a = h_a or p_ha
-        h_b = h_b or p_hb
+    raw_sfp = rec.get("structural_fingerprint")
+    if (not h_a or not h_b) and isinstance(raw_sfp, str) and raw_sfp:
+        p_fa, p_ha, p_fb, p_hb = _parse_structural_fingerprint(raw_sfp)
+        fa = canonical_path_key(str(rec.get("file_a") or ""), strip_anchor=False)
+        fb = canonical_path_key(str(rec.get("file_b") or ""), strip_anchor=False)
+        p_fa_n = canonical_path_key(p_fa, strip_anchor=False)
+        p_fb_n = canonical_path_key(p_fb, strip_anchor=False)
+        if fa != fb and fa == p_fb_n and fb == p_fa_n:
+            p_ha, p_hb = p_hb, p_ha
+        h_a, h_b = _fill_missing_hash_pair(h_a, h_b, p_ha, p_hb)
     if (not h_a or not h_b) and rec.get("pure_structural_fingerprint"):
         parts = str(rec["pure_structural_fingerprint"]).split(" <===> ")
         if len(parts) == 2:
-            h_a = h_a or parts[0]
-            h_b = h_b or parts[1]
+            h_a, h_b = _fill_missing_hash_pair(h_a, h_b, parts[0], parts[1])
     return h_a, h_b
 
 
@@ -1878,6 +1895,7 @@ def _match_record_against_active_indices(
     resolver: Optional[CanonicalPathResolver],
     scan_offset: Optional[str],
     active_clone_basis: str,
+    aligned_hashes: Optional[Tuple[str, str]] = None,
 ) -> Tuple[bool, Optional[Tuple[Dict[str, Any], Dict[str, Any]]], bool]:
     """Matches a baseline record against active clone indices across fingerprint tiers."""
     if r_repo_sfp and r_repo_sfp in indices.active_repo_sfps:
@@ -1911,12 +1929,15 @@ def _match_record_against_active_indices(
                 extract_unit_namespace(u2_repo),
             ])
             u_names = sorted([str(u1.get("name") or ""), str(u2.get("name") or "")])
-            if u_ns == item_ns or (h_a and h_b and h_a != h_b and u_names == item_names):
+            if u_ns == item_ns or (
+                h_a and h_b and h_a != h_b and (not item.get("name_a") or u_names == item_names)
+            ):
                 return True, (u1, u2), False
 
+    b_ha, b_hb = aligned_hashes if aligned_hashes is not None else (h_a, h_b)
     for u1, u2, u1_f, u2_f, u1_h, u2_h, c_names in indices.scoped_clone_metadata:
         if _matches_boundary_and_structural_hashes(
-            r_repo_fa, r_repo_fb, h_a, h_b, u1_f, u2_f, u1_h, u2_h, resolver=resolver
+            r_repo_fa, r_repo_fb, b_ha, b_hb, u1_f, u2_f, u1_h, u2_h, resolver=resolver
         ):
             if not item.get("name_a") or _record_matches_names(item, c_names):
                 return True, (u1, u2), True
@@ -2088,6 +2109,7 @@ def _evaluate_single_prune_record(
         resolver=ctx.resolver,
         scan_offset=ctx.scan_offset,
         active_clone_basis=active_clone_basis,
+        aligned_hashes=(r_ha, r_hb),
     )
 
     if is_active:

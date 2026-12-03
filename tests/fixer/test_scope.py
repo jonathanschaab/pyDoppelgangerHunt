@@ -2783,10 +2783,11 @@ def test_scope_legacy_type_deleted_live_in_multiline_lambda_cr_dedent_and_case_c
 
 def test_class_del_except_pep3110_multiline_comment_and_symmetric_input_immutability() -> None:
     """Verifies class-body del isolation, PEP 3110 except cleanup, trailing-comment lambda parsing, and list copy safety."""
-    # 1. Class-body del x removes class binding without erasing enclosing function x
+    # 1. Class-body del x removes class binding without erasing enclosing function conditional x
     cls_del_src = (
-        "def outer(flag):\n"
-        "    x = 1\n"
+        "def outer(flag, flag2):\n"
+        "    if flag2:\n"
+        "        x = 1\n"
         "    class C:\n"
         "        x = 2\n"
         "        del x\n"
@@ -2798,10 +2799,29 @@ def test_class_del_except_pep3110_multiline_comment_and_symmetric_input_immutabi
         "    return C.y\n"
     )
     sc_del = inspect_single_unit_scope(
-        {"file": "m.py", "kind": "subroutine", "start": 6, "end": 10, "source_text": cls_del_src}
+        {"file": "m.py", "kind": "subroutine", "start": 7, "end": 11, "source_text": cls_del_src}
     )
     assert sc_del["is_control_flow_safe"] is False
     assert "conditional_live_in" in sc_del["closure_hazard_reasons"]
+
+    # Negative control: without an outer x binding, class-body del x leaves no conditional live-in
+    cls_del_neg_src = (
+        "def outer(flag):\n"
+        "    class C:\n"
+        "        x = 2\n"
+        "        del x\n"
+        "        if flag:\n"
+        "            x = 3\n"
+        "            y = 0\n"
+        "        else:\n"
+        "            y = x + 1\n"
+        "    return C.y\n"
+    )
+    sc_del_neg = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "subroutine", "start": 5, "end": 9, "source_text": cls_del_neg_src}
+    )
+    assert sc_del_neg["is_control_flow_safe"] is True
+    assert "conditional_live_in" not in sc_del_neg["closure_hazard_reasons"]
 
     # 2. Trailing comment on multiline lambda closure still parses cleanly with parenthesized newline
     lam_src = (
@@ -2851,3 +2871,40 @@ def test_class_del_except_pep3110_multiline_comment_and_symmetric_input_immutabi
         {"file": "m.py", "kind": "subroutine", "start": 2, "end": 7, "source_text": pep3110_src}
     )
     assert "x" in sc_exc["free_vars"] and "x" in sc_exc["inputs"]
+
+
+def test_class_body_conditional_nested_header_walrus_marks_conditional_live_in() -> None:
+    """Verifies walrus bindings in conditional class-body method defaults trigger conditional_live_in."""
+    cls_walrus_src = (
+        "def make_cls(flag):\n"
+        "    class C:\n"
+        "        if flag:\n"
+        "            def f(self, x=(v := 1)):\n"
+        "                return x\n"
+        "        if flag:\n"
+        "            v = 2\n"
+        "        res = v\n"
+        "    return C\n"
+    )
+    sc = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "compound_block", "start": 6, "end": 8, "source_text": cls_walrus_src}
+    )
+    assert sc["is_control_flow_safe"] is False
+    assert "conditional_live_in" in sc["closure_hazard_reasons"]
+
+    # Negative control: without header walrus binding v, no conditional_live_in hazard is raised
+    no_walrus_src = (
+        "def make_cls(flag):\n"
+        "    class C:\n"
+        "        if flag:\n"
+        "            def f(self, x=1):\n"
+        "                return x\n"
+        "        if flag:\n"
+        "            v = 2\n"
+        "        res = v\n"
+        "    return C\n"
+    )
+    sc_no_walrus = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "compound_block", "start": 6, "end": 8, "source_text": no_walrus_src}
+    )
+    assert "conditional_live_in" not in sc_no_walrus["closure_hazard_reasons"]

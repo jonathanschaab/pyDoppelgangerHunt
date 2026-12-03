@@ -238,18 +238,12 @@ def _collect_scope_dynamic_read_aliases(
         None,
         is_module_scope=is_module_scope,
     )
-    if not is_module_scope:
-        outer_locals = _extract_scope_local_names(
-            scope_node,
-            include_classes=False,
-            include_self_name=False,
-        )
-        vis._shadowed_dynamic_builtins.update(  # pylint: disable=protected-access
-            outer_locals & vis._DYNAMIC_READ_FUNCS  # pylint: disable=protected-access
-        )
+    _seed_downstream_visitor_locals(vis, scope_node, is_module=is_module_scope)
     for stmt in _extract_scope_stmts(scope_node):
         vis.visit(stmt)
-    return frozenset(vis._dynamic_read_aliases)  # pylint: disable=protected-access
+    return frozenset(
+        vis._dynamic_read_aliases | vis._activated_module_fn_refs  # pylint: disable=protected-access
+    )
 
 
 def _nodes_load_any_name(
@@ -356,6 +350,17 @@ def _seed_downstream_visitor_locals(
     local_names = _extract_single_node_local_names(scope_node, include_self_name=False)
     visitor.outer_bound.update(local_names)
     if not is_module and isinstance(scope_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        fn_args = scope_node.args
+        pos_params = list(getattr(fn_args, "posonlyargs", ())) + list(fn_args.args)
+        pos_defaults = list(fn_args.defaults)
+        default_pairs = list(
+            zip(pos_params[len(pos_params) - len(pos_defaults) :], pos_defaults)
+        ) + list(zip(fn_args.kwonlyargs, fn_args.kw_defaults))
+        for param, default_expr in default_pairs:
+            if default_expr is not None and visitor._expr_is_dynamic_read_ref(  # pylint: disable=protected-access
+                default_expr
+            ):
+                visitor._dynamic_read_aliases.add(param.arg)  # pylint: disable=protected-access
         strict_locals = _extract_single_node_local_names(
             scope_node,
             include_globals=False,
@@ -832,10 +837,7 @@ def collect_downstream_read_names(
                 u_start_col=u_start_col,
             )
             visitor.outer_bound.update(outer_locals)
-            if not is_module:
-                visitor._shadowed_dynamic_builtins.update(  # pylint: disable=protected-access
-                    outer_locals & visitor._DYNAMIC_READ_FUNCS  # pylint: disable=protected-access
-                )
+            _seed_downstream_visitor_locals(visitor, scope_node, is_module=is_module)
             scope_stmts = _extract_scope_stmts(scope_node)
             for stmt in scope_stmts:
                 visitor.visit(stmt)
@@ -854,10 +856,9 @@ def collect_downstream_read_names(
                     u_start_col=u_start_col,
                 )
                 loop_visitor.outer_bound.update(outer_locals)
-                if not is_module:
-                    loop_visitor._shadowed_dynamic_builtins.update(  # pylint: disable=protected-access
-                        outer_locals & loop_visitor._DYNAMIC_READ_FUNCS  # pylint: disable=protected-access
-                    )
+                _seed_downstream_visitor_locals(
+                    loop_visitor, scope_node, is_module=is_module
+                )
                 for stmt in scope_stmts:
                     loop_visitor.visit(stmt)
                 loaded.update(loop_visitor.loaded)

@@ -1570,17 +1570,6 @@ _PURE_STDLIB_NON_MUTATING_CTX_QUALS: frozenset[str] = frozenset(
 )
 
 
-_PATH_TAKING_PURE_CTX_QUALS: frozenset[str] = frozenset(
-    {
-        "contextlib.chdir",
-        "tempfile.TemporaryDirectory",
-        "tempfile.NamedTemporaryFile",
-        "tempfile.SpooledTemporaryFile",
-        "tempfile.TemporaryFile",
-    }
-)
-
-
 def _call_args_are_literal_primitives(expr: ast.Call) -> bool:
     """Returns True when all positional and keyword arguments are literal primitive constants."""
     for arg in expr.args:

@@ -84,7 +84,9 @@ def _collect_comp_walrus_targets(
         curr = stack.pop()
         if isinstance(curr, ast.NamedExpr) and isinstance(curr.target, ast.Name):
             names.append(curr.target.id)
-        if curr is not comp and isinstance(curr, _INNER_SCOPE_TYPES):
+        if curr is not comp and isinstance(
+            curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+        ):
             stack.extend(iter_nested_scope_header_nodes(curr))
             continue
         stack.extend(ast.iter_child_nodes(curr))
@@ -292,34 +294,38 @@ def _update_suppress_provenance_from_expr_walrus(
             continue
         if isinstance(w_curr, _COMPREHENSION_TYPES):
             is_genexp = isinstance(w_curr, ast.GeneratorExp)
-            if _comp_body_has_named_expr(w_curr) and _comp_depth < 6:
-                if w_curr.generators:
-                    g0 = w_curr.generators[0]
-                    prov = _update_suppress_provenance_from_expr_walrus(
-                        (g0.iter,),
-                        prov,
-                        allow_positive=cur_allow_pos,
-                        extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
-                        _comp_depth=_comp_depth + 1,
-                    )
-                    if prov.cross_scope_mutated and (
-                        g0.is_async or not _is_pure_literal_iter_expr(g0.iter)
-                    ):
-                        prov = prov.apply_cross_scope_invalidation()
-                comp_entry = prov
-                converged = False
-                for _ in range(8):
-                    iter_prov = _eval_comp_body_pass(
-                        w_curr,
-                        comp_entry,
-                        extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
-                        _comp_depth=_comp_depth,
-                    )
-                    back_edge = comp_entry.merge_branch_conservative(iter_prov)
-                    if back_edge == comp_entry:
-                        converged = True
-                        break
-                    comp_entry = back_edge
+            if _comp_body_has_named_expr(w_curr):
+                if _comp_depth < 6:
+                    if w_curr.generators:
+                        g0 = w_curr.generators[0]
+                        prov = _update_suppress_provenance_from_expr_walrus(
+                            (g0.iter,),
+                            prov,
+                            allow_positive=cur_allow_pos,
+                            extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+                            _comp_depth=_comp_depth + 1,
+                        )
+                        if prov.cross_scope_mutated and (
+                            g0.is_async or not _is_pure_literal_iter_expr(g0.iter)
+                        ):
+                            prov = prov.apply_cross_scope_invalidation()
+                    comp_entry = prov
+                    converged = False
+                    for _ in range(8):
+                        iter_prov = _eval_comp_body_pass(
+                            w_curr,
+                            comp_entry,
+                            extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+                            _comp_depth=_comp_depth,
+                        )
+                        back_edge = comp_entry.merge_branch_conservative(iter_prov)
+                        if back_edge == comp_entry:
+                            converged = True
+                            break
+                        comp_entry = back_edge
+                else:
+                    comp_entry = prov
+                    converged = False
                 if not converged:
                     if comp_entry.cross_scope_mutated:
                         comp_entry = comp_entry.apply_cross_scope_invalidation()
@@ -561,6 +567,7 @@ def _snapshot_rhs_expr_provs(
         return post, snapshots
     if isinstance(value_expr, (ast.Tuple, ast.List)):
         cur_prov = prov
+        merged_prov = prov
         for elt in value_expr.elts:
             elt_inner = elt.value if isinstance(elt, ast.Starred) else elt
             cur_prov, elt_snaps = _snapshot_rhs_expr_provs(
@@ -571,7 +578,11 @@ def _snapshot_rhs_expr_provs(
                 _depth=_depth + 1,
             )
             snapshots.update(elt_snaps)
-        snapshots[id(value_expr)] = cur_prov
+            elt_snap = elt_snaps.get(id(elt_inner))
+            if elt_snap is not None:
+                merged_prov = merged_prov.merge_branch_conservative(elt_snap)
+            merged_prov = merged_prov.merge_branch_conservative(cur_prov)
+        snapshots[id(value_expr)] = merged_prov
         return cur_prov, snapshots
     post = _advance_prov_through_exprs(
         (value_expr,),
@@ -595,21 +606,23 @@ def _bind_assign_target_provenance(
 ) -> _SuppressProvenance:
     """Binds assignment target provenance left-to-right, advancing non-Name target expressions in order."""
     prov = target_prov
-    stack: List[Tuple[ast.AST, Optional[ast.AST], bool]] = [(target, value_expr, False)]
+    stack: List[Tuple[ast.AST, Optional[ast.AST], bool, _SuppressProvenance]] = [
+        (target, value_expr, False, rhs_prov)
+    ]
     while stack:
-        curr_target, curr_value, fallback_susp = stack.pop()
+        curr_target, curr_value, fallback_susp, fallback_prov = stack.pop()
         while isinstance(curr_value, ast.NamedExpr):
             curr_value = curr_value.value
         val_prov = (
-            expr_prov_snapshots.get(id(curr_value), rhs_prov)
+            expr_prov_snapshots.get(id(curr_value), fallback_prov)
             if (expr_prov_snapshots is not None and curr_value is not None)
-            else rhs_prov
+            else fallback_prov
         )
         if isinstance(curr_target, ast.Starred):
             elt_susp = fallback_susp or _unpack_fallback_rhs_is_suspicious(
                 curr_value, val_prov
             )
-            stack.append((curr_target.value, None, elt_susp))
+            stack.append((curr_target.value, None, elt_susp, val_prov))
             continue
         if isinstance(curr_target, ast.Name):
             if curr_value is not None:
@@ -636,13 +649,17 @@ def _bind_assign_target_provenance(
             )
             if matched_pairs is not None:
                 stack.extend(
-                    (t_elt, v_elt, False) for t_elt, v_elt in reversed(matched_pairs)
+                    (t_elt, v_elt, False, val_prov)
+                    for t_elt, v_elt in reversed(matched_pairs)
                 )
             else:
                 elt_susp = fallback_susp or _unpack_fallback_rhs_is_suspicious(
                     curr_value, val_prov
                 )
-                stack.extend((elt, None, elt_susp) for elt in reversed(curr_target.elts))
+                stack.extend(
+                    (elt, None, elt_susp, val_prov)
+                    for elt in reversed(curr_target.elts)
+                )
             continue
         prov = _advance_prov_through_exprs(
             (curr_target,),
@@ -794,7 +811,8 @@ def _advance_prov_through_for_header(
         isinstance(stmt, ast.AsyncFor) or not _is_literal_non_mutating_iter(stmt.iter)
     ):
         post_iter = post_iter.apply_cross_scope_invalidation()
-    leaf_mode = _classify_iter_target_leaf_mode(stmt.iter, stmt.target, post_iter)
+    iter_eval_prov = prov.merge_branch_conservative(post_iter)
+    leaf_mode = _classify_iter_target_leaf_mode(stmt.iter, stmt.target, iter_eval_prov)
     post_target = _advance_prov_through_target_leaves(
         (stmt.target,),
         post_iter,

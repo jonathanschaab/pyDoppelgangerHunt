@@ -120,6 +120,7 @@ _TRACKED_SHADOW_NAMES: frozenset[str] = frozenset(
         *_SHADOWABLE_BUILTIN_CTX_NAMES,
         *_SUPPRESSING_CTX_MANAGER_NAMES,
         *_STDLIB_NON_SUPPRESSING_MODULES.keys(),
+        *(mod.split(".", 1)[0] for mod in _STDLIB_NON_SUPPRESSING_MODULES),
         *_SAFE_EXIT_BASE_CLASS_NAMES,
         *_SAFE_METHOD_DECORATORS,
         *_PATHLIB_CLASS_NAMES,
@@ -127,6 +128,7 @@ _TRACKED_SHADOW_NAMES: frozenset[str] = frozenset(
         "nullcontext",
         "contextlib",
         "typing",
+        "typing_extensions",
     }
 )
 

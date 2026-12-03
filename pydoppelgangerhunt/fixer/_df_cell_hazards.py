@@ -151,6 +151,7 @@ from pydoppelgangerhunt.fixer._df_cfg import (
     _extract_import_bound_names,
     _extract_target_bound_names,
     _extract_type_alias_or_pattern_name,
+    _extract_type_param_names,
 )
 from pydoppelgangerhunt.fixer._df_closures import (
     _COMPREHENSION_TYPES,
@@ -172,6 +173,7 @@ from pydoppelgangerhunt.fixer._df_span_index import (
 )
 from pydoppelgangerhunt.fixer._df_visitors import (
     _MAX_AST_RECURSION_DEPTH,
+    _OuterExprVisitor,
     _collect_func_params as _extract_arg_names,
     _extract_nested_scope_free_reads,
     _extract_type_alias_free_reads,
@@ -557,10 +559,16 @@ def _extract_pep227_class_skipping_free_reads(
                 if curr.generators:
                     stack.append(curr.generators[0].iter)
             else:
+                tp_nodes = getattr(curr, "type_params", ())
+                if tp_nodes:
+                    tp_vis = _OuterExprVisitor()
+                    for tp in tp_nodes:
+                        tp_vis.visit(tp)
+                    reads.update(tp_vis.names - set(_extract_type_param_names(curr)))
                 stack.extend(iter_nested_scope_header_nodes(curr))
             continue
         if is_type_alias_node(curr):
-            reads.update(_extract_type_alias_free_reads(curr))
+            reads.update(_extract_type_alias_free_reads(curr, include_own_name=True))
             continue
         stack.extend(ast.iter_child_nodes(curr))
     return reads
@@ -570,17 +578,32 @@ def _has_pep227_class_shadowed_input(
     imm_scope: Optional[ast.AST],
     candidate_stmts: Sequence[ast.stmt],
     eff_input_set: AbstractSet[str],
+    *,
+    include_unit_locals: bool = False,
 ) -> bool:
-    """Returns True when a nested scope in candidate_stmts reads an outer input shadowed by imm_scope's class body."""
-    if not isinstance(imm_scope, ast.ClassDef) or not eff_input_set:
+    """Returns True when a nested scope in candidate_stmts reads a name shadowed by imm_scope or helper locals."""
+    if not isinstance(imm_scope, ast.ClassDef):
+        return False
+    unit_locals: Set[str] = (
+        _extract_single_node_local_names(
+            ast.Module(body=list(candidate_stmts), type_ignores=[]),
+            include_globals=False,
+            include_nonlocals=False,
+            include_self_name=False,
+        )
+        if include_unit_locals
+        else set()
+    )
+    if not eff_input_set and not unit_locals:
         return False
     class_bindings = _collect_scope_direct_bindings(
         imm_scope.body, include_bare_annassign=False
     ).locals
-    if not class_bindings & eff_input_set:
+    shadowed_helper_names = (class_bindings & set(eff_input_set)) | unit_locals
+    if not shadowed_helper_names:
         return False
     class_skipping_reads = _extract_pep227_class_skipping_free_reads(candidate_stmts)
-    return bool(class_skipping_reads & class_bindings & eff_input_set)
+    return bool(class_skipping_reads & shadowed_helper_names)
 
 
 def _resolve_unit_hazard_anchor(
@@ -629,7 +652,13 @@ def _resolve_unit_hazard_anchor(
             u_start_col=u_start_col,
             u_end_col=u_end_col,
         )
-        if _has_pep227_class_shadowed_input(imm_top_scope, ctx.candidate_stmts, eff_in):
+        if _has_pep227_class_shadowed_input(
+            imm_top_scope,
+            ctx.candidate_stmts,
+            eff_in,
+            include_unit_locals=ctx.is_subroutine
+            or ctx.unit_kind in ("comprehension", "complex_expr"),
+        ):
             return _single_hazard_result("cell_severing")
         if (
             ctx.unit_kind in ("comprehension", "complex_expr")
@@ -751,7 +780,11 @@ def _collect_ephemeral_closure_facts(
         u_end_col=anchor.u_end_col,
     )
     if _has_pep227_class_shadowed_input(
-        imm_scope, ctx.candidate_stmts, set(ctx.inputs) | set(ctx.free_vars)
+        imm_scope,
+        ctx.candidate_stmts,
+        set(ctx.inputs) | set(ctx.free_vars),
+        include_unit_locals=ctx.is_subroutine
+        or ctx.unit_kind in ("comprehension", "complex_expr"),
     ):
         return _single_hazard_result("cell_severing")
     if (
@@ -1895,16 +1928,40 @@ def _collect_conditionally_evaluated_expr_inputs(
                 extra_raising_indices=call_raising_indices,
             )
             continue
-        if isinstance(curr, (ast.Tuple, ast.List, ast.Set)):
+        if isinstance(curr, (ast.Tuple, ast.List)):
             _push_ordered_expr_children(stack, curr.elts, in_cond, shadowed)
+            continue
+        if isinstance(curr, ast.Set):
+            set_raising_indices: Set[int] = set()
+            chunk_has_nonconst = False
+            for idx, elt in enumerate(curr.elts):
+                if isinstance(elt, ast.Starred):
+                    if chunk_has_nonconst and idx > 0:
+                        set_raising_indices.add(idx - 1)
+                        chunk_has_nonconst = False
+                elif not isinstance(elt, ast.Constant):
+                    chunk_has_nonconst = True
+            _push_ordered_expr_children(
+                stack,
+                curr.elts,
+                in_cond,
+                shadowed,
+                extra_raising_indices=set_raising_indices,
+            )
             continue
         if isinstance(curr, ast.Dict):
             dict_children: List[ast.AST] = []
             dict_raising_indices: Set[int] = set()
+            chunk_has_nonconst_key = False
             for k, v in zip(curr.keys, curr.values):
                 if k is not None:
                     dict_children.append(k)
+                    if not isinstance(k, ast.Constant):
+                        chunk_has_nonconst_key = True
                 else:
+                    if chunk_has_nonconst_key and dict_children:
+                        dict_raising_indices.add(len(dict_children) - 1)
+                        chunk_has_nonconst_key = False
                     dict_raising_indices.add(len(dict_children))
                 dict_children.append(v)
             _push_ordered_expr_children(

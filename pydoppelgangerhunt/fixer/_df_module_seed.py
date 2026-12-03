@@ -729,10 +729,9 @@ class _ModuleSeedAccumulator:
             else _EMPTY_SUPPRESS_PROVENANCE,
             self.patch_scan,
         )
-        b_delta = _update_suppress_provenance_from_stmt(
+        b_delta = _update_branch_stmt_prov_with_mid(
             m_stmt,
             seed_in,
-            in_branch=True,
             strict_with_suppression=self.strict_with,
             extra_non_suppressing_ctx_managers=self.extra_non_sup,
         )
@@ -755,10 +754,9 @@ class _ModuleSeedAccumulator:
                 else _EMPTY_SUPPRESS_PROVENANCE,
                 self.patch_scan,
             )
-            shad_delta = _update_suppress_provenance_from_stmt(
+            shad_delta = _update_branch_stmt_prov_with_mid(
                 m_stmt,
                 empty_shad_seed,
-                in_branch=True,
                 strict_with_suppression=self.strict_with,
                 extra_non_suppressing_ctx_managers=self.extra_non_sup,
             )
@@ -772,7 +770,7 @@ class _ModuleSeedAccumulator:
             new_sup = set(b_delta.suppressors - local_all_sup)
             new_susp = set(b_delta.suspicious_aliases - local_all_susp)
             for r_name in sorted(rebound_existing):
-                r_probe = _update_suppress_provenance_from_stmt(
+                r_probe = _update_branch_stmt_prov_with_mid(
                     m_stmt,
                     _with_patch_scan_state(
                         _SuppressProvenance(
@@ -794,7 +792,6 @@ class _ModuleSeedAccumulator:
                         ),
                         self.patch_scan,
                     ),
-                    in_branch=True,
                     strict_with_suppression=self.strict_with,
                     extra_non_suppressing_ctx_managers=self.extra_non_sup,
                 )
@@ -1310,13 +1307,14 @@ def _advance_enclosing_compound_stmt_seed(
             strict_with_suppression=strict_with_suppression,
         )
     elif is_match_node(stmt):
+        pre_subj_prov = prov
         prov = _advance_prov_through_opt_expr(
             getattr(stmt, "subject", None),
             prov,
             allow_positive=True,
             extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
         )
-        match_subject_prov = prov
+        match_subject_prov = pre_subj_prov.merge_branch_conservative(prov)
 
     clauses = _lower_compound_clauses(stmt)
     enclosing_clause_idx = _locate_enclosing_clause_idx(
@@ -1435,6 +1433,26 @@ def _advance_enclosing_compound_stmt_seed(
     return prov
 
 
+def _update_branch_stmt_prov_with_mid(
+    stmt: ast.AST,
+    prov: _SuppressProvenance,
+    *,
+    strict_with_suppression: bool = False,
+    extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
+    _depth: int = 0,
+) -> _SuppressProvenance:
+    """Advances statement provenance in branch mode, preserving pre-termination hazards from mid_prov."""
+    res = _update_prov_and_term_from_stmt(
+        stmt,
+        prov,
+        in_branch=True,
+        strict_with_suppression=strict_with_suppression,
+        extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+        _depth=_depth,
+    )
+    return res.prov.merge_branch_conservative(res.mid_prov)
+
+
 def _advance_prov_across_stmts_until_target(
     stmts: Sequence[ast.AST],
     prov: _SuppressProvenance,
@@ -1475,15 +1493,24 @@ def _advance_prov_across_stmts_until_target(
             if target_node is None:
                 return prov
             reached = True
-        next_sub = _update_suppress_provenance_from_stmt(
-            sub_stmt,
-            prov,
-            in_branch=reached,
-            strict_with_suppression=strict_with_suppression,
-            extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
-            _depth=_depth + 1,
-        )
-        prov = prov.merge_branch_conservative(next_sub) if reached else next_sub
+        if reached:
+            next_sub = _update_branch_stmt_prov_with_mid(
+                sub_stmt,
+                prov,
+                strict_with_suppression=strict_with_suppression,
+                extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+                _depth=_depth + 1,
+            )
+            prov = prov.merge_branch_conservative(next_sub)
+        else:
+            prov = _update_suppress_provenance_from_stmt(
+                sub_stmt,
+                prov,
+                in_branch=False,
+                strict_with_suppression=strict_with_suppression,
+                extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+                _depth=_depth + 1,
+            )
     return prov
 
 

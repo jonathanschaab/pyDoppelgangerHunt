@@ -1501,13 +1501,25 @@ def _resolve_synthesis_binding(
     )
     has_super = bool(scope1.get("has_super") or scope2.get("has_super"))
     has_mangled = bool(scope1.get("has_mangled_names") or scope2.get("has_mangled_names"))
+    has_rec1 = (
+        ("receiver_param" not in u1)
+        or bool(u1.get("receiver_param"))
+        or k1 == "static"
+        or is_static_clone
+    )
+    has_rec2 = (
+        ("receiver_param" not in u2)
+        or bool(u2.get("receiver_param"))
+        or k2 == "static"
+        or is_static_clone
+    )
     is_in_method = _is_pair_in_method(
         u1,
         u2,
         method_binding=method_binding,
         has_super=has_super,
         has_mangled=has_mangled,
-        has_method_context=bool(k1 != "none" and k2 != "none"),
+        has_method_context=bool(k1 != "none" and k2 != "none" and has_rec1 and has_rec2),
     )
     effective_binding = _resolve_effective_binding(
         method_binding,

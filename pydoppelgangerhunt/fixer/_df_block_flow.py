@@ -225,6 +225,7 @@ class _TryFlowContext(NamedTuple):
     extra_non_suppressing_ctx_managers: AbstractSet[str]
     strict_with_suppression: bool
     depth: int
+    must_killed: Set[str]
 
 
 _UNSET_CTX_FIELD: Any = object()
@@ -244,6 +245,7 @@ def _run_child_block(
     loop_control_terminates: Optional[bool] = None,
     loop_jumps: Any = _UNSET_CTX_FIELD,
     ever_bound: Any = _UNSET_CTX_FIELD,
+    must_killed: Optional[AbstractSet[str]] = None,
 ) -> _BlockAssignmentResult:
     """Invokes _analyze_block_assignment_impl at ctx.depth + 1 with shared invariant context."""
     return _analyze_block_assignment_impl(
@@ -269,6 +271,7 @@ def _run_child_block(
         strict_names=ctx.strict_names,
         extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
         strict_with_suppression=ctx.strict_with_suppression,
+        must_killed=ctx.must_killed if must_killed is None else must_killed,
         _depth=ctx.depth + 1,
     )
 
@@ -1115,6 +1118,7 @@ def _analyze_try_finally_clause(
 ) -> _StmtFlowResult:
     """Analyzes a try-statement finally block and propagates loop jump effects."""
     entry_def = set(definite)
+    entry_must_del = set(must_del)
     base_known_safe = set(ctx.known_safe_names)
     post_known_safe = (base_known_safe - may_del) | definite
     abrupt_known_safe = (base_known_safe - abrupt_entry.may_del) | abrupt_entry.definite
@@ -1178,7 +1182,9 @@ def _analyze_try_finally_clause(
         ctx.fn_globals,
     )
     has_abrupt_gap = bool(
-        (entry_def - abrupt_entry.definite) or (post_known_safe - abrupt_known_safe)
+        (entry_def - abrupt_entry.definite)
+        or (entry_must_del - ctx.must_killed)
+        or (post_known_safe - abrupt_known_safe)
     )
     need_abrupt_pass = has_abrupt_gap and (
         bool(f_raw_dels)
@@ -1197,14 +1203,17 @@ def _analyze_try_finally_clause(
                 safe_names=abrupt_known_safe,
             )
             if f_raw_dels:
-                live_in_del.update(abrupt_live - abrupt_entry.pre_try_def)
+                live_in_del.update(
+                    (abrupt_live - abrupt_entry.pre_try_def) - ctx.must_killed
+                )
                 may_del.update(abrupt_may)
             if f_term and has_unescaped_jump and not ctx.loop_control_terminates:
                 f_term = f_term and abrupt_res.terminated
         else:
             if f_raw_dels:
                 live_in_del.update(
-                    (f_raw_dels - abrupt_entry.definite) - abrupt_entry.pre_try_def
+                    ((f_raw_dels - abrupt_entry.definite) - abrupt_entry.pre_try_def)
+                    - ctx.must_killed
                 )
                 may_del.update(f_raw_dels)
             if f_term and has_unescaped_jump and not ctx.loop_control_terminates:
@@ -1767,7 +1776,7 @@ def _analyze_loop_stmt_assignment(
 
     iter_dels = (b_may - may_in) | body_jumps.may_deleted
     iter_bounds = target_filt | b_res.definite | b_res.conditional | body_jumps.may_bound
-    exh_def = d_in - iter_dels
+    exh_def = (d_in if b_res.terminated else d_in & b_res.definite) - iter_dels
     exh_state = _BranchFlowState(
         definite=exh_def,
         conditional=(d_in | c_in | iter_bounds) - exh_def,
@@ -1858,8 +1867,9 @@ def _analyze_simple_non_terminating_stmt(
                     if _can_bind_in_fn_scope(
                         leaf.id, ctx.active_nonlocals, ctx.fn_globals
                     ):
-                        if leaf.id not in definite:
+                        if leaf.id not in ctx.must_killed:
                             live_in_del.add(leaf.id)
+                        ctx.must_killed.add(leaf.id)
                         definite.discard(leaf.id)
                         conditional.discard(leaf.id)
                         may_del.add(leaf.id)
@@ -1893,6 +1903,7 @@ def _analyze_simple_non_terminating_stmt(
                     strict_names=ctx.strict_names,
                     extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
                     strict_with_suppression=ctx.strict_with_suppression,
+                    must_killed=ctx.must_killed,
                     _depth=ctx.depth + 1,
                 )
                 definite.clear()
@@ -2048,6 +2059,7 @@ def _analyze_block_assignment_impl(
     strict_names: bool = True,
     extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
     strict_with_suppression: bool = False,
+    must_killed: Optional[AbstractSet[str]] = None,
     _depth: int = 0,
 ) -> _BlockAssignmentResult:
     """Unified single-pass analyzer for definite/conditional bindings, deletions, termination, and provenance."""
@@ -2075,11 +2087,16 @@ def _analyze_block_assignment_impl(
             ever_bound=ever_bound,
         )
 
+    cur_must_killed: Set[str] = (
+        (set(must_killed) if must_killed is not None else set()) | set(definite) | set(must_del)
+    )
+
     def _bind_def_cond(d_raw: Iterable[str], c_raw: Iterable[str] = ()) -> None:
         d_filt = _filter_scope_names(d_raw, active_nonlocals, fn_globals)
         c_filt = _filter_scope_names(c_raw, active_nonlocals, fn_globals)
         if d_filt:
             definite.update(d_filt)
+            cur_must_killed.update(d_filt)
             conditional.difference_update(d_filt)
             may_del.difference_update(d_filt)
             must_del.difference_update(d_filt)
@@ -2111,6 +2128,7 @@ def _analyze_block_assignment_impl(
         extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
         strict_with_suppression=strict_with_suppression,
         depth=_depth,
+        must_killed=cur_must_killed,
     )
     has_prior_loop_jump = False
 
@@ -2189,6 +2207,7 @@ def _analyze_block_assignment_impl(
 
         cur_known_safe.difference_update(may_del)
         cur_known_safe.update(definite)
+        cur_must_killed.update(definite | must_del)
 
     return _BlockAssignmentResult(
         definite, conditional - definite, False, local_prov, mid_prov

@@ -3646,3 +3646,75 @@ def test_helper_insertion_snapping_host_guarded_import_typing_collision_and_kwon
         )
         == ""
     )
+
+
+def test_pruned_receiver_typing_collision_source_hoist_priority_class_unbinding_and_vararg_methods() -> None:
+    """Verifies pruned-receiver typing collision alignment, source hoist priority, class del/except unbinding, and vararg methods."""
+    from pydoppelgangerhunt.fixer._patch_delegation import _FilePatchPlan  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer._patch_imports import (  # pylint: disable=import-outside-toplevel
+        _collect_host_missing_imports,
+        _extract_helper_symbols,
+    )
+    from pydoppelgangerhunt.fixer.scope import (  # pylint: disable=import-outside-toplevel
+        analyze_unit_variable_scope,
+        inspect_single_unit_scope,
+    )
+
+    # 1. Pruned unshared receiver aligns remaining slots so collision is detected without false-positiving on user Any
+    src_collide = (
+        "class Any:\n    pass\n\n"
+        "def m1(a: int) -> int:\n    return a + 1\n\n"
+        "class C:\n    def m2(self: Any, b: str) -> int:\n        return b + 1\n"
+    )
+    u_c1 = {"file": "a.py", "name": "m1", "kind": "function", "start": 4, "end": 5, "source_text": src_collide}
+    u_c2 = {"file": "a.py", "name": "C.m2", "kind": "method", "start": 8, "end": 9, "source_text": src_collide, "receiver_param": "self", "receiver_kind": "instance"}
+    s_c1, s_c2 = inspect_single_unit_scope(u_c1), inspect_single_unit_scope(u_c2)
+    sc_c = analyze_unit_variable_scope(u_c1, u_c2, scope1=s_c1, scope2=s_c2)
+    h_c = synthesize_shared_helper_code(u_c1, u_c2, source_text1=src_collide, source_text2=src_collide, scope1=s_c1, scope2=s_c2, scope=sc_c)
+    with pytest.raises(ValueError, match="collides with non-typing"):
+        _collect_host_missing_imports(_FilePatchPlan(Path("a.py"), "a.py", src_collide), h_c, sc_c, source_texts=[(src_collide, "a", False)], extra_scopes=(s_c1, s_c2))
+
+    src_user_any = (
+        "class Any:\n    pass\n\n"
+        "def m1(a) -> int:\n    return a + 1\n\n"
+        "class C:\n    def m2(self, b: Any) -> int:\n        return b + 1\n"
+    )
+    u_u1 = {"file": "a.py", "name": "m1", "kind": "function", "start": 4, "end": 5, "source_text": src_user_any}
+    u_u2 = {"file": "a.py", "name": "C.m2", "kind": "method", "start": 8, "end": 9, "source_text": src_user_any, "receiver_param": "self", "receiver_kind": "instance"}
+    s_u1, s_u2 = inspect_single_unit_scope(u_u1), inspect_single_unit_scope(u_u2)
+    sc_u = analyze_unit_variable_scope(u_u1, u_u2, scope1=s_u1, scope2=s_u2)
+    h_u = synthesize_shared_helper_code(u_u1, u_u2, source_text1=src_user_any, source_text2=src_user_any, scope1=s_u1, scope2=s_u2, scope=sc_u)
+    assert _collect_host_missing_imports(_FilePatchPlan(Path("a.py"), "a.py", src_user_any), h_u, sc_u, source_texts=[(src_user_any, "a", False)], extra_scopes=(s_u1, s_u2)) == []
+
+    # 2. Source hoisting for collections.abc.Sequence suppresses duplicate from typing import Sequence across passes
+    src_a = "from collections.abc import Sequence\n\ndef f1(xs: Sequence[int]) -> int:\n    return len(xs)\n\ndef g1(xs: Sequence[str]) -> int:\n    return len(xs) + 1\n"
+    src_b = src_a.replace("f1", "f2").replace("g1", "g2")
+    u_s1 = {"file": "pkg/a.py", "name": "f1", "kind": "function", "start": 3, "end": 4, "source_text": src_a}
+    u_s2 = {"file": "pkg/b.py", "name": "f2", "kind": "function", "start": 3, "end": 4, "source_text": src_b}
+    ss1, ss2 = inspect_single_unit_scope(u_s1), inspect_single_unit_scope(u_s2)
+    sc_s = analyze_unit_variable_scope(u_s1, u_s2, scope1=ss1, scope2=ss2)
+    h_s = synthesize_shared_helper_code(u_s1, u_s2, source_text1=src_a, source_text2=src_b, scope1=ss1, scope2=ss2, scope=sc_s)
+    imps_s = _collect_host_missing_imports(
+        _FilePatchPlan(Path("pkg/_common.py"), "pkg/_common.py", "", is_new_file=True),
+        h_s, sc_s, source_texts=[(src_a, "pkg.a", False), (src_b, "pkg.b", False)],
+        host_mod="pkg._common", extra_scopes=(ss1, ss2),
+    )
+    assert imps_s == ["from collections.abc import Sequence"]
+
+    # 3. Class-body del and PEP 3110 except-as unbinding keep outer VAL in free symbols for cross-file hoisting
+    for helper_body in (
+        "def _shared_fn():\n    class C:\n        VAL = 1\n        del VAL\n        y = VAL\n    return C.y\n",
+        "def _shared_fn():\n    class C:\n        try:\n            pass\n        except Exception as VAL:\n            pass\n        y = VAL\n    return C.y\n",
+    ):
+        free_syms, _, _ = _extract_helper_symbols(ast.parse(helper_body))
+        assert "VAL" in free_syms
+
+    # 4. Vararg-only class methods do not synthesize a broken self parameter
+    vararg_src = "class C:\n    def m1(*args, **kw):\n        return len(args) + len(kw)\n\n    def m2(*args, **kw):\n        return len(args) + len(kw)\n"
+    h_vararg = synthesize_shared_helper_code(
+        {"file": "a.py", "name": "C.m1", "kind": "method", "start": 2, "end": 3, "source_text": vararg_src},
+        {"file": "a.py", "name": "C.m2", "kind": "method", "start": 5, "end": 6, "source_text": vararg_src},
+        source_text1=vararg_src,
+        source_text2=vararg_src,
+    )
+    assert h_vararg.startswith("def _shared_m1_m2(*args: Any, **kw: Any)")

@@ -5697,3 +5697,153 @@ def test_nullcontext_enter_result_starred_kwargs_and_walrus_order() -> None:
         fn_node.body, cs_pre, in_branch=False
     )
     assert "cm" in (cs_prov.suppressors | cs_prov.suspicious_aliases), cs_prov
+
+
+@pytest.mark.parametrize(
+    ("src", "expected_cls"),
+    [
+        pytest.param(
+            "class unittest:\n    class mock:\n        class patch:\n            pass\ndef f():\n    with unittest.mock.patch('x'):\n        pass\n",
+            "unknown",
+            id="class_shadows_dotted_stdlib_root_unittest",
+        ),
+        pytest.param(
+            "import unittest.mock\ndef unittest():\n    pass\ndef f():\n    with unittest.mock.patch('x'):\n        pass\n",
+            "unknown",
+            id="def_shadows_dotted_stdlib_root_unittest",
+        ),
+        pytest.param(
+            "import contextlib\ndef f():\n    cm = contextlib.nullcontext\n    class C:\n        def cm(self):\n            def inner():\n                nonlocal cm\n                cm = contextlib.suppress\n            inner()\n    C().cm()\n    with cm(ValueError):\n        pass\n",
+            "suppressing",
+            id="nonlocal_rebind_inside_same_named_method_is_suppressing",
+        ),
+        pytest.param(
+            "import contextlib\ndef f():\n    with contextlib.nullcontext(contextlib.suppress(ValueError)) as cm:\n        with cm:\n            pass\n",
+            "suppressing",
+            id="nullcontext_call_enter_result_suppresses",
+        ),
+        pytest.param(
+            "import contextlib\ndef f():\n    with contextlib.closing(thing=contextlib.suppress(ValueError)) as cm:\n        with cm:\n            pass\n",
+            "suppressing",
+            id="closing_kwarg_passthrough_propagates_suppressor",
+        ),
+        pytest.param(
+            "import unittest.mock\ndef f():\n    with unittest.mock.patch('x'):\n        pass\n",
+            "non_suppressing",
+            id="negative_control_unshadowed_unittest_mock_patch",
+        ),
+    ],
+)
+def test_dotted_stdlib_shadow_recursive_def_and_passthrough_with_classification(
+    src: str,
+    expected_cls: str,
+) -> None:
+    """Verifies dotted stdlib root shadowing, nonlocal same-named method rebinding, and passthrough cm classification."""
+    from pydoppelgangerhunt.fixer._df_module_seed import (  # pylint: disable=import-outside-toplevel
+        _seed_scope_suppress_aliases,
+    )
+    from pydoppelgangerhunt.fixer._df_provenance_walk import (  # pylint: disable=import-outside-toplevel
+        _classify_with_suppression,
+    )
+
+    tree = ast.parse(src)
+    fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "f")
+    with_nodes = [n for n in ast.walk(fn_node) if isinstance(n, ast.With)]
+    target_with = with_nodes[-1]
+    prov = _seed_scope_suppress_aliases(fn_node, tree, u_start=target_with.lineno)
+    cls = _classify_with_suppression(target_with, prov)
+    assert cls == expected_cls, (src, prov, cls)
+
+
+def test_branch_internal_mid_prov_walrus_merges_and_deep_comp_fallback() -> None:
+    """Verifies branch-internal mid_prov seeding, walrus pre/post merges in for/unpack/match, and deep comp fallback."""
+    from pydoppelgangerhunt.fixer._df_module_seed import (  # pylint: disable=import-outside-toplevel
+        _seed_scope_suppress_aliases,
+    )
+    from pydoppelgangerhunt.fixer._df_provenance_walk import (  # pylint: disable=import-outside-toplevel
+        _classify_with_suppression,
+        _split_with_body_by_mode,
+    )
+
+    # 1. Branch-internal mid_prov preserves suppressor visible inside branch even when branch terminates
+    branch_mid_src = (
+        "import contextlib\n"
+        "def outer(cond):\n"
+        "    c = contextlib.nullcontext\n"
+        "    def f():\n"
+        "        with c(ValueError):\n"
+        "            x = int('bad')\n"
+        "        return 'suppressed'\n"
+        "    if cond:\n"
+        "        c = contextlib.suppress\n"
+        "        return f()\n"
+        "    return None\n"
+    )
+    b_tree = ast.parse(branch_mid_src)
+    inner_f = b_tree.body[1].body[1]  # type: ignore[attr-defined]
+    b_with = inner_f.body[0]
+    b_prov = _seed_scope_suppress_aliases(inner_f, b_tree, u_start=b_with.lineno)
+    assert _classify_with_suppression(b_with, b_prov) == "suppressing"
+
+    # 2. Walrus inside for-iterable, starred tuple unpack, and walrus-wrapped nullcontext merges pre-walrus suppressor
+    walrus_cases = [
+        (
+            "import contextlib\ndef f():\n    cm = contextlib.suppress\n"
+            "    for a in (cm, (cm := 1)):\n        with a(ValueError):\n            x = int('bad')\n",
+            lambda fn: fn.body[1].body[0],
+        ),
+        (
+            "import contextlib\ndef f():\n    cm = contextlib.suppress\n"
+            "    a, b, c = *(cm, (cm := contextlib.nullcontext)), 1\n"
+            "    with a(ValueError):\n        x = int('bad')\n",
+            lambda fn: fn.body[2],
+        ),
+        (
+            "import contextlib\ndef f():\n    c = contextlib.nullcontext\n"
+            "    a, b, d, e = (*[int(bool((c := contextlib.suppress))), c, (c := contextlib.nullcontext)], 1)\n"
+            "    with b(ValueError):\n        x = int('bad')\n",
+            lambda fn: fn.body[2],
+        ),
+        (
+            "import contextlib\ndef f():\n    s = contextlib.suppress\n"
+            "    with (nc := contextlib.nullcontext)(s) as a:\n"
+            "        with a(ValueError):\n            x = int('bad')\n",
+            lambda fn: fn.body[1].body[0],
+        ),
+    ]
+    if sys.version_info >= (3, 10):
+        walrus_cases.append(
+            (
+                "import contextlib\ndef f():\n    cm = contextlib.suppress\n"
+                "    match (cm, (cm := 1)):\n        case a, b:\n            with a(ValueError):\n                x = int('bad')\n",
+                lambda fn: fn.body[1].cases[0].body[0],
+            )
+        )
+    for w_src, get_with in walrus_cases:
+        w_tree = ast.parse(w_src)
+        fn_w = w_tree.body[1]
+        w_node = get_with(fn_w)
+        w_prov = _seed_scope_suppress_aliases(fn_w, w_tree, u_start=w_node.lineno)
+        pref, suff = _split_with_body_by_mode(w_node, w_prov, strict_with_suppression=False)
+        assert (len(pref), len(suff)) == (0, 1), (w_src, w_prov)
+
+    # 3. Deeply nested comprehensions (7 and 8 levels) hit fail-closed fallback rather than dropping suppressor
+    for deep_comp_src in (
+        "from contextlib import nullcontext, suppress\n"
+        "def f():\n"
+        "    cm = nullcontext\n"
+        "    _ = [[[[[[[(out := cm) for cm in [suppress]] for _ in [1]] for _ in [1]] for _ in [1]] for _ in [1]] for _ in [1]] for _ in [1]]\n"
+        "    with out(ValueError):\n"
+        "        x = int('bad')\n",
+        "from contextlib import suppress\n"
+        "def f():\n"
+        "    _ = [[[[[[[[(out := suppress) for _ in [1]] for _ in [1]] for _ in [1]] for _ in [1]] for _ in [1]] for _ in [1]] for _ in [1]] for _ in [1]]\n"
+        "    with out(ValueError):\n"
+        "        x = int('bad')\n",
+    ):
+        d_tree = ast.parse(deep_comp_src)
+        d_fn = d_tree.body[1]
+        d_with = d_fn.body[-1]  # type: ignore[attr-defined]
+        d_prov = _seed_scope_suppress_aliases(d_fn, d_tree, u_start=d_with.lineno)
+        d_pref, d_suff = _split_with_body_by_mode(d_with, d_prov, strict_with_suppression=False)
+        assert (len(d_pref), len(d_suff)) == (0, 1), deep_comp_src

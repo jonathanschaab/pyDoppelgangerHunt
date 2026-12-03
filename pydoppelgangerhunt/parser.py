@@ -782,9 +782,6 @@ class _ScopeHierarchyVisitor(ast.NodeVisitor):
         self._scope_comprehension(node)
 
 
-_ClosureScoper = _ScopeHierarchyVisitor
-
-
 class _DataTableVisitor(ast.NodeVisitor):
     """Harvests top-level module data tables (dict, list, set, tuple assignments)."""
 

@@ -5454,3 +5454,139 @@ def test_dynamic_builtin_shadow_and_class_body_branch_preservation() -> None:
     assert isinstance(cls_rebind_node, ast.ClassDef)
     eager_rebind, _, _ = _extract_class_body_split_free_reads(cls_rebind_node)
     assert "C" in eager_rebind
+
+
+@pytest.mark.parametrize(
+    ("src", "start_line", "end_line", "expected"),
+    [
+        pytest.param(
+            "def f():\n    global eval\n    x = 1\n    y = eval('x')\n    eval = lambda s: 0\n    return y\n",
+            3,
+            3,
+            {"x"},
+            id="global_decl_does_not_seed_dynamic_builtin_shadow",
+        ),
+        pytest.param(
+            "if False:\n    eval = lambda s: 0\nx = 1\ny = eval('x')\n",
+            3,
+            3,
+            {"x"},
+            id="module_dead_branch_does_not_shadow_eval",
+        ),
+        pytest.param(
+            "def f(eval=eval):\n    x = 1\n    return eval('x')\n",
+            2,
+            2,
+            {"x"},
+            id="default_param_alias_to_builtin_eval_preserves_dynamic_read",
+        ),
+        pytest.param(
+            "eval = lambda s: 0\nx = 1\nwith cm():\n    del eval\n    eval = lambda s: 0\nres = eval('x')\n",
+            2,
+            2,
+            {"x"},
+            id="with_body_del_restores_builtin_eval",
+        ),
+        pytest.param(
+            "eval = lambda s: 0\nx = 1\nfor target[eval('x')] in [1, 2]:\n    del eval\n",
+            2,
+            2,
+            {"x"},
+            id="for_target_sees_body_del_on_next_iteration",
+        ),
+        pytest.param(
+            "globals = lambda: {}\nhelper = lambda: globals()\nx = 1\ndel globals\nres = helper()\n",
+            3,
+            3,
+            {"x"},
+            id="module_lambda_dynamic_read_activated_after_del",
+        ),
+        pytest.param(
+            "globals = lambda: {}\ndef helper():\n    return globals()\nalias = helper\nx = 1\ndel globals\nres = alias()\n",
+            5,
+            5,
+            {"x"},
+            id="module_callable_alias_retains_dynamic_read_refs",
+        ),
+        pytest.param(
+            "globals = lambda: {}\ndef outer_h():\n    return inner_h()\ndef inner_h():\n    return globals()\nx = 1\ndel globals\nres = outer_h()\n",
+            6,
+            6,
+            {"x"},
+            id="forward_referenced_module_helper_activates_dynamic_read",
+        ),
+        pytest.param(
+            "eval = lambda s: 0\nx = 1\nres = eval('x')\n",
+            2,
+            2,
+            set(),
+            id="negative_control_unconditionally_shadowed_eval",
+        ),
+    ],
+)
+def test_downstream_dynamic_read_seeding_with_loop_del_and_module_callables(
+    src: str,
+    start_line: int,
+    end_line: int,
+    expected: set[str],
+) -> None:
+    """Verifies dynamic-read shadow seeding, with/for body dels, and module callable dynamic refs."""
+    reads = collect_downstream_read_names(
+        src, {"kind": "subroutine", "start": start_line, "end": end_line}, {"x"}
+    )
+    assert reads == expected
+
+
+def test_class_while_del_nested_class_init_and_decorated_scope_live_ins() -> None:
+    """Verifies class while-del reads, nested class instantiation eager reads, and decorated def/class live-ins."""
+    from pydoppelgangerhunt.fixer._df_hazards import (  # pylint: disable=import-outside-toplevel
+        _collect_scope_dynamic_read_aliases,
+    )
+    from pydoppelgangerhunt.fixer._df_visitors import (  # pylint: disable=import-outside-toplevel
+        _extract_class_body_split_free_reads,
+    )
+    from pydoppelgangerhunt.fixer.scope import inspect_single_unit_scope  # pylint: disable=import-outside-toplevel
+
+    # 1. Activated module helper ref surfaces in _collect_scope_dynamic_read_aliases after del globals
+    mod_act = ast.parse(
+        "globals = lambda: {}\ndef helper():\n    return globals()\nx = 1\ndel globals\nres = helper()\n"
+    )
+    assert "helper" in _collect_scope_dynamic_read_aliases(mod_act, is_module_scope=True)
+
+    # 2. Class while-loop body del exposes outer x to while test while keeping while-header walrus stores
+    cls_while = ast.parse("class C:\n    x = 1\n    while x:\n        del x\n").body[0]
+    assert isinstance(cls_while, ast.ClassDef)
+    eager_w, _, _ = _extract_class_body_split_free_reads(cls_while)
+    assert "x" in eager_w
+    cls_while_walrus = ast.parse("class C:\n    while (z := False):\n        pass\n    y = z\n").body[0]
+    assert isinstance(cls_while_walrus, ast.ClassDef)
+    eager_ww, _, _ = _extract_class_body_split_free_reads(cls_while_walrus)
+    assert "z" not in eager_ww
+
+    # 3. Nested ClassDef instantiation activates deferred body reads as eager outer reads
+    cls_nested = ast.parse(
+        "class Outer:\n    class Inner:\n        def __init__(self):\n            self.v = Outer\n    inst = Inner()\n"
+    ).body[0]
+    assert isinstance(cls_nested, ast.ClassDef)
+    eager_n, _, _ = _extract_class_body_split_free_reads(cls_nested)
+    assert "Outer" in eager_n
+
+    # 4. Decorated def/class captures prior binding of its own name before committing store
+    dec_fn_src = "def outer(call_now):\n    f = 1\n    @call_now\n    def f():\n        return f\n    return f\n"
+    sc_dec_fn = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "subroutine", "start": 3, "end": 5, "source_text": dec_fn_src}
+    )
+    assert "f" in sc_dec_fn["inputs"]
+
+    dec_cls_src = "def outer(init_cls):\n    C = 1\n    @init_cls\n    class C:\n        def m(self):\n            return C\n    return C\n"
+    sc_dec_cls = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "subroutine", "start": 3, "end": 6, "source_text": dec_cls_src}
+    )
+    assert "C" in sc_dec_cls["inputs"]
+
+    # Negative control: undecorated self-recursive def does not require prior binding as live-in
+    undec_src = "def outer():\n    f = 1\n    def f():\n        return f\n    return f\n"
+    sc_undec = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "subroutine", "start": 3, "end": 4, "source_text": undec_src}
+    )
+    assert "f" not in sc_undec["inputs"]

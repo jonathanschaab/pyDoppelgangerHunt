@@ -4413,3 +4413,163 @@ def test_comp_generator_helper_param_carrier_and_inline_lambda_target_expansion(
         }
     )
     assert sc_neg["is_control_flow_safe"] is True, sc_neg
+
+
+@pytest.mark.parametrize(
+    ("src", "start_line", "end_line", "expect_hazard"),
+    [
+        pytest.param(
+            "class C:\n    def id(self):\n        return id(self)\n",
+            2,
+            3,
+            True,
+            id="class_method_shadowing_builtin_flags_pep227_hazard",
+        ),
+        pytest.param(
+            "class C:\n    x = 1\n    def f(self):\n        return x\n",
+            2,
+            4,
+            True,
+            id="unit_local_class_binding_skips_nested_method_scope",
+        ),
+        pytest.param(
+            "def outer(items):\n    scale = 1\n    box = []\n    reg = lambda: box.append(lambda v: v + scale)\n    reg()\n    scale = 2\n    res = box[0](0)\n    return res\n",
+            6,
+            7,
+            True,
+            id="lambda_direct_target_container_mutation_tracks_cell_carrier",
+        ),
+        pytest.param(
+            "def outer():\n    scale = 1\n    box = []\n    (lambda: box.append(lambda v: v + scale))()\n    scale = 2\n    res = box[0](0)\n    return res\n",
+            5,
+            6,
+            True,
+            id="iife_lambda_direct_target_tracks_cell_carrier",
+        ),
+        pytest.param(
+            "def outer(dec):\n    scale = 1\n    box = []\n    @dec\n    def reg(cb):\n        box.append(cb)\n    reg(lambda v: v + scale)\n    scale = 2\n    res = box[0](0)\n    return res\n",
+            8,
+            9,
+            True,
+            id="decorated_def_param_edge_tracks_outer_carrier",
+        ),
+        pytest.param(
+            "def outer():\n    scale = 1\n    box = []\n    cb = lambda v: v + scale\n    _ = [box.append(lambda v: fn(v)) for fn in [cb]]\n    scale = 2\n    res = box[0](0)\n    return res\n",
+            6,
+            7,
+            True,
+            id="comprehension_nested_closure_over_iter_var_propagates_to_carrier",
+        ),
+        pytest.param(
+            "def outer():\n    scale = 1\n    box = []\n    alias = box\n    _ = [alias.append(fn) for fn in [lambda v: v + scale]]\n    scale = 2\n    res = box[0](0)\n    return res\n",
+            6,
+            7,
+            True,
+            id="comprehension_alias_mutation_propagates_to_origin_carrier",
+        ),
+        pytest.param(
+            "def outer():\n    scale = 1\n    box = []\n    alias = box\n    _ = [alias.append(fn) for fn in [lambda v: v]]\n    scale = 2\n    res = box[0](0)\n    return res\n",
+            6,
+            7,
+            False,
+            id="negative_control_non_capturing_comp_lambda_is_safe",
+        ),
+    ],
+)
+def test_pep227_lambda_direct_targets_comp_aliases_and_pre_unpack_build_hazards(
+    src: str,
+    start_line: int,
+    end_line: int,
+    expect_hazard: bool,
+) -> None:
+    """Verifies PEP 227 class-body hazards and lambda/decorated/comprehension carrier edges."""
+    from pydoppelgangerhunt.fixer import (  # pylint: disable=import-outside-toplevel
+        clear_dataflow_cache,
+        inspect_single_unit_scope,
+    )
+
+    clear_dataflow_cache()
+    sc = inspect_single_unit_scope(
+        {
+            "file": "m.py",
+            "kind": "subroutine",
+            "start": start_line,
+            "end": end_line,
+            "source_text": src,
+            "closure_strictness": "strict",
+        }
+    )
+    has_cell_hazard = "severed_closure_cell" in sc["control_flow_hazards"]
+    assert has_cell_hazard is expect_hazard, sc
+
+
+def test_column_aware_enclosing_scope_pre_unpack_build_and_pep695_class_body_hazards() -> None:
+    """Verifies 2D column-checked enclosing scope resolution, pre-unpack BUILD_SET/MAP raises, and PEP 695 hazards."""
+    import sys  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer import (  # pylint: disable=import-outside-toplevel
+        clear_dataflow_cache,
+        inspect_single_unit_scope,
+    )
+    from pydoppelgangerhunt.fixer._df_closures import (  # pylint: disable=import-outside-toplevel
+        _collect_scope_closures,
+        _resolve_enclosing_scopes_by_coords,
+    )
+
+    # 1. Same-line sibling lambda does not drop enclosing ClassDef or misclassify shadowed sum(...)
+    same_line_src = (
+        "class C:\n"
+        "    sum = lambda g: list(g)\n"
+        "    f = lambda: 1; res = sum(x for x in items)\n"
+    )
+    tree = ast.parse(same_line_src)
+    detached_gen = next(
+        n for n in ast.walk(ast.parse(same_line_src)) if isinstance(n, ast.GeneratorExp)
+    )
+    encs = _resolve_enclosing_scopes_by_coords(detached_gen, tree, include_classes=True)
+    assert [type(n).__name__ for n in encs] == ["ClassDef", "Module"]
+    cls_node = tree.body[0]
+    assert isinstance(cls_node, ast.ClassDef)
+    closures = _collect_scope_closures(cls_node)
+    assert any("items" in names for _, names in closures)
+
+    # 2. Pre-unpack BUILD_MAP/BUILD_SET with non-constant key/element may raise before evaluating **b/*b
+    for expr_src, expect_haz in (("{a: 1, **b}", True), ("{a, *b}", True), ("{1: 2, **b}", False)):
+        expr_fn = f"def outer(flag):\n    a = []\n    if flag:\n        b = {{}}\n    return {expr_src}\n"
+        expr_tree = ast.parse(expr_fn)
+        ret_node = expr_tree.body[0].body[2]  # type: ignore[attr-defined]
+        val_node = ret_node.value
+        clear_dataflow_cache()
+        sc_expr = inspect_single_unit_scope(
+            {
+                "file": "expr.py",
+                "kind": "complex_expr",
+                "start": val_node.lineno,
+                "end": val_node.end_lineno,
+                "start_col": val_node.col_offset,
+                "end_col": val_node.end_col_offset,
+                "source_text": expr_fn,
+                "source_code": expr_src,
+            },
+            tree=expr_tree,
+            allow_disk_read=False,
+        )
+        assert ("severed_closure_cell" in sc_expr["control_flow_hazards"]) is expect_haz, (expr_src, sc_expr)
+
+    # 3. PEP 695 class-body type_param and TypeAlias own-name skipping hazards on Python 3.12+
+    if sys.version_info >= (3, 12):
+        for tp_src, end_ln in (
+            ("class C:\n    T = int\n    def f[U: (lambda: T)](x: U):\n        return x\n", 4),
+            ("class C:\n    type Node = list[Node]\n", 2),
+        ):
+            clear_dataflow_cache()
+            sc_tp = inspect_single_unit_scope(
+                {
+                    "file": "tp.py",
+                    "kind": "subroutine",
+                    "start": 2,
+                    "end": end_ln,
+                    "source_text": tp_src,
+                    "closure_strictness": "strict",
+                }
+            )
+            assert "severed_closure_cell" in sc_tp["control_flow_hazards"], tp_src

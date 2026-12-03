@@ -758,6 +758,16 @@ class _HelperSymbolVisitor(ast.NodeVisitor):
     def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
         self.visit_With(node)
 
+    def _discard_class_local(self, name: str) -> None:
+        if self._scope_stack:
+            frame = self._scope_stack[-1]
+            if (
+                frame.is_class
+                and name not in frame.globals
+                and name not in frame.nonlocals
+            ):
+                frame.locals.discard(name)
+
     def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
         if node.type is not None:
             self.visit(node.type)
@@ -765,6 +775,8 @@ class _HelperSymbolVisitor(ast.NodeVisitor):
             self._bind_names({node.name})
         for s in node.body:
             self.visit(s)
+        if isinstance(node.name, str):
+            self._discard_class_local(node.name)
 
     def _visit_pattern_binding(self, node: ast.AST) -> None:
         self.generic_visit(node)
@@ -868,8 +880,11 @@ class _HelperSymbolVisitor(ast.NodeVisitor):
             self._check_load_name(name)
 
     def visit_Name(self, node: ast.Name) -> None:
-        if isinstance(node.ctx, (ast.Load, ast.Del)):
+        if isinstance(node.ctx, ast.Load):
             self._check_load_name(node.id)
+        elif isinstance(node.ctx, ast.Del):
+            self._check_load_name(node.id)
+            self._discard_class_local(node.id)
 
 
 def _run_helper_symbol_visitor(
@@ -1118,6 +1133,7 @@ def _resolve_agreed_symbol_binding(
     host_imported: Set[str],
     host_defs: Optional[Set[str]],
     host_mod: Optional[str],
+    allow_unresolved_typing: bool = False,
 ) -> Tuple[Optional[str], Optional[Set[str]]]:
     """Validates cross-unit binding agreement for loaded_name and returns (agreed_stmt, host_defs)."""
     has_wildcard = any(b[0] == "wildcard" for b in unit_bindings)
@@ -1140,7 +1156,12 @@ def _resolve_agreed_symbol_binding(
             f"conflicting local definition '{loaded_name}' across clone sources"
         )
     has_unresolved = any(b[0] == "unresolved" for b in unit_bindings)
-    if has_import and (has_builtin or has_unresolved):
+    unresolved_allowed = allow_unresolved_typing and all(
+        _is_typing_module_import(b[1], loaded_name)
+        for b in unit_bindings
+        if b[0] == "import" and b[1] is not None
+    )
+    if has_import and (has_builtin or (has_unresolved and not unresolved_allowed)):
         raise ValueError(
             f"conflicting imported symbol '{loaded_name}' across clone sources"
         )
@@ -1471,6 +1492,7 @@ def _find_synthesized_typing_collision(
             *((a, "kwonly") for a in fn.args.kwonlyargs),
             *(([(fn.args.kwarg, "kwarg")]) if fn.args.kwarg else []),
         ]
+        helper_arg_names = {a.arg for a, _ in all_args}
         num_helper_args = len(all_args)
         for idx, (arg, h_kind) in enumerate(all_args):
             if arg.annotation is None:
@@ -1479,8 +1501,11 @@ def _find_synthesized_typing_collision(
             slot_subs: Dict[str, Set[str]] = {}
             for sc_by_name, sc_ordered, sc_inputs in parsed_scopes:
                 matched: Optional[Tuple[Set[str], Dict[str, Set[str]], str]] = None
-                if sc_inputs and num_helper_args - len(sc_inputs) in (0, 1):
-                    offset = num_helper_args - len(sc_inputs)
+                offset = num_helper_args - len(sc_inputs)
+                if sc_inputs and (
+                    offset in (0, 1)
+                    or (offset == -1 and sc_inputs[0] not in helper_arg_names)
+                ):
                     inp_idx = idx - offset
                     if positional_input_map:
                         if 0 <= inp_idx < len(sc_inputs):
@@ -1495,7 +1520,7 @@ def _find_synthesized_typing_collision(
                             matched = cand
                 elif arg.arg in sc_by_name:
                     matched = sc_by_name[arg.arg]
-                elif idx < len(sc_ordered) and sc_ordered[idx][2] == h_kind:
+                elif not sc_inputs and idx < len(sc_ordered) and sc_ordered[idx][2] == h_kind:
                     matched = sc_ordered[idx]
                 if matched is not None:
                     _merge_slot_typing_info(
@@ -1604,15 +1629,14 @@ def _collect_host_missing_imports(
         raise ValueError(
             f"synthesized typing symbol '{colliding_sym}' collides with non-typing definition '{colliding_sym}'"
         )
-    missing_typing = [
-        s
-        for s in needed_typing
-        if s not in host_imported and s not in non_typing_symbols
-    ]
-    if missing_typing:
-        missing.append(f"from typing import {', '.join(sorted(missing_typing))}")
-
     if helper_tree is None or not source_texts:
+        missing_typing = [
+            s
+            for s in needed_typing
+            if s not in host_imported and s not in non_typing_symbols
+        ]
+        if missing_typing:
+            missing.append(f"from typing import {', '.join(sorted(missing_typing))}")
         return missing
 
     sym_visitor = _run_helper_symbol_visitor(helper_tree)
@@ -1640,6 +1664,7 @@ def _collect_host_missing_imports(
         source_bound_names.update(s_defs)
 
     class_scoped_ignored = class_tp_defs | (class_header_defs & header_only_free_names)
+    synthesized_typing_set = (_SYNTHESIZED_TYPING_SYMBOLS & set(needed_typing)) - non_typing_symbols
     ignored_names = (
         (_BUILTIN_NAMES - source_bound_names)
         | (module_defined_in_helper - free_names)
@@ -1671,6 +1696,7 @@ def _collect_host_missing_imports(
             host_imported=host_imported,
             host_defs=host_defs,
             host_mod=host_mod,
+            allow_unresolved_typing=loaded_name in synthesized_typing_set,
         )
         if agreed_stmt is not None:
             symbol_to_stmt[loaded_name] = agreed_stmt
@@ -1687,6 +1713,7 @@ def _collect_host_missing_imports(
             ):
                 source_hoisted_symbols.add(loaded_name)
 
+    hoisted_missing: List[str] = []
     _reconcile_symbol_imports_with_host(
         symbol_to_stmt,
         source_hoisted_symbols,
@@ -1696,6 +1723,16 @@ def _collect_host_missing_imports(
         is_host_pkg=is_host_pkg,
         host_imported=host_imported,
         host_defs=host_defs,
-        missing=missing,
+        missing=hoisted_missing,
     )
+    missing_typing = [
+        s
+        for s in needed_typing
+        if s not in host_imported
+        and s not in non_typing_symbols
+        and s not in source_hoisted_symbols
+    ]
+    if missing_typing:
+        missing.append(f"from typing import {', '.join(sorted(missing_typing))}")
+    missing.extend(hoisted_missing)
     return missing

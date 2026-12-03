@@ -2124,11 +2124,19 @@ def _extract_fn_outer_carrier_info_uncached(
                 if sub_reads or sub_muts:
                     if binds_nonlocal_def:
                         targets.add(sub.name)
+                        if sub_local_reads:
+                            outer_candidates.append(
+                                (sub.name, True, set(sub_local_reads), set())
+                            )
                     for d_name in dec_targets:
                         if d_name in cur_fn_g or d_name in cur_cls_g:
                             continue
                         if d_name not in cur_locals or d_name in cur_nl:
                             targets.add(d_name)
+                            if sub_local_reads:
+                                outer_candidates.append(
+                                    (d_name, False, set(sub_local_reads), set())
+                                )
                         else:
                             local_edges.append((d_name, {sub.name}))
             sub_direct_nl = _extract_direct_nonlocals(sub)

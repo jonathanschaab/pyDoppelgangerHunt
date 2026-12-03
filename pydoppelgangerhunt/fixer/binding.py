@@ -512,7 +512,13 @@ def _populate_unit_receiver_metadata(
         else:
             unit["receiver_kind"] = None
     if "receiver_param" not in unit or (is_expr_unit and unit.get("receiver_param") is None):
-        if is_method and unit.get("receiver_kind") in ("instance", "class"):
+        if is_method and unit.get("receiver_kind") in (
+            "instance",
+            "class",
+            "method",
+            "self",
+            "cls",
+        ):
             unit["receiver_param"] = fn_meta.get("receiver_param") if fn_meta else None
         else:
             unit["receiver_param"] = None

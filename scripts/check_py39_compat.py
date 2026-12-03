@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import io
 from pathlib import Path
+import re
 import sys
 import tokenize
 from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
@@ -490,6 +491,9 @@ def _find_py312_pep701_fstring_errors(text: str, rel_path: str) -> List[str]:
     errors: List[str] = []
     f_stack: List[Tuple[str, int]] = []
     reported_lines: Set[Tuple[int, str]] = set()
+    prev_had_active_expr = False
+    prev_end_line: Optional[int] = None
+    prev_tok_type: Optional[int] = None
 
     def _add_err(line_no: int, kind: str, msg: str) -> None:
         key = (line_no, kind)
@@ -503,6 +507,18 @@ def _find_py312_pep701_fstring_errors(text: str, rel_path: str) -> List[str]:
             tok_type = tok.type
             tok_str = tok.string
             line_no = tok.start[0]
+            if (
+                prev_had_active_expr
+                and prev_end_line is not None
+                and line_no > prev_end_line
+                and prev_tok_type not in (tokenize.NL, fmiddle_tok)
+                and tok_type not in (tokenize.ENDMARKER, tokenize.NEWLINE)
+            ):
+                _add_err(
+                    prev_end_line,
+                    "backslash",
+                    "PEP 701 backslash inside f-string '{...}' expression requires Python 3.12+",
+                )
             if tok_type == fstart_tok:
                 delim = _extract_string_quote_delim(tok_str)
                 active_outer_qs = [q for q, depth in f_stack if depth > 0]
@@ -524,37 +540,44 @@ def _find_py312_pep701_fstring_errors(text: str, rel_path: str) -> List[str]:
                     outer_q, depth = f_stack[-1]
                     f_stack[-1] = (outer_q, max(0, depth - 1))
                 else:
-                    active_outer_qs = [q for q, depth in f_stack if depth > 0]
-                    if not active_outer_qs:
-                        continue
-                    if tok_type in (tokenize.STRING, fmiddle_tok) and any(
-                        oq in tok_str for oq in active_outer_qs
-                    ):
-                        _add_err(
-                            line_no,
-                            "quote",
-                            "PEP 701 f-string quote reuse inside '{...}' requires Python 3.12+",
-                        )
-                    if "\\" in tok_str:
-                        _add_err(
-                            line_no,
-                            "backslash",
-                            "PEP 701 backslash inside f-string '{...}' expression requires Python 3.12+",
-                        )
-                    elif tok_type == tokenize.COMMENT:
-                        _add_err(
-                            line_no,
-                            "comment",
-                            "PEP 701 comment inside f-string '{...}' expression requires Python 3.12+",
-                        )
-                    if (
-                        tok_type == tokenize.NL or "\n" in tok_str or "\r" in tok_str
-                    ) and any(len(oq) == 1 for oq in active_outer_qs):
-                        _add_err(
-                            line_no,
-                            "newline",
-                            "PEP 701 multiline expression inside single-quoted f-string requires Python 3.12+",
-                        )
+                    frames_to_check = (
+                        f_stack[:-1] if tok_type == fmiddle_tok else f_stack
+                    )
+                    active_outer_qs = [q for q, depth in frames_to_check if depth > 0]
+                    if active_outer_qs:
+                        if tok_type in (tokenize.STRING, fmiddle_tok) and any(
+                            oq in tok_str for oq in active_outer_qs
+                        ):
+                            _add_err(
+                                line_no,
+                                "quote",
+                                "PEP 701 f-string quote reuse inside '{...}' requires Python 3.12+",
+                            )
+                        if "\\" in tok_str:
+                            _add_err(
+                                line_no,
+                                "backslash",
+                                "PEP 701 backslash inside f-string '{...}' expression requires Python 3.12+",
+                            )
+                        elif tok_type == tokenize.COMMENT:
+                            _add_err(
+                                line_no,
+                                "comment",
+                                "PEP 701 comment inside f-string '{...}' expression requires Python 3.12+",
+                            )
+                        if (
+                            tok_type == tokenize.NL
+                            or "\n" in tok_str
+                            or "\r" in tok_str
+                        ) and any(len(oq) == 1 for oq in active_outer_qs):
+                            _add_err(
+                                line_no,
+                                "newline",
+                                "PEP 701 multiline expression inside single-quoted f-string requires Python 3.12+",
+                            )
+            prev_had_active_expr = any(depth > 0 for _, depth in f_stack)
+            prev_end_line = tok.end[0]
+            prev_tok_type = tok_type
     except (tokenize.TokenError, IndentationError):
         return errors
     return errors
@@ -641,7 +664,11 @@ def _find_py311_starred_subscript_errors(
         ):
             if text:
                 if line_bytes is None:
-                    line_bytes = [ln.encode("utf-8") for ln in text.splitlines(keepends=True)]
+                    line_bytes = [
+                        m.group(0).encode("utf-8")
+                        for m in re.finditer(r"[^\r\n]*(?:\r\n|\r|\n|$)", text)
+                        if m.group(0)
+                    ]
                 has_starred = _is_unparenthesized_starred_tuple_slice(slc, line_bytes)
             else:
                 has_starred = True
@@ -1026,9 +1053,8 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
         in_eval_scope = bool(
             self._scope_kinds and self._scope_kinds[-1] in ("module", "class")
         )
-        evaluated_at_runtime = in_eval_scope and bool(getattr(node, "simple", 1))
         self._visit_annotation(
-            node.annotation, evaluated_at_runtime=evaluated_at_runtime
+            node.annotation, evaluated_at_runtime=in_eval_scope
         )
         if node.value is not None:
             self.visit(node.value)

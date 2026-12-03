@@ -440,12 +440,13 @@ strict fail-closed safety invariants:
   reads within the local module file. Because `yield` at module level is a Python `SyntaxError`,
   generator return propagation applies strictly to functions and methods. For non-generator
   module-level units, variables defined within the unit are module-level globals; ensure
-  module-level refactorings do not alter globals exported as public module API. When a subroutine
-  inside an enclosing function reads a variable declared `global` in that enclosing scope, calls to
-  arbitrary functions, context-manager blocks (`with` / `async with`), import statements
-  (`import` / `from ... import`), coroutine/generator
-  suspension points (`await`, `yield`, `yield from`, `async for`), attribute/subscript
-  assignments (`obj.attr = ...`, `obj[k] = ...`), non-static class-body attributes (`class C: attr = descriptor`,
+  module-level refactorings do not alter globals exported as public module API. When a unit
+  (subroutine, closure, comprehension, or complex expression) inside an enclosing function reads
+  a variable declared `global` in that enclosing scope, calls to arbitrary functions,
+  context-manager blocks (`with` / `async with`), import statements (`import` / `from ... import`),
+  coroutine/generator suspension points (`await`, `yield`, `yield from`, `async for`, and
+  `async` comprehensions), attribute/subscript assignments (`obj.attr = ...`, `obj[k] = ...`),
+  non-static class-body attributes (`class C: attr = descriptor`,
   which can invoke `__set_name__` during class creation), external or non-primitive/`@=` augmented assignments
   (`counter += 1`, `obj.attr += 1`, `obj[k] += 1`, `total @= x`), and deletions (`del`) are
   rejected in both `strict` and `pedantic` modes as a `global_escape` hazard because they could
@@ -463,13 +464,16 @@ strict fail-closed safety invariants:
   `issubclass`, `len`, `oct`, `range`) are permitted in `strict` mode under the heuristic assumption that user
   types do not mutate module-level globals inside `__len__`/`__bool__`/`__int__`/`__index__`/
   `__instancecheck__`/`__subclasscheck__`, and are rejected in `pedantic` mode.
-- **Dynamic Scope Reflection Limitations**: Downstream variable liveness analysis statically
-  identifies dynamic local and global reads via `locals()`, `vars()`, `eval()`, `exec()`, `dir()`,
-  and `globals()`. Dynamic reflection via runtime stack frame introspection (such as
-  `sys._getframe()` or `inspect.currentframe().f_locals`) is not tracked statically; functions
-  relying on frame-inspection reflection should be refactored manually or marked with
-  `# pragma: no-refactor` (which preserves clone detection and reporting visibility while
-  preventing automated patch synthesis and refactoring).
+- **Dynamic Scope Reflection & Opaque Callback Registry Limitations**: Downstream variable liveness
+  analysis statically identifies dynamic local and global reads via `locals()`, `vars()`,
+  `eval()`, `exec()`, `dir()`, and `globals()`. Dynamic reflection via runtime stack frame
+  introspection (such as `sys._getframe()` or `inspect.currentframe().f_locals`) is not tracked
+  statically. Likewise, anonymous closures passed directly into opaque external callback registries
+  without a local binding are not tracked across synchronous calls inside non-generator
+  subroutines. Functions relying on frame-inspection reflection or unregistered anonymous-closure
+  callbacks should be refactored manually or marked with `# pragma: no-refactor` (which preserves
+  clone detection and reporting visibility while preventing automated patch synthesis and
+  refactoring).
 - **Strict Coordinate Validation**: In patch generation (`--patch`), unit line coordinates must
   be strictly positive integers with `start <= end` (and `start_col < end_col` on the same line).
   Units with missing, zero, or inverted coordinates fail closed and are rejected rather than
@@ -584,11 +588,11 @@ All pull requests and releases are validated against 7 automated quality gates d
 
 | Gate | Target | Tool / Command | Invariant Threshold |
 | :--- | :--- | :--- | :--- |
-| **Gate 1** | Type Safety & Py3.9 Syntax | `mypy` + `scripts/check_py39_compat.py` | 0 mypy errors & Python 3.9 grammar compatibility across all source and test files |
+| **Gate 1** | Type Safety & Py3.9 Compat | `mypy` + `scripts/check_py39_compat.py` | 0 mypy errors & Python 3.9 syntax/runtime-API compatibility across all source, test, and script files |
 | **Gate 2** | Code Quality | `pylint` | Strict **10.00 / 10.00** rating |
-| **Gate 3** | Packaging Hygiene | `deptry` | 0 unused, missing, or transitive dependencies |
+| **Gate 3** | Packaging Hygiene | `deptry` (Python >= 3.10) | 0 unused, missing, or transitive dependencies |
 | **Gate 4** | AST Security | `bandit` | 0 security issues (`-ll`) |
-| **Gate 5** | Supply Chain | `pip-audit` | 0 known CVEs in virtual environment |
+| **Gate 5** | Supply Chain | `pip-audit` (Python >= 3.10) | 0 known CVEs in virtual environment |
 | **Gate 6** | Unit Tests & Coverage | `pytest` + `pytest-cov` | 100% passing, **$\ge 85.0\%$ branch coverage** |
 | **Gate 7** | Clone Barrier | `pydoppelgangerhunt` | 0 clones across Tier 1 ($\ge 70\%$, 8 lines) and Tier 2 ($\ge 80\%$, 6 lines) |
 
