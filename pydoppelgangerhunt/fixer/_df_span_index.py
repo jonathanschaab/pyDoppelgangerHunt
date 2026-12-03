@@ -25,6 +25,7 @@ from pydoppelgangerhunt._ast_compat import (
     is_match_case_node,
     is_type_alias_node,
 )
+from pydoppelgangerhunt.unit_boundary import resolve_unit_kind
 from pydoppelgangerhunt.fixer._df_cfg import (  # pylint: disable=unused-import,useless-import-alias
     _extract_import_bound_names,
     _extract_type_alias_or_pattern_name as _extract_type_alias_or_pattern_name,
@@ -760,7 +761,7 @@ def _resolve_unit_ast_end_col(
 
     inner_stmts.sort(key=lambda s: getattr(s, "col_offset", 0))
     start_col = _extract_unit_start_col(unit)
-    if unit.get("kind") in (
+    if resolve_unit_kind(unit) in (
         "comprehension",
         "complex_expr",
     ):

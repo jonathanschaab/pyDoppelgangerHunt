@@ -324,7 +324,7 @@ def _extract_module_import_statements(
                             stmts[name], stmt_str, name
                         )
                         if merged is not None:
-                            stmts[name] = merged
+                            stmts[name] = stmt_str
                             guarded_additive_names.add(name)
                             unconditional_names.add(name)
                             continue
@@ -1379,6 +1379,8 @@ def _find_synthesized_typing_collision(
     helper_tree: Optional[ast.AST],
     scopes: Sequence[Dict[str, Any]],
     non_typing_symbols: AbstractSet[str],
+    *,
+    positional_input_map: bool = False,
 ) -> Optional[str]:
     """Returns the first synthesized helper-signature typing symbol colliding with non_typing_symbols."""
     target_syms = _SYNTHESIZED_TYPING_SYMBOLS & non_typing_symbols
@@ -1392,29 +1394,52 @@ def _find_synthesized_typing_collision(
     if not helper_fns:
         return None
 
-    user_param_by_name: Dict[str, Tuple[Set[str], Dict[str, Set[str]]]] = {}
-    user_param_by_idx: Dict[int, Tuple[Set[str], Dict[str, Set[str]]]] = {}
+    kind_order = {"pos": 0, "vararg": 1, "kwonly": 2, "kwarg": 3}
+    parsed_scopes: List[
+        Tuple[
+            Dict[str, Tuple[Set[str], Dict[str, Set[str]], str]],
+            List[Tuple[Set[str], Dict[str, Set[str]], str]],
+            List[str],
+        ]
+    ] = []
     user_ret_names: Set[str] = set()
     user_ret_subs: Dict[str, Set[str]] = {}
     for sc in scopes:
+        sc_by_name: Dict[str, Tuple[Set[str], Dict[str, Set[str]], str]] = {}
+        sc_raw_entries: List[Tuple[int, int, Set[str], Dict[str, Set[str]], str]] = []
         for p_idx, param in enumerate(sc.get("param_details", ()) or ()):
             if not isinstance(param, dict):
                 continue
-            p_type = param.get("type")
-            if not isinstance(p_type, str) or not p_type.strip():
-                continue
-            parsed = safe_parse_ast(p_type.strip(), mode="eval")
-            if not isinstance(parsed, ast.Expression):
-                continue
-            p_names, p_subs = _collect_slot_typing_info(parsed.body)
-            clean_name = str(param.get("name") or "").lstrip("*")
-            if clean_name:
-                e_names, e_subs = user_param_by_name.setdefault(
-                    clean_name, (set(), {})
+            raw_name = str(param.get("name") or "")
+            clean_name = raw_name.lstrip("*")
+            p_kind = str(
+                param.get("kind")
+                or (
+                    "kwarg"
+                    if raw_name.startswith("**")
+                    else ("vararg" if raw_name.startswith("*") else "pos")
                 )
-                _merge_slot_typing_info(e_names, e_subs, p_names, p_subs)
-            i_names, i_subs = user_param_by_idx.setdefault(p_idx, (set(), {}))
-            _merge_slot_typing_info(i_names, i_subs, p_names, p_subs)
+            )
+            p_names: Set[str] = set()
+            p_subs: Dict[str, Set[str]] = {}
+            p_type = param.get("type")
+            if isinstance(p_type, str) and p_type.strip():
+                parsed = safe_parse_ast(p_type.strip(), mode="eval")
+                if isinstance(parsed, ast.Expression):
+                    p_names, p_subs = _collect_slot_typing_info(parsed.body)
+            if clean_name:
+                sc_by_name[clean_name] = (p_names, p_subs, p_kind)
+            sc_raw_entries.append(
+                (kind_order.get(p_kind, 0), p_idx, p_names, p_subs, p_kind)
+            )
+        sc_raw_entries.sort(key=lambda item: (item[0], item[1]))
+        sc_ordered = [(n, s, k) for _, _, n, s, k in sc_raw_entries]
+        sc_inputs = [
+            str(inp).lstrip("*")
+            for inp in (sc.get("inputs") or ())
+            if isinstance(inp, str)
+        ]
+        parsed_scopes.append((sc_by_name, sc_ordered, sc_inputs))
         ret_type = sc.get("return_type")
         if isinstance(ret_type, str) and ret_type.strip():
             parsed_r = safe_parse_ast(ret_type.strip(), mode="eval")
@@ -1439,23 +1464,44 @@ def _find_synthesized_typing_collision(
         return None
 
     for fn in helper_fns:
-        all_args = (
-            list(getattr(fn.args, "posonlyargs", ()))
-            + list(fn.args.args)
-            + list(fn.args.kwonlyargs)
-            + ([fn.args.vararg] if fn.args.vararg else [])
-            + ([fn.args.kwarg] if fn.args.kwarg else [])
-        )
-        for idx, arg in enumerate(all_args):
+        all_args: List[Tuple[ast.arg, str]] = [
+            *((a, "pos") for a in getattr(fn.args, "posonlyargs", ())),
+            *((a, "pos") for a in fn.args.args),
+            *(([(fn.args.vararg, "vararg")]) if fn.args.vararg else []),
+            *((a, "kwonly") for a in fn.args.kwonlyargs),
+            *(([(fn.args.kwarg, "kwarg")]) if fn.args.kwarg else []),
+        ]
+        num_helper_args = len(all_args)
+        for idx, (arg, h_kind) in enumerate(all_args):
             if arg.annotation is None:
                 continue
-            if arg.arg in user_param_by_name:
-                u_names, u_subs = user_param_by_name[arg.arg]
-            elif idx in user_param_by_idx:
-                u_names, u_subs = user_param_by_idx[idx]
-            else:
-                u_names, u_subs = set(), {}
-            coll = _slot_collision(arg.annotation, u_names, u_subs)
+            slot_names: Set[str] = set()
+            slot_subs: Dict[str, Set[str]] = {}
+            for sc_by_name, sc_ordered, sc_inputs in parsed_scopes:
+                matched: Optional[Tuple[Set[str], Dict[str, Set[str]], str]] = None
+                if sc_inputs and num_helper_args - len(sc_inputs) in (0, 1):
+                    offset = num_helper_args - len(sc_inputs)
+                    inp_idx = idx - offset
+                    if positional_input_map:
+                        if 0 <= inp_idx < len(sc_inputs):
+                            matched = sc_by_name.get(sc_inputs[inp_idx])
+                    elif arg.arg in sc_by_name:
+                        matched = sc_by_name[arg.arg]
+                    elif arg.arg in sc_inputs:
+                        matched = None
+                    elif 0 <= inp_idx < len(sc_inputs):
+                        cand = sc_by_name.get(sc_inputs[inp_idx])
+                        if cand is not None and cand[2] == h_kind:
+                            matched = cand
+                elif arg.arg in sc_by_name:
+                    matched = sc_by_name[arg.arg]
+                elif idx < len(sc_ordered) and sc_ordered[idx][2] == h_kind:
+                    matched = sc_ordered[idx]
+                if matched is not None:
+                    _merge_slot_typing_info(
+                        slot_names, slot_subs, matched[0], matched[1]
+                    )
+            coll = _slot_collision(arg.annotation, slot_names, slot_subs)
             if coll is not None:
                 return coll
         ret_coll = _slot_collision(fn.returns, user_ret_names, user_ret_subs)
@@ -1474,6 +1520,7 @@ def _collect_host_missing_imports(
     enclosing_class_defs: Optional[AbstractSet[str]] = None,
     enclosing_class_type_params: Optional[AbstractSet[str]] = None,
     extra_scopes: Sequence[Dict[str, Any]] = (),
+    positional_input_map: bool = False,
 ) -> List[str]:
     """Computes all required imports for a host plan receiving extracted helper_code.
 
@@ -1548,7 +1595,10 @@ def _collect_host_missing_imports(
     needed_typing = _extract_required_typing_imports(helper_code)
     all_user_scopes = [scope, *extra_scopes]
     colliding_sym = _find_synthesized_typing_collision(
-        helper_tree, all_user_scopes, non_typing_symbols
+        helper_tree,
+        all_user_scopes,
+        non_typing_symbols,
+        positional_input_map=positional_input_map,
     )
     if colliding_sym is not None:
         raise ValueError(

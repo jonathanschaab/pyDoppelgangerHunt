@@ -456,15 +456,37 @@ class _ClassScopeVisitor(_BaseScopeVisitor):
     def __init__(self) -> None:
         super().__init__()
         self.class_stores: Set[str] = set()
+        self._ever_class_stores: Set[str] = set()
         self.free_reads: Set[str] = set()
         self.nested_free_reads: Set[str] = set()
         self.eager_nested_free_reads: Set[str] = set()
         self.deferred_free_reads: Set[str] = set()
         self.nested_load_nodes: List[ast.Name] = []
+        self._deferred_by_binding: Dict[str, Set[str]] = {}
+        self._defer_value_target: Optional[str] = None
+        self._pending_deferred_reads: Optional[Set[str]] = None
+
+    def _promote_deferred_binding(self, name: str) -> None:
+        """Promotes deferred reads of a class-body callable/generator when loaded during class execution."""
+        pending = [name]
+        visited: Set[str] = set()
+        while pending:
+            curr = pending.pop()
+            if curr in visited:
+                continue
+            visited.add(curr)
+            reads = self._deferred_by_binding.get(curr)
+            if not reads:
+                continue
+            for r in reads:
+                self.eager_nested_free_reads.add(r)
+                if r in self._deferred_by_binding and r not in visited:
+                    pending.append(r)
 
     def _record_class_load(self, name: str, node: Optional[ast.Name] = None) -> None:
         if self._is_in_comp(name):
             return
+        self._promote_deferred_binding(name)
         if self._in_comp_body > 0:
             # Comprehensions in class bodies execute in their own nested scope and
             # do not resolve class attributes or class-body globals (PEP 227).
@@ -480,62 +502,103 @@ class _ClassScopeVisitor(_BaseScopeVisitor):
     def _record_class_store(self, name: str) -> None:
         if self._can_store_in_class_scope(name):
             self.class_stores.add(name)
+            self._ever_class_stores.add(name)
+
+    def _record_class_nested_body_reads(
+        self,
+        body_reads: Set[str],
+        body_nodes: List[ast.Name],
+        *,
+        is_deferred: bool,
+        bind_name: Optional[str] = None,
+    ) -> None:
+        filtered = {r for r in body_reads if not self._is_in_comp(r)}
+        self.nested_free_reads.update(filtered)
+        if is_deferred:
+            self.deferred_free_reads.update(filtered)
+            if bind_name is not None and filtered:
+                self._deferred_by_binding.setdefault(bind_name, set()).update(filtered)
+            elif self._pending_deferred_reads is not None:
+                self._pending_deferred_reads.update(filtered)
+        else:
+            self.eager_nested_free_reads.update(filtered)
+        self.nested_load_nodes.extend(
+            n for n in body_nodes if not self._is_in_comp(n.id)
+        )
 
     def _visit_class_nested_scope(
         self,
         node: Union[ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda],
     ) -> None:
-        hdr_reads, hdr_nodes = _extract_nested_scope_free_reads_with_nodes(
-            node, include_header=True, include_body=False
-        )
-        seen_hdr: Set[str] = set()
-        for n in hdr_nodes:
-            self._record_class_load(n.id, n)
-            seen_hdr.add(n.id)
-        for r in hdr_reads - seen_hdr:
-            self._record_class_load(r)
-        for walrus_name in self._collect_header_walrus_targets(node):
-            self._record_class_store(walrus_name)
-        if not isinstance(node, ast.Lambda):
-            self._record_class_store(node.name)
-        if isinstance(node, ast.ClassDef):
-            eager_b, deferred_b, body_nodes = _extract_class_body_split_free_reads(node)
-            for r in eager_b:
-                if not self._is_in_comp(r):
-                    self.nested_free_reads.add(r)
-                    self.eager_nested_free_reads.add(r)
-            for r in deferred_b:
-                if not self._is_in_comp(r):
-                    self.nested_free_reads.add(r)
-                    self.deferred_free_reads.add(r)
-            self.nested_load_nodes.extend(
-                n for n in body_nodes if not self._is_in_comp(n.id)
+        defer_target = self._defer_value_target if isinstance(node, ast.Lambda) else None
+        prev_defer = self._defer_value_target
+        self._defer_value_target = None
+        try:
+            hdr_reads, hdr_nodes = _extract_nested_scope_free_reads_with_nodes(
+                node, include_header=True, include_body=False
             )
-            return
-        body_reads, body_nodes = _extract_nested_scope_free_reads_with_nodes(
-            node, include_header=False, include_body=True
-        )
-        for r in body_reads:
-            if not self._is_in_comp(r):
-                self.nested_free_reads.add(r)
-                self.deferred_free_reads.add(r)
-        self.nested_load_nodes.extend(
-            n for n in body_nodes if not self._is_in_comp(n.id)
-        )
+            seen_hdr: Set[str] = set()
+            for n in hdr_nodes:
+                self._record_class_load(n.id, n)
+                seen_hdr.add(n.id)
+            for r in hdr_reads - seen_hdr:
+                self._record_class_load(r)
+            for walrus_name in self._collect_header_walrus_targets(node):
+                self._record_class_store(walrus_name)
+            if not isinstance(node, ast.Lambda):
+                self._record_class_store(node.name)
+            if isinstance(node, ast.ClassDef):
+                eager_b, deferred_b, body_nodes = _extract_class_body_split_free_reads(node)
+                for r in eager_b:
+                    if not self._is_in_comp(r):
+                        self.nested_free_reads.add(r)
+                        self.eager_nested_free_reads.add(r)
+                for r in deferred_b:
+                    if not self._is_in_comp(r):
+                        self.nested_free_reads.add(r)
+                        self.deferred_free_reads.add(r)
+                self.nested_load_nodes.extend(
+                    n for n in body_nodes if not self._is_in_comp(n.id)
+                )
+                return
+            body_reads, body_nodes = _extract_nested_scope_free_reads_with_nodes(
+                node, include_header=False, include_body=True
+            )
+            if isinstance(node, ast.Lambda):
+                self._record_class_nested_body_reads(
+                    body_reads, body_nodes, is_deferred=defer_target is not None
+                )
+            else:
+                is_plain_method = all(
+                    isinstance(dec, ast.Name)
+                    and dec.id in ("staticmethod", "classmethod", "property")
+                    and dec.id not in (self._ever_class_stores | self.globals | self.nonlocals)
+                    for dec in node.decorator_list
+                )
+                self._record_class_nested_body_reads(
+                    body_reads,
+                    body_nodes,
+                    is_deferred=is_plain_method,
+                    bind_name=node.name if is_plain_method else None,
+                )
+        finally:
+            self._defer_value_target = prev_defer
 
     def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
-        if node.generators:
-            self.visit(node.generators[0].iter)
-        body_reads, body_nodes = _extract_nested_scope_free_reads_with_nodes(
-            node, include_header=False, include_body=True
-        )
-        for r in body_reads:
-            if not self._is_in_comp(r):
-                self.nested_free_reads.add(r)
-                self.deferred_free_reads.add(r)
-        self.nested_load_nodes.extend(
-            n for n in body_nodes if not self._is_in_comp(n.id)
-        )
+        defer_target = self._defer_value_target
+        prev_defer = self._defer_value_target
+        self._defer_value_target = None
+        try:
+            if node.generators:
+                self.visit(node.generators[0].iter)
+            body_reads, body_nodes = _extract_nested_scope_free_reads_with_nodes(
+                node, include_header=False, include_body=True
+            )
+            self._record_class_nested_body_reads(
+                body_reads, body_nodes, is_deferred=defer_target is not None
+            )
+        finally:
+            self._defer_value_target = prev_defer
 
     def visit_FunctionDef(
         self, node: Union[ast.FunctionDef, ast.AsyncFunctionDef]
@@ -570,10 +633,36 @@ class _ClassScopeVisitor(_BaseScopeVisitor):
                 else:
                     self.visit(leaf)
 
-    def visit_Assign(self, node: ast.Assign) -> None:
-        self.visit(node.value)
-        for t in node.targets:
+    def _visit_class_assigned_value(
+        self, value: ast.AST, targets: Sequence[ast.AST]
+    ) -> None:
+        defer_name = (
+            targets[0].id
+            if (
+                self._in_comp_body == 0
+                and len(targets) == 1
+                and isinstance(targets[0], ast.Name)
+                and isinstance(value, (ast.Lambda, ast.GeneratorExp))
+            )
+            else None
+        )
+        pending_reads: Optional[Set[str]] = set() if defer_name is not None else None
+        prev_defer = self._defer_value_target
+        prev_pending = self._pending_deferred_reads
+        self._defer_value_target = defer_name
+        self._pending_deferred_reads = pending_reads
+        try:
+            self.visit(value)
+        finally:
+            self._defer_value_target = prev_defer
+            self._pending_deferred_reads = prev_pending
+        for t in targets:
             self.visit(t)
+        if defer_name is not None and pending_reads:
+            self._deferred_by_binding.setdefault(defer_name, set()).update(pending_reads)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        self._visit_class_assigned_value(node.value, node.targets)
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
         if isinstance(node.target, ast.Name):
@@ -589,8 +678,7 @@ class _ClassScopeVisitor(_BaseScopeVisitor):
         self.visit(node.annotation)
         self.class_stores = before_ann
         if node.value is not None:
-            self.visit(node.value)
-            self.visit(node.target)
+            self._visit_class_assigned_value(node.value, (node.target,))
         elif not isinstance(node.target, ast.Name):
             before_t = set(self.class_stores)
             self.visit(node.target)
@@ -741,6 +829,7 @@ class _ClassScopeVisitor(_BaseScopeVisitor):
 
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
         self._visit_named_expr(node, self.class_stores, check_comp=True)
+        self._ever_class_stores.update(self.class_stores)
 
     def visit_Name(self, node: ast.Name) -> None:
         if isinstance(node.ctx, ast.Load):
@@ -750,14 +839,17 @@ class _ClassScopeVisitor(_BaseScopeVisitor):
 
     def visit_Import(self, node: ast.Import) -> None:
         self._record_import_names(node, self.class_stores)
+        self._ever_class_stores.update(self.class_stores)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         self._record_import_names(node, self.class_stores)
+        self._ever_class_stores.update(self.class_stores)
 
     def visit_TypeAlias(self, node: ast.AST) -> None:
         self._visit_type_alias_node(
             node, self.class_stores, self._record_class_load
         )
+        self._ever_class_stores.update(self.class_stores)
 
 
 def _collect_func_args(args: ast.arguments) -> List[ast.arg]:
@@ -882,11 +974,17 @@ class _OuterExprVisitor(_BaseScopeVisitor):
 
 def _extract_type_alias_free_reads_with_nodes(
     node: ast.AST,
+    *,
+    include_own_name: bool = False,
 ) -> Tuple[Set[str], List[ast.Name]]:
     """Extracts free variable references and their AST load nodes from a TypeAlias."""
     tp_names = set(_extract_type_param_names(node))
     alias_name_node = getattr(node, "name", None)
-    own_name = {alias_name_node.id} if isinstance(alias_name_node, ast.Name) else set()
+    own_name = (
+        {alias_name_node.id}
+        if (not include_own_name and isinstance(alias_name_node, ast.Name))
+        else set()
+    )
     sub_visitor = _OuterExprVisitor()
     for tp in getattr(node, "type_params", []):
         sub_visitor.visit(tp)
@@ -896,9 +994,15 @@ def _extract_type_alias_free_reads_with_nodes(
     return allowed, [n for n in sub_visitor.load_nodes if n.id in allowed]
 
 
-def _extract_type_alias_free_reads(node: ast.AST) -> Set[str]:
+def _extract_type_alias_free_reads(
+    node: ast.AST,
+    *,
+    include_own_name: bool = False,
+) -> Set[str]:
     """Extracts free variable references escaping a TypeAlias definition."""
-    return _extract_type_alias_free_reads_with_nodes(node)[0]
+    return _extract_type_alias_free_reads_with_nodes(
+        node, include_own_name=include_own_name
+    )[0]
 
 
 def _extract_class_body_split_free_reads(
@@ -1170,10 +1274,15 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
         self.has_dynamic_read: bool = False
         self.is_module_scope = is_module_scope
         self._dynamic_read_aliases: Set[str] = set()
+        self._module_fn_dyn_refs: Dict[str, Set[str]] = {}
 
     _DYNAMIC_READ_FUNCS = frozenset({"locals", "vars", "eval", "exec", "dir", "globals"})
     _MODULE_NESTED_DYNAMIC_FUNCS = frozenset({"globals", "eval", "exec", "vars"})
     _FRAME_INSPECT_ATTRS = frozenset({"_getframe", "currentframe"})
+
+    def _is_active_module_fn_dyn_ref(self, name: str) -> bool:
+        refs = self._module_fn_dyn_refs.get(name)
+        return bool(refs and (refs - self._shadowed_dynamic_builtins))
 
     def _is_unshadowed_dynamic_name(self, name: str) -> bool:
         return (
@@ -1200,6 +1309,7 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
             return (
                 self._is_unshadowed_dynamic_name(expr.id)
                 or expr.id in self._dynamic_read_aliases
+                or self._is_active_module_fn_dyn_ref(expr.id)
             )
         if isinstance(expr, ast.Attribute):
             if expr.attr in self._FRAME_INSPECT_ATTRS:
@@ -1239,38 +1349,44 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
         if self._expr_is_dynamic_read_ref(value):
             self._dynamic_read_aliases.update(_extract_assigned_names(target))
 
-    def _subtree_has_module_dynamic_read(self, node: ast.AST) -> bool:
-        """Detects globals()/eval()/exec()/vars() or frame inspection inside module-level nested scopes."""
+    def _extract_module_dynamic_refs(self, node: ast.AST) -> Tuple[Set[str], bool]:
+        """Returns (dynamic_builtin_names, has_unconditional_dynamic_read) inside a module-level nested scope."""
+        dyn_names: Set[str] = set()
+        has_uncond = False
         for sub in ast.walk(node):
             if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
-                if (
-                    sub.id in self._MODULE_NESTED_DYNAMIC_FUNCS
-                    and sub.id not in self._shadowed_dynamic_builtins
-                ):
-                    return True
+                if sub.id in self._MODULE_NESTED_DYNAMIC_FUNCS:
+                    dyn_names.add(sub.id)
                 if sub.id in self._dynamic_read_aliases:
-                    return True
+                    has_uncond = True
+                elif sub.id in self._module_fn_dyn_refs:
+                    dyn_names.update(self._module_fn_dyn_refs[sub.id])
             elif isinstance(sub, ast.Attribute):
                 if sub.attr in self._FRAME_INSPECT_ATTRS:
-                    return True
-                if (
+                    has_uncond = True
+                elif (
                     isinstance(sub.value, ast.Name)
                     and sub.value.id in ("builtins", "__builtins__")
                     and sub.attr in self._MODULE_NESTED_DYNAMIC_FUNCS
                 ):
-                    return True
+                    has_uncond = True
             elif isinstance(sub, ast.ImportFrom):
                 if any(a.name == "*" for a in sub.names):
-                    return True
-                if sub.module in ("builtins", "__builtins__") and any(
+                    has_uncond = True
+                elif sub.module in ("builtins", "__builtins__") and any(
                     a.name in self._MODULE_NESTED_DYNAMIC_FUNCS for a in sub.names
                 ):
-                    return True
-                if (sub.module == "sys" and any(a.name == "_getframe" for a in sub.names)) or (
+                    has_uncond = True
+                elif (sub.module == "sys" and any(a.name == "_getframe" for a in sub.names)) or (
                     sub.module == "inspect" and any(a.name == "currentframe" for a in sub.names)
                 ):
-                    return True
-        return False
+                    has_uncond = True
+        return dyn_names, has_uncond
+
+    def _subtree_has_module_dynamic_read(self, node: ast.AST) -> bool:
+        """Detects globals()/eval()/exec()/vars() or frame inspection inside module-level nested scopes."""
+        dyn_names, has_uncond = self._extract_module_dynamic_refs(node)
+        return has_uncond or bool(dyn_names - self._shadowed_dynamic_builtins)
 
     def visit(self, node: ast.AST) -> Any:
         if self.unit_entry_killed is None and self._is_node_inside_unit(node):
@@ -1457,9 +1573,16 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
                 )
                 for name in free_reads:
                     self._record_downstream_read(name)
-            if self.is_module_scope and self._subtree_has_module_dynamic_read(node):
-                self._mark_dynamic_read()
             name_attr = getattr(node, "name", None)
+            if self.is_module_scope:
+                dyn_names, has_uncond = self._extract_module_dynamic_refs(node)
+                if has_uncond or bool(dyn_names - self._shadowed_dynamic_builtins):
+                    self._mark_dynamic_read()
+                if isinstance(name_attr, str):
+                    if has_uncond or bool(dyn_names - self._shadowed_dynamic_builtins):
+                        self._dynamic_read_aliases.add(name_attr)
+                    if dyn_names:
+                        self._module_fn_dyn_refs.setdefault(name_attr, set()).update(dyn_names)
             if isinstance(name_attr, str) and self._nonclass_killed is None:
                 self.outer_bound.add(name_attr)
                 self._record_module_shadow_names((name_attr,))
@@ -1474,8 +1597,11 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
             name_attr = getattr(node, "name", None)
             if isinstance(name_attr, str):
                 self._record_module_shadow_names((name_attr,))
-                if self._subtree_has_module_dynamic_read(node):
+                dyn_names, has_uncond = self._extract_module_dynamic_refs(node)
+                if has_uncond or bool(dyn_names - self._shadowed_dynamic_builtins):
                     self._dynamic_read_aliases.add(name_attr)
+                if dyn_names:
+                    self._module_fn_dyn_refs.setdefault(name_attr, set()).update(dyn_names)
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
         self.visit_FunctionDef(node)
@@ -1553,6 +1679,7 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
             if (
                 self._is_unshadowed_dynamic_name(node.id)
                 or node.id in self._dynamic_read_aliases
+                or self._is_active_module_fn_dyn_ref(node.id)
             ):
                 self._mark_dynamic_read()
 
@@ -1616,6 +1743,15 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
             self._record_dynamic_alias_binding(node.target, node.value)
             self._record_module_shadow_names((node.target.id,))
 
+    def visit_BoolOp(self, node: ast.BoolOp) -> None:
+        self._visit_short_circuit_boolop(node, "_shadowed_dynamic_builtins")
+
+    def visit_IfExp(self, node: ast.IfExp) -> None:
+        self._visit_short_circuit_ifexp(node, "_shadowed_dynamic_builtins")
+
+    def visit_Compare(self, node: ast.Compare) -> None:
+        self._visit_short_circuit_compare(node, "_shadowed_dynamic_builtins")
+
     def visit_If(self, node: ast.If) -> None:
         self.visit(node.test)
         killed_before = set(self.killed)
@@ -1637,46 +1773,76 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
             self._shadowed_dynamic_builtins = shadow_then & shadow_else
         else:
             self.killed = killed_before
-            self._shadowed_dynamic_builtins = shadow_before
+            self._shadowed_dynamic_builtins = shadow_before & shadow_then
+
+    def _shallow_module_dels(self, nodes: Sequence[ast.AST]) -> Set[str]:
+        """Collects shallow deletions when tracking module-scope dynamic builtin shadows."""
+        if self.is_module_scope and self._nonclass_killed is None and nodes:
+            return _collect_class_body_shallow_deletions(nodes)
+        return set()
+
+    def _visit_loop_stmt(
+        self,
+        node: Union[ast.For, ast.AsyncFor, ast.While],
+        header_expr: ast.AST,
+        *,
+        loop_target: Optional[ast.AST] = None,
+    ) -> None:
+        if self.pass_mode is _VisitorPassMode.LOOP_CARRIED and self._loop_encloses_unit(node):
+            self.killed = set()
+        body_dels = self._shallow_module_dels(node.body)
+        if loop_target is None:
+            killed_before = set(self.killed)
+            if body_dels:
+                self._shadowed_dynamic_builtins.difference_update(body_dels)
+            self.visit(header_expr)
+            shadow_entry = set(self._shadowed_dynamic_builtins)
+        else:
+            self.visit(header_expr)
+            killed_before = set(self.killed)
+            shadow_entry = set(self._shadowed_dynamic_builtins)
+            self.visit(loop_target)
+            self._record_killed_targets([loop_target])
+        if body_dels:
+            self._shadowed_dynamic_builtins = shadow_entry - body_dels
+        for stmt in node.body:
+            self.visit(stmt)
+        shadow_body = set(self._shadowed_dynamic_builtins)
+        self.killed = set(killed_before)
+        self._shadowed_dynamic_builtins = (shadow_entry & shadow_body) - body_dels
+        for stmt in node.orelse:
+            self.visit(stmt)
+        self.killed = killed_before
+        self._shadowed_dynamic_builtins = (
+            (shadow_entry & shadow_body & self._shadowed_dynamic_builtins) - body_dels
+        )
 
     def visit_For(self, node: Union[ast.For, ast.AsyncFor]) -> None:
-        if self.pass_mode is _VisitorPassMode.LOOP_CARRIED and self._loop_encloses_unit(node):
-            self.killed = set()
-        self.visit(node.iter)
-        killed_before = set(self.killed)
-        self.visit(node.target)
-        self._record_killed_targets([node.target])
-        for stmt in node.body:
-            self.visit(stmt)
-        self.killed = set(killed_before)
-        for stmt in node.orelse:
-            self.visit(stmt)
-        self.killed = killed_before
+        self._visit_loop_stmt(node, node.iter, loop_target=node.target)
 
     def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
-        self.visit_For(node)
+        self._visit_loop_stmt(node, node.iter, loop_target=node.target)
 
     def visit_While(self, node: ast.While) -> None:
-        if self.pass_mode is _VisitorPassMode.LOOP_CARRIED and self._loop_encloses_unit(node):
-            self.killed = set()
-        killed_before = set(self.killed)
-        self.visit(node.test)
-        for stmt in node.body:
-            self.visit(stmt)
-        self.killed = set(killed_before)
-        for stmt in node.orelse:
-            self.visit(stmt)
-        self.killed = killed_before
+        self._visit_loop_stmt(node, node.test)
 
-    def visit_Try(self, node: Union[ast.Try, ast.AST]) -> None:
+    def visit_Try(self, node: Union[ast.Try, ast.AST]) -> None:  # pylint: disable=too-many-locals
         killed_before = set(self.killed)
+        shadow_before = set(self._shadowed_dynamic_builtins)
+        try_dels = self._shallow_module_dels(getattr(node, "body", []))
         for stmt in getattr(node, "body", []):
             self.visit(stmt)
         killed_try_body = set(self.killed)
+        shadow_try_body = set(self._shadowed_dynamic_builtins)
 
         handler_kills: List[Set[str]] = []
+        handler_shadows: List[Set[str]] = []
+        all_handler_dels: Set[str] = set()
+        prior_trystar_dels: Set[str] = set()
+        is_trystar = is_trystar_node(node)
         for handler in getattr(node, "handlers", []):
             self.killed = set(killed_before)
+            self._shadowed_dynamic_builtins = shadow_before - try_dels - prior_trystar_dels
             if handler.type is not None:
                 self.visit(handler.type)
             if (
@@ -1691,34 +1857,54 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
             # cleared (equivalent to 'del e') at the end of the except block in Python 3.
             if handler.name:
                 self.killed.discard(handler.name)
+                if self.is_module_scope and self._nonclass_killed is None:
+                    self._shadowed_dynamic_builtins.discard(handler.name)
             handler_kills.append(set(self.killed))
+            handler_shadows.append(set(self._shadowed_dynamic_builtins))
+            h_dels = self._shallow_module_dels((handler,))
+            all_handler_dels.update(h_dels)
+            if is_trystar:
+                prior_trystar_dels.update(h_dels)
 
         self.killed = killed_try_body
+        self._shadowed_dynamic_builtins = shadow_try_body
         for stmt in getattr(node, "orelse", []):
             self.visit(stmt)
         killed_try_else = set(self.killed)
+        shadow_try_else = set(self._shadowed_dynamic_builtins)
+        orelse_dels = self._shallow_module_dels(getattr(node, "orelse", []))
 
-        handlers = getattr(node, "handlers", [])
-        if handlers:
-            surviving = killed_try_else
-            for hk in handler_kills:
-                surviving = surviving & hk
-        else:
-            surviving = killed_try_else
+        surviving = set(killed_try_else)
+        surviving_shadow = set(shadow_try_else)
+        for hk, hs in zip(handler_kills, handler_shadows):
+            surviving &= hk
+            surviving_shadow &= hs
 
         # Seed finalbody with killed_before because exceptions in try body
-        # could cause finalbody to run without executing try body assignments
+        # could cause finalbody to run without executing try body assignments;
+        # subtract try/orelse/handler deletions so unshadowed dynamic builtins stay unshadowed.
         self.killed = set(killed_before)
-        for stmt in getattr(node, "finalbody", []):
+        fin_seed_shadow = (shadow_before & surviving_shadow) - (
+            try_dels | orelse_dels | all_handler_dels
+        )
+        self._shadowed_dynamic_builtins = set(fin_seed_shadow)
+        finalbody = getattr(node, "finalbody", [])
+        for stmt in finalbody:
             self.visit(stmt)
+        shadow_fin = set(self._shadowed_dynamic_builtins)
+        fin_dels = self._shallow_module_dels(finalbody)
 
         self.killed = surviving | set(self.killed)
+        self._shadowed_dynamic_builtins = (surviving_shadow - fin_dels) | (
+            shadow_fin - fin_seed_shadow
+        )
 
     def visit_TryStar(self, node: ast.AST) -> None:
         self.visit_Try(node)
 
     def visit_With(self, node: Union[ast.With, ast.AsyncWith]) -> None:
         killed_before = set(self.killed)
+        shadow_before = set(self._shadowed_dynamic_builtins)
         for item in node.items:
             self.visit(item.context_expr)
             if item.optional_vars is not None:
@@ -1728,6 +1914,7 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
             self.visit(stmt)
         # Deliberately fail-closed: context managers may exit early or swallow exceptions
         self.killed = killed_before
+        self._shadowed_dynamic_builtins = shadow_before & self._shadowed_dynamic_builtins
 
     def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
         self.visit_With(node)
@@ -1745,12 +1932,26 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
                 ):
                     self.killed.add(bound)
 
-        self._traverse_isolated_cases(
-            node,
-            lambda: self.killed,
-            lambda s: setattr(self, "killed", s),
-            commit_pattern_binds=_commit_downstream_pattern,
-        )
+        self.visit(getattr(node, "subject"))
+        killed_before = set(self.killed)
+        shadow_before = set(self._shadowed_dynamic_builtins)
+        case_shadows: List[Set[str]] = []
+        for clause in _lower_compound_clauses(node):
+            self.killed = set(killed_before)
+            self._shadowed_dynamic_builtins = set(shadow_before)
+            if clause.pattern is not None:
+                self.visit(clause.pattern)
+            _commit_downstream_pattern(clause)
+            if clause.guard_or_header is not None:
+                self.visit(clause.guard_or_header)
+            for stmt in clause.body:
+                self.visit(stmt)
+            case_shadows.append(set(self._shadowed_dynamic_builtins))
+        self.killed = killed_before
+        merged_shadow = set(shadow_before)
+        for cs in case_shadows:
+            merged_shadow &= cs
+        self._shadowed_dynamic_builtins = merged_shadow
 
     def visit_MatchAs(self, node: ast.AST) -> None:
         self.generic_visit(node)

@@ -3937,20 +3937,204 @@ def test_nested_scope_builtin_shadowing_propagates_to_aliased_receiver_mutations
         pytest.param(
             "def outer():\n"
             "    x = 0\n"
-            "    def make_cb():\n        return lambda: x\n"
+            "    def bump():\n"
+            "        nonlocal x\n"
+            "        x += 1\n"
             "    def mid():\n"
-            "        def target(cb):\n            return cb\n"
+            "        def target(cb):\n"
+            "            a = x\n"
+            "            cb()\n"
+            "            b = x\n"
+            "            return a + b\n"
             "        return target\n"
             "    tgt = mid()\n"
-            "    saved = tgt(make_cb())\n"
+            "    return tgt(bump)\n",
+            "subroutine",
+            "a = x",
+            "b = x",
+            False,
+            id="outer_returned_factory_callee_alias_propagates_arg_closures",
+        ),
+        pytest.param(
+            "def outer():\n"
+            "    x = 0\n"
+            "    def bump():\n"
+            "        nonlocal x\n"
+            "        x += 1\n"
+            "    def mid1():\n"
+            "        def mid2():\n"
+            "            def target(cb):\n"
+            "                a = x\n"
+            "                cb()\n"
+            "                b = x\n"
+            "                return a + b\n"
+            "            return target\n"
+            "        return mid2\n"
+            "    m2 = mid1()\n"
+            "    tgt = m2()\n"
+            "    return tgt(bump)\n",
+            "subroutine",
+            "a = x",
+            "b = x",
+            False,
+            id="multi_hop_outer_returned_factory_chain_propagates_arg_closures",
+        ),
+        pytest.param(
+            "x = 1\n"
+            "class C:\n"
+            "    x = 2\n"
+            "    f = lambda a=[x + i for i in range(3)]: a\n",
+            "subroutine",
+            "f = lambda",
+            "f = lambda",
+            False,
+            id="pep227_lambda_default_comprehension_skips_enclosing_class_body",
+        ),
+        pytest.param(
+            "x = 1\n"
+            "class Outer:\n"
+            "    x = 2\n"
+            "    class Inner:\n"
+            "        y = x\n",
+            "subroutine",
+            "class Inner:",
+            "y = x",
+            False,
+            id="pep227_nested_class_body_skips_enclosing_class_body",
+        ),
+        pytest.param(
+            "def outer():\n"
+            "    cbs = []\n"
+            "    def register(fn):\n"
+            "        cbs.append(lambda: fn())\n"
+            "    x = 0\n"
+            "    register(lambda: x)\n"
             "    x = 1\n"
-            "    res = saved()\n"
+            "    res = cbs[0]()\n"
             "    return res\n",
             "subroutine",
             "x = 1",
-            "res = saved()",
+            "res = cbs[0]()",
             False,
-            id="outer_returned_factory_callee_alias_propagates_arg_closures",
+            id="helper_param_carrier_inline_lambda_propagates_closure",
+        ),
+        pytest.param(
+            "def outer():\n"
+            "    cbs = []\n"
+            "    def register(fn):\n"
+            "        def wrapper():\n"
+            "            return fn()\n"
+            "        cbs.append(wrapper)\n"
+            "    x = 0\n"
+            "    register(lambda: x)\n"
+            "    x = 1\n"
+            "    res = cbs[0]()\n"
+            "    return res\n",
+            "subroutine",
+            "x = 1",
+            "res = cbs[0]()",
+            False,
+            id="helper_param_carrier_nested_wrapper_def_propagates_closure",
+        ),
+        pytest.param(
+            "def outer():\n"
+            "    cbs = []\n"
+            "    dropped = []\n"
+            "    def register(fn, /, **kw):\n"
+            "        dropped.append(fn)\n"
+            "        cbs.append(kw['fn'])\n"
+            "    x = 0\n"
+            "    register(None, fn=lambda: x)\n"
+            "    x = 1\n"
+            "    res = cbs[0]()\n"
+            "    return res\n",
+            "subroutine",
+            "x = 1",
+            "res = cbs[0]()",
+            False,
+            id="helper_param_carrier_posonly_routes_keyword_to_kwargs",
+        ),
+        pytest.param(
+            "def outer():\n"
+            "    cbs = []\n"
+            "    def register(fn):\n"
+            "        cbs.append(fn)\n"
+            "    regs = []\n"
+            "    regs.append(register)\n"
+            "    x = 0\n"
+            "    regs[0](lambda: x)\n"
+            "    x = 1\n"
+            "    res = cbs[0]()\n"
+            "    return res\n",
+            "subroutine",
+            "x = 1",
+            "res = cbs[0]()",
+            False,
+            id="helper_param_carrier_in_mutated_list_propagates_closure",
+        ),
+        pytest.param(
+            "def outer():\n"
+            "    cbs = []\n"
+            "    def register(fn):\n"
+            "        cbs.append(fn)\n"
+            "    def get_reg():\n"
+            "        return register\n"
+            "    r = get_reg()\n"
+            "    x = 0\n"
+            "    r(lambda: x)\n"
+            "    x = 1\n"
+            "    res = cbs[0]()\n"
+            "    return res\n",
+            "subroutine",
+            "x = 1",
+            "res = cbs[0]()",
+            False,
+            id="helper_param_carrier_returned_from_factory_propagates_closure",
+        ),
+        pytest.param(
+            "def outer():\n"
+            "    cbs = []\n"
+            "    def register(fn):\n"
+            "        cbs.append(fn)\n"
+            "    x = 0\n"
+            "    _ = [register(lambda: x) for _ in range(1)]\n"
+            "    x = 1\n"
+            "    res = cbs[0]()\n"
+            "    return res\n",
+            "subroutine",
+            "x = 1",
+            "res = cbs[0]()",
+            False,
+            id="helper_param_carrier_called_inside_comprehension_propagates_closure",
+        ),
+        pytest.param(
+            "def outer():\n"
+            "    cbs = []\n"
+            "    register = lambda fn: cbs.append(fn)\n"
+            "    x = 0\n"
+            "    register(lambda: x)\n"
+            "    x = 1\n"
+            "    res = cbs[0]()\n"
+            "    return res\n",
+            "subroutine",
+            "x = 1",
+            "res = cbs[0]()",
+            False,
+            id="lambda_helper_param_carrier_propagates_closure",
+        ),
+        pytest.param(
+            "with mgr():\n"
+            "    x = compute()\n"
+            "if flag:\n"
+            "    y = x + 1\n"
+            "else:\n"
+            "    y = 0\n"
+            "from contextlib import nullcontext as mgr\n",
+            "subroutine",
+            "if flag:",
+            "y = 0",
+            False,
+            id="module_level_trailing_nullcontext_import_does_not_seed_earlier_with",
         ),
         pytest.param(
             "def outer(flag):\n    x = 1\n    y = x + 1\n    return y\n",
@@ -3997,3 +4181,235 @@ def test_closure_cell_pep227_eval_order_and_carrier_propagation_invariants(
     clear_dataflow_cache()
     sc = inspect_single_unit_scope(unit)
     assert sc["is_control_flow_safe"] is expect_safe, sc
+
+
+@pytest.mark.parametrize(
+    ("src", "target_line_idx", "expr_text", "expect_safe"),
+    [
+        pytest.param(
+            "def f(items):\n    x = 0\n    res = [x + 1 for v in items if (x := v) > 0]\n    return res\n",
+            2,
+            "(x := v) > 0",
+            False,
+            id="comprehension_walrus_outer_var_post_read_blocks_extraction",
+        ),
+        pytest.param(
+            "def outer():\n    cbs = []\n    x = 0\n    vals = [(x := 1) for _ in [cbs.append((lambda: (lambda: x))())]]\n    return cbs[0]()\n",
+            3,
+            "lambda: x",
+            False,
+            id="nested_callable_in_comprehension_iter_sees_body_walrus_mutation",
+        ),
+        pytest.param(
+            "def f(a, flag):\n    if flag:\n        b = 1\n    return ({a}, b)\n",
+            3,
+            "({a}, b)",
+            False,
+            id="unhashable_set_literal_before_conditional_local_blocks_extraction",
+        ),
+        pytest.param(
+            "def f(a, flag):\n    if flag:\n        b = 1\n    return ({**a}, b)\n",
+            3,
+            "({**a}, b)",
+            False,
+            id="dict_unpack_before_conditional_local_blocks_extraction",
+        ),
+        pytest.param(
+            "def f(arr, g, flag):\n    if flag:\n        b = 1\n    return arr[g():b]\n",
+            3,
+            "arr[g():b]",
+            False,
+            id="slice_raising_lower_before_conditional_upper_blocks_extraction",
+        ),
+        pytest.param(
+            'def f(g, flag):\n    if flag:\n        b = 1\n    return f"{g():{b}}"\n',
+            3,
+            'f"{g():{b}}"',
+            False,
+            id="formatted_value_raising_expr_before_conditional_spec_blocks_extraction",
+        ),
+        pytest.param(
+            "def f(fn, d, flag):\n    if flag:\n        b = 1\n    return fn(**d, k=b)\n",
+            3,
+            "fn(**d, k=b)",
+            False,
+            id="call_kwarg_unpack_before_conditional_kw_blocks_extraction",
+        ),
+        pytest.param(
+            "def f(a, b):\n    return ({1, 2}, a + b)\n",
+            1,
+            "({1, 2}, a + b)",
+            True,
+            id="control_constant_set_and_definite_params_remain_safe",
+        ),
+    ],
+)
+def test_complex_expr_walrus_and_raising_eval_order_closure_hazards(
+    src: str,
+    target_line_idx: int,
+    expr_text: str,
+    expect_safe: bool,
+) -> None:
+    """Verifies comprehension walrus outer post-reads, iter callables, and raising subexpression eval order."""
+    from pydoppelgangerhunt.fixer import (  # pylint: disable=import-outside-toplevel
+        clear_dataflow_cache,
+        inspect_single_unit_scope,
+    )
+
+    line_str = src.splitlines()[target_line_idx]
+    col = line_str.index(expr_text)
+    clear_dataflow_cache()
+    sc = inspect_single_unit_scope(
+        {
+            "file": "expr_mod.py",
+            "kind": "complex_expr",
+            "start": target_line_idx + 1,
+            "end": target_line_idx + 1,
+            "start_col": col,
+            "end_col": col + len(expr_text),
+            "source_lines": src.splitlines(keepends=True),
+            "closure_strictness": "pedantic",
+        }
+    )
+    assert sc["is_control_flow_safe"] is expect_safe, sc
+
+
+def test_coord_scope_recovery_preserves_immediate_class_and_recursive_type_alias() -> None:
+    """Verifies coordinate enclosing scope lookup preserves immediate ClassDef and recursive PEP 695 TypeAlias captures."""
+    import sys  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer import (  # pylint: disable=import-outside-toplevel
+        clear_dataflow_cache,
+        inspect_single_unit_scope,
+    )
+    from pydoppelgangerhunt.fixer._df_closures import (  # pylint: disable=import-outside-toplevel,protected-access
+        _collect_scope_closures_uncached,
+        _extract_scope_local_names,
+    )
+
+    cls_src = "class C:\n    sum = lambda it: it\n    g = sum(x for x in items)\n"
+    mod_tree = ast.parse(cls_src)
+    cls_node = mod_tree.body[0]
+    assert isinstance(cls_node, ast.ClassDef)
+    unit_mod = ast.Module(body=[cls_node.body[1]], type_ignores=[])
+    local_names = _extract_scope_local_names(unit_mod, module_tree=mod_tree)
+    assert "sum" in local_names
+    closures = _collect_scope_closures_uncached(unit_mod, module_tree=mod_tree)
+    assert any("items" in reads for _, reads in closures)
+
+    if sys.version_info >= (3, 12):
+        ta_src = (
+            "def outer():\n"
+            "    type A = list[A]\n"
+            "    saved = A\n"
+            "    A = int\n"
+            "    res = saved.__value__\n"
+            "    return res\n"
+        )
+        clear_dataflow_cache()
+        sc = inspect_single_unit_scope(
+            {
+                "file": "ta.py",
+                "kind": "subroutine",
+                "start": 4,
+                "end": 5,
+                "source_lines": ta_src.splitlines(keepends=True),
+                "closure_strictness": "pedantic",
+            }
+        )
+        assert sc["is_control_flow_safe"] is False, sc
+
+
+def test_comp_generator_helper_param_carrier_and_inline_lambda_target_expansion() -> None:
+    """Verifies comprehension target mutation registers helper param carriers and expands inline lambda comp-target reads."""
+    from pydoppelgangerhunt.fixer._df_cell_traversal import (  # pylint: disable=import-outside-toplevel,protected-access
+        _analyze_enclosing_fn_cells,
+    )
+    from pydoppelgangerhunt.fixer.dataflow import (  # pylint: disable=import-outside-toplevel
+        clear_dataflow_cache,
+    )
+    from pydoppelgangerhunt.fixer.scope import (  # pylint: disable=import-outside-toplevel
+        inspect_single_unit_scope,
+    )
+
+    src_gen_mut = (
+        "def outer():\n"
+        "    x = 1\n"
+        "    box = []\n"
+        "    slot = [None]\n"
+        "    _ = [None for slot[0] in [lambda cb: box.append(cb)]]\n"
+        "    slot[0](lambda: x)\n"
+        "    x = 2\n"
+        "    z = box[0]()\n"
+        "    return z\n"
+    )
+    fn_gen = ast.parse(src_gen_mut).body[0]
+    info_gen = _analyze_enclosing_fn_cells(fn_gen, (7, 7, None, None), unit_mutations=frozenset({"x"}))
+    assert any(c == "box" and "x" in r for c, r, _ in info_gen.sibling_closures), info_gen
+    clear_dataflow_cache()
+    sc_gen = inspect_single_unit_scope(
+        {
+            "file": "gen_mut.py",
+            "kind": "subroutine",
+            "start": 7,
+            "end": 8,
+            "source_lines": src_gen_mut.splitlines(keepends=True),
+            "closure_strictness": "strict",
+        }
+    )
+    assert sc_gen["is_control_flow_safe"] is False, sc_gen
+
+    src_gen_neg = src_gen_mut.replace("lambda: x", "lambda: 0")
+    clear_dataflow_cache()
+    sc_gen_neg = inspect_single_unit_scope(
+        {
+            "file": "gen_mut_neg.py",
+            "kind": "subroutine",
+            "start": 7,
+            "end": 8,
+            "source_lines": src_gen_neg.splitlines(keepends=True),
+            "closure_strictness": "strict",
+        }
+    )
+    assert sc_gen_neg["is_control_flow_safe"] is True, sc_gen_neg
+
+    src_inline_lam = (
+        "def outer():\n"
+        "    x = 1\n"
+        "    box = []\n"
+        "    def reg(cb):\n"
+        "        box.append(cb)\n"
+        "    _ = [reg(lambda: fn()) for fn in [lambda: x]]\n"
+        "    x = 2\n"
+        "    z = box[0]()\n"
+        "    return z\n"
+    )
+    fn_lam = ast.parse(src_inline_lam).body[0]
+    info_lam = _analyze_enclosing_fn_cells(fn_lam, (7, 7, None, None), unit_mutations=frozenset({"x"}))
+    assert any(c == "box" and "x" in r for c, r, _ in info_lam.sibling_closures), info_lam
+    clear_dataflow_cache()
+    sc_lam = inspect_single_unit_scope(
+        {
+            "file": "comp_lam.py",
+            "kind": "subroutine",
+            "start": 7,
+            "end": 8,
+            "source_lines": src_inline_lam.splitlines(keepends=True),
+            "closure_strictness": "strict",
+        }
+    )
+    assert sc_lam["is_control_flow_safe"] is False, sc_lam
+
+    # Negative control: non-capturing lambda in comprehension remains safe
+    src_neg = src_inline_lam.replace("lambda: x", "lambda: 0")
+    clear_dataflow_cache()
+    sc_neg = inspect_single_unit_scope(
+        {
+            "file": "comp_lam_neg.py",
+            "kind": "subroutine",
+            "start": 7,
+            "end": 8,
+            "source_lines": src_neg.splitlines(keepends=True),
+            "closure_strictness": "strict",
+        }
+    )
+    assert sc_neg["is_control_flow_safe"] is True, sc_neg

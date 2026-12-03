@@ -69,6 +69,7 @@ from pydoppelgangerhunt.source_lines import (
 from pydoppelgangerhunt.unit_boundary import (
     END_COL_KEYS,
     START_COL_KEYS,
+    resolve_unit_kind,
 )
 
 __all__ = [
@@ -866,7 +867,7 @@ def _build_downstream_cache_key(
     if unit_inputs_val is None and "inputs" in unit and unit["inputs"] is not None:
         unit_inputs_val = unit["inputs"]
     unit_inputs_key = _coerce_string_frozenset(unit_inputs_val)
-    is_sub_key = unit.get("kind") not in _CALLABLE_UNIT_KINDS
+    is_sub_key = resolve_unit_kind(unit) not in _CALLABLE_UNIT_KINDS
     raw_src_code = unit.get("source_code")
     unit_source_hash: Optional[str] = None
     if (

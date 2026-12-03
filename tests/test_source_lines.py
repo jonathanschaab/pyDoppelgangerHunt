@@ -3212,3 +3212,211 @@ def test_source_lines_forwards_slice_predicate_and_canonical_path_invariants() -
     # Lexical relative collapse and non-ASCII drive prefix handling
     assert lexical_relative_to("/repo/a/../b/mod.py", "/repo/b") == "mod.py"
     assert normalize_lexical_posix("é:/sub/file.py") == "é:/sub/file.py"
+
+
+def test_core_paths_cli_matcher_coverage_and_baseline_boundary_invariants(
+    tmp_path: Path,
+) -> None:
+    """Verifies source_lines_is_sliced=False symmetry, diff_repo_keys preservation, CLI linkage/diff root, matcher bounds, and baseline preservation."""
+    import argparse  # pylint: disable=import-outside-toplevel
+    import json  # pylint: disable=import-outside-toplevel
+    from unittest import mock  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.baseline import (  # pylint: disable=import-outside-toplevel
+        BaselineFingerprints,
+        compute_corpus_calibration,
+        filter_clones_by_baseline,
+        load_baseline,
+        prune_baseline,
+        record_baseline,
+    )
+    from pydoppelgangerhunt.canonical_path import (  # pylint: disable=import-outside-toplevel
+        CanonicalPathResolver,
+    )
+    from pydoppelgangerhunt.cli import (  # pylint: disable=import-outside-toplevel,protected-access
+        _apply_baseline_and_diff_filters,
+        _resolve_cli_run_options,
+        build_arg_parser,
+    )
+    from pydoppelgangerhunt.coverage import (  # pylint: disable=import-outside-toplevel
+        check_asymmetric_coverage,
+    )
+    from pydoppelgangerhunt.matcher import (  # pylint: disable=import-outside-toplevel,protected-access
+        _find_calibration_mode_mismatch,
+        merge_adjacent_clones,
+        suppress_subclones,
+    )
+    from pydoppelgangerhunt.fixer.source import (  # pylint: disable=import-outside-toplevel,protected-access
+        _is_sliced_excerpt_for_file,
+    )
+    from pydoppelgangerhunt.unit_boundary import (  # pylint: disable=import-outside-toplevel
+        resolve_unit_source_buffer,
+    )
+
+    # 1. Explicit source_lines_is_sliced=False is honored across all source_lines resolution paths
+    u_unsliced = {
+        "file": "m.py",
+        "start": 1,
+        "end": 10,
+        "source_lines": ["def f():\n", "    return 1\n"],
+        "source_lines_is_sliced": False,
+        "source_text": "def stale():\n    return 2\n",
+    }
+    nb_buf = resolve_unit_source_buffer(
+        u_unsliced, is_sliced_lines_fn=_is_sliced_excerpt_for_file
+    )
+    assert nb_buf.full_text == "def f():\n    return 1\n"
+    u_nb_unsliced = {
+        "file": "nb.ipynb#cell_1",
+        "start": 1,
+        "end": 5,
+        "source_lines": ["x = 1\n"],
+        "source_lines_is_sliced": False,
+        "file_source": '{"nbformat": 4, "cells": []}',
+    }
+    nb_res = resolve_unit_source_buffer(
+        u_nb_unsliced, is_sliced_lines_fn=_is_sliced_excerpt_for_file
+    )
+    assert not nb_res.is_invalid_notebook and nb_res.full_text == "x = 1\n"
+
+    # 2. Explicit diff_repo_keys is preserved when resolver has bound diff_target_keys
+    res_path = CanonicalPathResolver(target_root="/repo/sub", repo_root="/repo")
+    bound_keys = {"target:a.py"}
+    res_path.set_diff_keys(bound_keys)
+    assert res_path.matches_diff("b.py", bound_keys, diff_repo_keys={"sub/b.py"}) is True
+
+    # 3. CLI target-basis diff filter uses target_repo_root and rejects invalid config linkage
+    parser = build_arg_parser()
+    args = parser.parse_args([str(tmp_path)])
+    with pytest.raises(SystemExit) as exc_info:
+        _resolve_cli_run_options(parser, args, {"linkage": "bogus"})
+    assert exc_info.value.code == 2
+
+    repo_dir = tmp_path / "repo"
+    pkg_dir = repo_dir / "pkg"
+    pkg_dir.mkdir(parents=True)
+    nb_obj = {
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": [
+            {"cell_type": "code", "source": ["def c1(x):\n", "    return x + 1\n"]},
+            {"cell_type": "code", "source": ["def c2(x):\n", "    return x + 2\n"]},
+        ],
+    }
+    nb_text = json.dumps(nb_obj, indent=2) + "\n"
+    (pkg_dir / "analysis.ipynb").write_text(nb_text, encoding="utf-8")
+    c2_line = next(
+        i for i, ln in enumerate(nb_text.splitlines(), 1) if "def c2" in ln
+    )
+    nb_args = argparse.Namespace(
+        baseline=None,
+        prune_baseline=False,
+        diff_only=True,
+        partial_hunk_policy="any",
+        min_diff_overlap=0.0,
+        since=None,
+        format="json",
+        target=str(pkg_dir),
+    )
+    u_nb_c1 = {"file": "analysis.ipynb#cell_1", "start": 1, "end": 2, "name": "c1"}
+    u_nb_c1_twin = {"file": "analysis.ipynb#cell_1", "start": 1, "end": 2, "name": "c1_twin"}
+    with mock.patch(
+        "pydoppelgangerhunt.cli.get_git_modified_line_ranges",
+        return_value={"pkg/analysis.ipynb": [(c2_line, c2_line)]},
+    ), mock.patch("pydoppelgangerhunt.cli.get_git_repo_root", return_value=str(repo_dir)):
+        filtered, _ = _apply_baseline_and_diff_filters(
+            [(1.0, u_nb_c1, u_nb_c1_twin)],
+            nb_args,
+            {},
+            target_repo_root=str(pkg_dir),
+            repo_root=str(repo_dir),
+        )
+    assert filtered == []
+
+    # 4. Matcher calibration int_bounds validates bool/<=0/malformed even on matching config_hash
+    valid_calib = compute_corpus_calibration([], sliding_window=True, window_size=5, min_lines=8)
+    assert _find_calibration_mode_mismatch(valid_calib, sliding_window=True, window_size=5, min_lines=8) is None
+    assert _find_calibration_mode_mismatch(valid_calib, sliding_window=True, window_size=0) is not None
+    assert _find_calibration_mode_mismatch(valid_calib, sliding_window=True, window_size=True) is not None
+    assert _find_calibration_mode_mismatch(valid_calib, sliding_window=True, min_lines="bad") is not None
+
+    # 5. merge_adjacent_clones preserves tokens when end_col is None; epsilon handles IEEE-754 boundaries
+    u_full = {
+        "file": "a.py",
+        "name": "f:blk1",
+        "kind": "compound_block",
+        "start": 5,
+        "end": 5,
+        "start_col": 0,
+        "end_col": None,
+        "tokens": ["A", "B", "C", "D"],
+        "token_count": 4,
+        "shingles": {("A", "B", "C"), ("B", "C", "D")},
+        "vector": {"A": 1, "B": 1, "C": 1, "D": 1},
+    }
+    u_sub = {
+        "file": "a.py",
+        "name": "f:blk2",
+        "kind": "compound_block",
+        "start": 5,
+        "end": 5,
+        "start_col": 0,
+        "end_col": 10,
+        "tokens": ["A", "B"],
+        "token_count": 2,
+        "shingles": {("A", "B")},
+        "vector": {"A": 1, "B": 1},
+    }
+    merged = merge_adjacent_clones(
+        [(1.0, u_full, dict(u_full, file="b.py")), (1.0, u_sub, dict(u_sub, file="b.py"))]
+    )
+    assert merged[0][1]["tokens"] == ["A", "B", "C", "D"]
+    sup = suppress_subclones(
+        [
+            (0.7, {"file": "a.py", "start": 1, "end": 10}, {"file": "b.py", "start": 1, "end": 10}),
+            (0.8, {"file": "a.py", "start": 2, "end": 8}, {"file": "b.py", "start": 2, "end": 8}),
+        ],
+        sim_tolerance=0.1,
+    )
+    assert len(sup) == 1
+    assert check_asymmetric_coverage(
+        {"file": "a.py", "start": 1, "end": 5},
+        {"file": "b.py", "start": 1, "end": 5},
+        {"a.py": {1, 2, 3}, "b.py": {1}},
+    ) == (0.6, 0.2)
+
+    # 6. Baseline preserves null hash fallback and tampered non-hex config_hash
+    rec = {
+        "file_a": "old_pkg/a.py",
+        "file_b": "old_pkg/b.py",
+        "name_a": "foo",
+        "name_b": "bar",
+        "hash_a": None,
+        "hash_b": None,
+        "pure_structural_fingerprint": "aaaa1111 <===> bbbb2222",
+    }
+    active_clone = (
+        1.0,
+        {"file": "new_pkg/a.py", "name": "foo", "structural_hash": "aaaa1111"},
+        {"file": "new_pkg/b.py", "name": "bar", "structural_hash": "bbbb2222"},
+    )
+    rem, suppressed = filter_clones_by_baseline(
+        [active_clone],
+        BaselineFingerprints({"aaaa1111 <===> bbbb2222"}, records=[rec]),
+    )
+    assert rem == [] and suppressed == 1
+
+    bp_null = tmp_path / "null_hash_base.json"
+    bp_null.write_text(
+        json.dumps({"version": "1.5.0", "fingerprints": [rec]}),
+        encoding="utf-8",
+    )
+    assert prune_baseline(str(bp_null), [active_clone], unstaged_modified_ranges={}).retained_count == 1
+
+    bp = tmp_path / "tampered_base.json"
+    record_baseline([], str(bp), tmp_path, 0.9, corpus_calibration=valid_calib)
+    raw = json.loads(bp.read_text(encoding="utf-8"))
+    raw["corpus_calibration"]["config_hash"] = "tampered"
+    bp.write_text(json.dumps(raw), encoding="utf-8")
+    loaded = load_baseline(str(bp))
+    assert _find_calibration_mode_mismatch(loaded.corpus_calibration, sliding_window=True, window_size=5, min_lines=8) is not None

@@ -503,3 +503,95 @@ def test_check_py39_compat_pep701_fstring_and_fallback_toml_section_boundary(
         Path(__file__).resolve().parents[1] / "scripts" / "check_quality_gates.ps1"
     ).read_text(encoding="utf-8")
     assert '$PSBoundParameters.ContainsKey("Spec")' in ps1_text
+
+
+@pytest.mark.parametrize(
+    ("code", "expect_syntax", "expect_runtime"),
+    [
+        pytest.param(
+            'a = (2, 3)\nd = {(1, 2, 3): "ok", (2, 3): "ok2"}\nx = d[(1, *a)]\ny = d[(*a,)]\n',
+            False,
+            False,
+            id="parenthesized_starred_tuple_subscript_is_valid_py39",
+        ),
+        pytest.param(
+            "a = (2, 3)\nx = d[(1), *a]\n",
+            True,
+            False,
+            id="unparenthesized_starred_tuple_after_paren_elem_requires_py311",
+        ),
+        pytest.param(
+            "from __future__ import annotations\n"
+            "from collections.abc import Sequence, Mapping\n"
+            "import collections.abc as cabc\n"
+            "A = Sequence[int] | Mapping[str, int]\n"
+            "B = cabc.Iterable | cabc.Sized\n",
+            False,
+            True,
+            id="collections_abc_runtime_pep604_union_detected",
+        ),
+        pytest.param(
+            "from dataclasses import dataclass, field\n"
+            "@dataclass\nclass C:\n"
+            "    field: str\n"
+            "    other: int = field(default=0, kw_only=True)\n\n"
+            "zip: object\n"
+            "xs = list(zip([1], [2], strict=True))\n",
+            False,
+            True,
+            id="bare_pep526_annotations_do_not_shadow_module_or_class_symbols",
+        ),
+        pytest.param(
+            "from typing_extensions import TypeVar\nT = TypeVar('T', default=int)\n",
+            False,
+            False,
+            id="typing_extensions_typevar_default_is_valid_py39",
+        ),
+        pytest.param(
+            "from typing_extensions import TypeVar\nT = TypeVar('T', default=int | str)\n",
+            False,
+            True,
+            id="typing_extensions_typevar_default_pep604_union_still_rejected",
+        ),
+    ],
+)
+def test_check_py39_compat_starred_subscripts_collections_abc_and_bare_annotations(
+    tmp_path: Path,
+    code: str,
+    expect_syntax: bool,
+    expect_runtime: bool,
+) -> None:
+    """Verifies PEP 646 parenthesized tuple handling, collections.abc unions, bare annotations, and typing_extensions TypeVar."""
+    compat = _load_script_module("check_py39_compat.py")
+    pkg = tmp_path / "pydoppelgangerhunt"
+    pkg.mkdir()
+    (pkg / "sample.py").write_text(code, encoding="utf-8")
+    syn, run = compat.check_paths(tmp_path, root_names=("pydoppelgangerhunt",))
+    assert bool(syn) is expect_syntax, syn
+    assert bool(run) is expect_runtime, run
+
+
+def test_check_py39_compat_pep701_nested_fstring_and_multiline_string_holes() -> None:
+    """Verifies PEP 701 detection catches nested f-string quotes/backslashes, inner string quotes, and triple-quoted newlines."""
+    compat = _load_script_module("check_py39_compat.py")
+    invalid_cases = [
+        'x = f"{f\'a\\nb\'}"\n',
+        'x = f"{f\'hello "world"\'}"\n',
+        'x = f"{\'a"b\'}"\n',
+        'x = f"{1:{\">5\"}}"\n',
+        "x = f\"{'''a\nb'''}\"\n",
+    ]
+    for idx, src in enumerate(invalid_cases, start=1):
+        errs = compat._find_py312_pep701_fstring_errors(src, f"bad_{idx}.py")  # pylint: disable=protected-access
+        assert errs, f"Expected PEP 701 error for {src!r}"
+
+    valid_cases = [
+        'x = f"a\\nb"\n',
+        "x = f\"{'hello'}\"\n",
+        "x = f\"{f'hello'}\"\n",
+        'x = f"""{"hello"}"""\n',
+        'x = f"{1:\'>5}"\n',
+    ]
+    for idx, src in enumerate(valid_cases, start=1):
+        errs = compat._find_py312_pep701_fstring_errors(src, f"ok_{idx}.py")  # pylint: disable=protected-access
+        assert errs == [], f"Unexpected PEP 701 error for {src!r}: {errs}"

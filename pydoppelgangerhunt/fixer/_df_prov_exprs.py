@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 from typing import (
     AbstractSet,
     Any,
@@ -12,12 +13,17 @@ from typing import (
     Mapping,
     Optional,
     Sequence,
+    Set,
     Tuple,
     Union,
     cast,
 )
 
-from pydoppelgangerhunt.fixer._df_cfg import _CompoundClause, _iter_target_leaves
+from pydoppelgangerhunt.fixer._df_cfg import (
+    _CompoundClause,
+    _extract_target_bound_names,
+    _iter_target_leaves,
+)
 from pydoppelgangerhunt.fixer._df_closures import (
     _COMPREHENSION_TYPES,
     _INNER_SCOPE_TYPES,
@@ -85,6 +91,83 @@ def _collect_comp_walrus_targets(
     return names
 
 
+def _classify_iter_target_leaf_mode(
+    iter_expr: ast.expr,
+    target_expr: ast.AST,
+    iter_prov: _SuppressProvenance,
+) -> str:
+    """Classifies how iterator element taint flows into loop or comprehension target names."""
+    iter_is_sup = _is_suppress_alias_target_expr(iter_expr, iter_prov)
+    iter_is_susp = not iter_is_sup and _unpack_fallback_rhs_is_suspicious(
+        iter_expr, iter_prov
+    )
+    if iter_is_sup and isinstance(target_expr, ast.Name):
+        return "suppress"
+    if iter_is_sup or iter_is_susp:
+        return "suspicious"
+    return "clear"
+
+
+def _restore_comp_local_names(
+    updated: _SuppressProvenance,
+    original: _SuppressProvenance,
+    comp_targets: AbstractSet[str],
+) -> _SuppressProvenance:
+    """Restores comprehension-local target names from original onto updated provenance."""
+    if not comp_targets:
+        return updated
+    restore_src = (
+        original.apply_cross_scope_invalidation()
+        if (comp_targets & original.cross_scope_mutated)
+        else original
+    )
+
+    def _restore_str_set(
+        upd: frozenset[str], orig: frozenset[str]
+    ) -> frozenset[str]:
+        return (upd - comp_targets) | (orig & comp_targets)
+
+    def _restore_pair_set(
+        upd: frozenset[Tuple[str, str]], orig: frozenset[Tuple[str, str]]
+    ) -> frozenset[Tuple[str, str]]:
+        return frozenset(p for p in upd if p[0] not in comp_targets) | frozenset(
+            p for p in orig if p[0] in comp_targets
+        )
+
+    return replace(
+        updated,
+        suppressors=_restore_str_set(updated.suppressors, restore_src.suppressors),
+        non_suppressors=_restore_str_set(
+            updated.non_suppressors, restore_src.non_suppressors
+        ),
+        stdlib_modules=_restore_pair_set(
+            updated.stdlib_modules, restore_src.stdlib_modules
+        ),
+        shadowed_builtins=_restore_str_set(
+            updated.shadowed_builtins, restore_src.shadowed_builtins
+        ),
+        imported_symbols=_restore_pair_set(
+            updated.imported_symbols, restore_src.imported_symbols
+        ),
+        shadowed_names=_restore_str_set(
+            updated.shadowed_names, restore_src.shadowed_names
+        ),
+        non_suppressor_instances=_restore_str_set(
+            updated.non_suppressor_instances, restore_src.non_suppressor_instances
+        ),
+        suspicious_aliases=_restore_str_set(
+            updated.suspicious_aliases, restore_src.suspicious_aliases
+        ),
+        wildcard_aliases=_restore_pair_set(
+            updated.wildcard_aliases, restore_src.wildcard_aliases
+        ),
+        pure_non_mutating_instances=_restore_str_set(
+            updated.pure_non_mutating_instances,
+            restore_src.pure_non_mutating_instances,
+        ),
+    )
+
+
 def _eval_comp_body_pass(
     comp: Union[ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp],
     prov: _SuppressProvenance,
@@ -95,6 +178,7 @@ def _eval_comp_body_pass(
     """Evaluates one conservative iteration of comprehension clauses after generators[0].iter."""
     cur = prov
     is_genexp = isinstance(comp, ast.GeneratorExp)
+    comp_targets: Set[str] = set()
     for idx, gen in enumerate(comp.generators):
         if idx > 0:
             cur = _update_suppress_provenance_from_expr_walrus(
@@ -108,6 +192,7 @@ def _eval_comp_body_pass(
                 gen.is_async or not _is_pure_literal_iter_expr(gen.iter)
             ):
                 cur = cur.apply_cross_scope_invalidation()
+        iter_prov = cur
         tgt_exprs = tuple(_iter_comp_target_eval_exprs(gen.target))
         if tgt_exprs:
             cur = _update_suppress_provenance_from_expr_walrus(
@@ -117,6 +202,16 @@ def _eval_comp_body_pass(
                 extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
                 _comp_depth=_comp_depth + 1,
             )
+        leaf_mode = _classify_iter_target_leaf_mode(gen.iter, gen.target, iter_prov)
+        tgt_names = _extract_target_bound_names(gen.target)
+        for t_name in tgt_names:
+            if leaf_mode == "suppress":
+                cur = cur.with_suppressor(t_name, allow_positive=True)
+            elif leaf_mode == "suspicious":
+                cur = cur.with_suspicious_alias(t_name)
+            else:
+                cur = cur.clear_name(t_name)
+        comp_targets.update(tgt_names)
         if gen.ifs:
             cur = _update_suppress_provenance_from_expr_walrus(
                 gen.ifs,
@@ -128,13 +223,14 @@ def _eval_comp_body_pass(
     elt_exprs: Tuple[ast.AST, ...] = (
         (comp.key, comp.value) if isinstance(comp, ast.DictComp) else (comp.elt,)
     )
-    return _update_suppress_provenance_from_expr_walrus(
+    out = _update_suppress_provenance_from_expr_walrus(
         elt_exprs,
         cur,
         allow_positive=False,
         extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
         _comp_depth=_comp_depth + 1,
     )
+    return _restore_comp_local_names(out, prov, comp_targets)
 
 
 def _update_suppress_provenance_from_expr_walrus(
@@ -601,21 +697,6 @@ def _merge_prior_clause_guard_and_binds(
     return prov if branch is prov else prov.merge_branch_conservative(branch)
 
 
-def _merge_prior_compound_clause_prov(
-    prov: _SuppressProvenance,
-    clause: _CompoundClause,
-    *,
-    extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
-) -> _SuppressProvenance:
-    """Conservatively advances provenance past a failed _CompoundClause header and pattern binds."""
-    return _merge_prior_clause_guard_and_binds(
-        prov,
-        clause.guard_or_header,
-        clause.bound_names,
-        extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
-    )
-
-
 def _advance_prov_through_exprs(
     exprs: Sequence[ast.AST],
     prov: _SuppressProvenance,
@@ -713,17 +794,7 @@ def _advance_prov_through_for_header(
         isinstance(stmt, ast.AsyncFor) or not _is_literal_non_mutating_iter(stmt.iter)
     ):
         post_iter = post_iter.apply_cross_scope_invalidation()
-    iter_is_proven_sup = _is_suppress_alias_target_expr(stmt.iter, post_iter)
-    iter_is_suspicious = (
-        not iter_is_proven_sup
-        and _unpack_fallback_rhs_is_suspicious(stmt.iter, post_iter)
-    )
-    if iter_is_proven_sup and isinstance(stmt.target, ast.Name):
-        leaf_mode = "suppress"
-    elif iter_is_proven_sup or iter_is_suspicious:
-        leaf_mode = "suspicious"
-    else:
-        leaf_mode = "clear"
+    leaf_mode = _classify_iter_target_leaf_mode(stmt.iter, stmt.target, post_iter)
     post_target = _advance_prov_through_target_leaves(
         (stmt.target,),
         post_iter,
@@ -882,19 +953,25 @@ def _advance_match_prior_clause_prov(
     extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
 ) -> _SuppressProvenance:
     """Advances prior-case match provenance across a failed case clause and subject taint."""
-    updated = _merge_prior_compound_clause_prov(
-        prior_prov,
-        clause,
-        extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
-    )
-    tainted, _ = _apply_match_subject_taint(
+    branch, rem_binds = _apply_match_subject_taint(
         prior_prov,
         subject,
         clause.pattern,
         clause.bound_names,
         subject_prov=subject_prov,
     )
-    return updated.merge_branch_conservative(tainted)
+    branch = _advance_clause_entry_prov(
+        branch,
+        clause.guard_or_header,
+        rem_binds,
+        bind_before_header=True,
+        extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+    )
+    return (
+        prior_prov
+        if branch is prior_prov
+        else prior_prov.merge_branch_conservative(branch)
+    )
 
 
 def _finalize_handler_provenance(

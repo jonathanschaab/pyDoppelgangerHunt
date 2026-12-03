@@ -14,6 +14,7 @@ from types import MappingProxyType
 from typing import (
     AbstractSet,
     Any,
+    Iterable,
     Iterator,
     List,
     Mapping,
@@ -37,6 +38,7 @@ from pydoppelgangerhunt._ast_compat import (
 from pydoppelgangerhunt.fixer._df_cache import (
     _SessionBucket,
     _get_or_compute_scope_cached,
+    _get_scope_parent_map,
     _is_ephemeral_unit_ast,
     _make_trusted_scope_cache_key,
     _tree_contains_scope_node,
@@ -50,6 +52,7 @@ from pydoppelgangerhunt.fixer._df_cfg import (
     _lower_compound_clauses,
 )
 from pydoppelgangerhunt.fixer._df_closures import (
+    _ALL_LEXICAL_SCOPE_TYPES,
     _extract_node_type_param_names,
     _extract_scope_local_names,
     _extract_single_node_local_names,
@@ -62,8 +65,10 @@ from pydoppelgangerhunt.fixer._df_exit_protocol import (
 )
 from pydoppelgangerhunt.fixer._df_prov_exprs import (
     _advance_clause_entry_prov,
+    _advance_match_prior_clause_prov,
     _advance_prov_through_for_header,
     _advance_prov_through_opt_expr,
+    _apply_match_subject_taint,
     _merge_prior_clause_guard_and_binds,
 )
 from pydoppelgangerhunt.fixer._df_provenance_walk import (
@@ -141,6 +146,8 @@ class _ModuleStmtDelta(NamedTuple):
     fwd_rem_nonsup: frozenset[str]
     fwd_add_nonsup_inst: frozenset[str]
     fwd_rem_nonsup_inst: frozenset[str]
+    fwd_add_pure_inst: frozenset[str]
+    fwd_rem_pure_inst: frozenset[str]
     fwd_add_mods: frozenset[Tuple[str, str]]
     fwd_rem_mods: frozenset[Tuple[str, str]]
     fwd_add_imps: frozenset[Tuple[str, str]]
@@ -215,6 +222,7 @@ def _apply_forward_delta_to_sets(
     p_susp: Set[str],
     p_nonsup: Set[str],
     p_nonsup_inst: Set[str],
+    p_pure_inst: Set[str],
     p_mods: Set[Tuple[str, str]],
     p_imps: Set[Tuple[str, str]],
     p_wc: Set[Tuple[str, str]],
@@ -233,6 +241,7 @@ def _apply_forward_delta_to_sets(
             (p_susp, d.fwd_rem_susp, d.fwd_add_susp),
             (p_nonsup, d.fwd_rem_nonsup, d.fwd_add_nonsup),
             (p_nonsup_inst, d.fwd_rem_nonsup_inst, d.fwd_add_nonsup_inst),
+            (p_pure_inst, d.fwd_rem_pure_inst, d.fwd_add_pure_inst),
             (p_shad_b, d.fwd_rem_shad_b, d.fwd_add_shad_b),
             (p_shad_n, d.fwd_rem_shad_n, d.fwd_add_shad_n),
             (p_cs_mut, empty_str, d.fwd_cs_mut),
@@ -335,6 +344,7 @@ class _LazyModuleStmtSeedMap(Mapping[int, _SuppressProvenance]):
         p_cs_sup: AbstractSet[str],
         p_cs_susp: AbstractSet[str],
         p_wc: AbstractSet[Tuple[str, str]],
+        p_pure_inst: AbstractSet[str],
     ) -> _SuppressProvenance:
         return _SuppressProvenance(
             frozenset(p_sup),
@@ -353,6 +363,7 @@ class _LazyModuleStmtSeedMap(Mapping[int, _SuppressProvenance]):
             self._patch_scan.has_patch,
             self._patch_scan.rebound_attrs,
             frozenset(p_wc),
+            frozenset(p_pure_inst),
         )
 
     def _ensure_checkpoints(self) -> None:
@@ -366,6 +377,7 @@ class _LazyModuleStmtSeedMap(Mapping[int, _SuppressProvenance]):
                 p_susp: Set[str] = set()
                 p_nonsup: Set[str] = set()
                 p_nonsup_inst: Set[str] = set()
+                p_pure_inst: Set[str] = set()
                 p_mods: Set[Tuple[str, str]] = set()
                 p_imps: Set[Tuple[str, str]] = set()
                 p_wc: Set[Tuple[str, str]] = set()
@@ -393,6 +405,7 @@ class _LazyModuleStmtSeedMap(Mapping[int, _SuppressProvenance]):
                                 p_cs_sup,
                                 p_cs_susp,
                                 p_wc,
+                                p_pure_inst,
                             )
                         )
                     p_star = _apply_forward_delta_to_sets(
@@ -401,6 +414,7 @@ class _LazyModuleStmtSeedMap(Mapping[int, _SuppressProvenance]):
                         p_susp,
                         p_nonsup,
                         p_nonsup_inst,
+                        p_pure_inst,
                         p_mods,
                         p_imps,
                         p_wc,
@@ -453,6 +467,7 @@ class _LazyModuleStmtSeedMap(Mapping[int, _SuppressProvenance]):
         p_susp = set(cp.suspicious_aliases)
         p_nonsup = set(cp.non_suppressors)
         p_nonsup_inst = set(cp.non_suppressor_instances)
+        p_pure_inst = set(cp.pure_non_mutating_instances)
         p_mods = set(cp.stdlib_modules)
         p_imps = set(cp.imported_symbols)
         p_wc = set(cp.wildcard_aliases)
@@ -469,6 +484,7 @@ class _LazyModuleStmtSeedMap(Mapping[int, _SuppressProvenance]):
                 p_susp,
                 p_nonsup,
                 p_nonsup_inst,
+                p_pure_inst,
                 p_mods,
                 p_imps,
                 p_wc,
@@ -493,6 +509,7 @@ class _LazyModuleStmtSeedMap(Mapping[int, _SuppressProvenance]):
             p_cs_sup,
             p_cs_susp,
             p_wc,
+            p_pure_inst,
         )
 
     def _materialize_suffix(self, target_idx: int) -> _SuffixCheckpoint:
@@ -658,6 +675,7 @@ class _ModuleSeedAccumulator:
     cur_all_imps: dict[str, str] = field(default_factory=dict)
     cur_nonsup: Set[str] = field(default_factory=set)
     cur_nonsup_inst: Set[str] = field(default_factory=set)
+    cur_pure_inst: Set[str] = field(default_factory=set)
     cur_mods: dict[str, str] = field(default_factory=dict)
     cur_imps: dict[str, str] = field(default_factory=dict)
     cur_wc: Set[Tuple[str, str]] = field(default_factory=set)
@@ -819,6 +837,7 @@ class _ModuleSeedAccumulator:
                 | self.cur_cs_mut
                 | self.cur_nonsup
                 | self.cur_nonsup_inst
+                | self.cur_pure_inst
                 | self.cur_mods.keys()
                 | self.cur_imps.keys()
                 | {alias for alias, _ in self.cur_wc}
@@ -831,6 +850,7 @@ class _ModuleSeedAccumulator:
         local_susp = frozenset(n for n in eff_names if n in self.cur_susp)
         local_nonsup = frozenset(n for n in eff_names if n in self.cur_nonsup)
         local_nonsup_inst = frozenset(n for n in eff_names if n in self.cur_nonsup_inst)
+        local_pure_inst = frozenset(n for n in eff_names if n in self.cur_pure_inst)
         local_mods = frozenset((n, self.cur_mods[n]) for n in eff_names if n in self.cur_mods)
         local_imps = frozenset((n, self.cur_imps[n]) for n in eff_names if n in self.cur_imps)
         local_wc = frozenset(pair for pair in self.cur_wc if pair[0] in eff_names)
@@ -855,6 +875,7 @@ class _ModuleSeedAccumulator:
             has_exit_patch=self.patch_scan.has_patch,
             rebound_factory_targets=self.patch_scan.rebound_attrs,
             wildcard_aliases=local_wc,
+            pure_non_mutating_instances=local_pure_inst,
         )
         out_cur = _update_suppress_provenance_from_stmt(
             m_stmt,
@@ -873,6 +894,9 @@ class _ModuleSeedAccumulator:
         )
         fwd_add_nonsup_inst, fwd_rem_nonsup_inst = _apply_set_delta(
             self.cur_nonsup_inst, local_nonsup_inst, out_cur.non_suppressor_instances
+        )
+        fwd_add_pure_inst, fwd_rem_pure_inst = _apply_set_delta(
+            self.cur_pure_inst, local_pure_inst, out_cur.pure_non_mutating_instances
         )
         fwd_add_mods, fwd_rem_mods = _apply_map_delta(
             self.cur_mods, local_mods, out_cur.stdlib_modules
@@ -912,6 +936,7 @@ class _ModuleSeedAccumulator:
             or self.cur_susp
             or self.cur_nonsup
             or self.cur_nonsup_inst
+            or self.cur_pure_inst
             or self.cur_mods
             or self.cur_imps
             or self.cur_wc
@@ -932,6 +957,8 @@ class _ModuleSeedAccumulator:
             fwd_rem_nonsup=fwd_rem_nonsup,
             fwd_add_nonsup_inst=fwd_add_nonsup_inst,
             fwd_rem_nonsup_inst=fwd_rem_nonsup_inst,
+            fwd_add_pure_inst=fwd_add_pure_inst,
+            fwd_rem_pure_inst=fwd_rem_pure_inst,
             fwd_add_mods=fwd_add_mods,
             fwd_rem_mods=fwd_rem_mods,
             fwd_add_imps=fwd_add_imps,
@@ -970,6 +997,7 @@ class _ModuleSeedAccumulator:
                 cross_scope_suppressors=frozenset(self.all_cs_sup),
                 cross_scope_suspicious=frozenset(self.all_cs_susp),
                 wildcard_aliases=frozenset(self.cur_wc),
+                pure_non_mutating_instances=frozenset(self.cur_pure_inst),
             ),
             self.patch_scan,
         )
@@ -1007,6 +1035,7 @@ def _build_module_suppress_seed(
         | acc.cur_susp
         | acc.cur_nonsup
         | acc.cur_nonsup_inst
+        | acc.cur_pure_inst
         | acc.cur_mods.keys()
         | acc.cur_all_sup
         | acc.cur_all_susp
@@ -1126,6 +1155,7 @@ def _merge_enclosing_prior_clause_effects(
     enclosing_clause_idx: int,
     prov: _SuppressProvenance,
     *,
+    match_subject_prov: Optional[_SuppressProvenance] = None,
     extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
     strict_with_suppression: bool = False,
     _depth: int = 0,
@@ -1178,11 +1208,14 @@ def _merge_enclosing_prior_clause_effects(
                 )
         return prov
     if is_match_node(stmt):
+        subj_prov = prov if match_subject_prov is None else match_subject_prov
+        subject = getattr(stmt, "subject", None)
         for prior in clauses[:enclosing_clause_idx]:
-            prov = _merge_prior_clause_guard_and_binds(
+            prov = _advance_match_prior_clause_prov(
                 prov,
-                prior.guard_or_header,
-                prior.bound_names,
+                prior,
+                subject,
+                subject_prov=subj_prov,
                 extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
             )
     return prov
@@ -1248,6 +1281,7 @@ def _advance_enclosing_compound_stmt_seed(
         return cls_prov.clear_name(stmt.name)
     is_loop = isinstance(stmt, (ast.While, ast.For, ast.AsyncFor))
     for_post_iter: Optional[_SuppressProvenance] = None
+    match_subject_prov: Optional[_SuppressProvenance] = None
     if isinstance(stmt, ast.ClassDef):
         prov = _advance_prov_through_scope_header(
             stmt,
@@ -1282,6 +1316,7 @@ def _advance_enclosing_compound_stmt_seed(
             allow_positive=True,
             extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
         )
+        match_subject_prov = prov
 
     clauses = _lower_compound_clauses(stmt)
     enclosing_clause_idx = _locate_enclosing_clause_idx(
@@ -1316,14 +1351,24 @@ def _advance_enclosing_compound_stmt_seed(
         clauses,
         enclosing_clause_idx,
         prov,
+        match_subject_prov=match_subject_prov,
         extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
         strict_with_suppression=strict_with_suppression,
         _depth=_depth,
     )
+    entry_bound: Iterable[str] = target_clause.bound_names
+    if is_match_node(stmt):
+        prov, entry_bound = _apply_match_subject_taint(
+            prov,
+            getattr(stmt, "subject", None),
+            target_clause.pattern,
+            target_clause.bound_names,
+            subject_prov=match_subject_prov,
+        )
     prov = _advance_clause_entry_prov(
         prov,
         target_clause.guard_or_header,
-        target_clause.bound_names,
+        entry_bound,
         bind_before_header=is_match_node(stmt),
         extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
     )
@@ -1600,16 +1645,37 @@ def _seed_scope_suppress_aliases_uncached(
         )
         if node.name in node_locals:
             return inner_prov
-        fn_kind = _classify_func_def_ctx_manager_kind(node, outer_prov)
+        fn_kind = _classify_func_def_ctx_manager_kind(
+            node,
+            outer_prov,
+            extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+        )
         if fn_kind is _FuncDefCtxKind.SUPPRESSOR:
             return inner_prov.with_suppressor(node.name, allow_positive=False)
         if fn_kind is _FuncDefCtxKind.SUSPICIOUS:
             return inner_prov.with_suspicious_alias(node.name)
-        return inner_prov
+        return inner_prov.merge_branch_conservative(inner_prov.clear_name(node.name))
+
+    mod_parent_map = _get_scope_parent_map(eff_mod) if eff_mod is not None else None
+
+    def _node_parent_is_class(
+        node: ast.AST, fallback_parent_is_cls: bool
+    ) -> bool:
+        if fallback_parent_is_cls:
+            return True
+        if mod_parent_map is None:
+            return False
+        anc = mod_parent_map.get(node)
+        while anc is not None:
+            if isinstance(anc, _ALL_LEXICAL_SCOPE_TYPES):
+                return isinstance(anc, ast.ClassDef)
+            anc = mod_parent_map.get(anc)
+        return False
 
     for idx_enc, enc in enumerate(enclosing_nodes):
-        parent_is_cls = idx_enc > 0 and isinstance(
-            enclosing_nodes[idx_enc - 1], ast.ClassDef
+        parent_is_cls = _node_parent_is_class(
+            enc,
+            idx_enc > 0 and isinstance(enclosing_nodes[idx_enc - 1], ast.ClassDef),
         )
         if isinstance(enc, ast.ClassDef):
             # Per PEP 227, enclosing class attributes/methods do not bind lexical
@@ -1653,8 +1719,9 @@ def _seed_scope_suppress_aliases_uncached(
             )
 
     if fn_node is not eff_mod:
-        fn_parent_is_cls = bool(enclosing_nodes) and isinstance(
-            enclosing_nodes[-1], ast.ClassDef
+        fn_parent_is_cls = _node_parent_is_class(
+            fn_node,
+            bool(enclosing_nodes) and isinstance(enclosing_nodes[-1], ast.ClassDef),
         )
         prov = _advance_prov_through_scope_header(
             fn_node,

@@ -939,6 +939,18 @@ def _inspect_nbformat_buffer(
     return False, None
 
 
+def _is_unit_source_lines_sliced(
+    unit: Dict[str, Any],
+    source_lines: Sequence[str],
+    is_sliced_lines_fn: Optional[Callable[[Dict[str, Any], Sequence[str]], bool]] = None,
+) -> bool:
+    """Evaluates whether source_lines is pre-sliced, honoring explicit source_lines_is_sliced=False."""
+    if unit.get("source_lines_is_sliced") is False:
+        return False
+    slice_check = is_sliced_lines_fn or is_sliced_unit_source_lines
+    return slice_check(unit, source_lines)
+
+
 def _nb_resolution_from_buffer(
     raw_text: Any,
     cell_idx: int,
@@ -1034,9 +1046,8 @@ def resolve_in_memory_notebook_unit(
         )
         if sl_res is not None:
             return sl_res
-        slice_check = is_sliced_lines_fn or is_sliced_unit_source_lines
         unit_dict = unit if isinstance(unit, dict) else dict(unit)
-        if not slice_check(unit_dict, raw_src_lines):
+        if not _is_unit_source_lines_sliced(unit_dict, raw_src_lines, is_sliced_lines_fn):
             return _InMemoryNotebookResolution(
                 is_invalid=False, cell_lines=None, source_key=None
             )
@@ -1106,7 +1117,6 @@ def resolve_in_memory_unit_full_text(
             is_invalid=True, text=None, blocked_by_lines=False
         )
 
-    slice_check = is_sliced_lines_fn or is_sliced_unit_source_lines
     unit_lines = unit.get("source_lines")
     non_sliced_lines_text: Optional[str] = None
     has_blocking_lines = False
@@ -1121,7 +1131,7 @@ def resolve_in_memory_unit_full_text(
             )
         if nb_state.cell_lines is not None and nb_state.source_key == "source_lines":
             non_sliced_lines_text = "".join(nb_state.cell_lines)
-        elif not slice_check(unit, unit_lines):
+        elif not _is_unit_source_lines_sliced(unit, unit_lines, is_sliced_lines_fn):
             non_sliced_lines_text = "".join(
                 _ensure_trailing_lf(ln) for ln in unit_lines
             )
@@ -1232,11 +1242,8 @@ def extract_unit_source_lines_with_state(
                 n_d,
             )
             return unavailable_placeholder, SourceLinesOrigin.PLACEHOLDER
-        slice_check = is_sliced_lines_fn or is_sliced_unit_source_lines
-        if (
-            not from_source_text
-            and unit.get("source_lines_is_sliced") is not False
-            and slice_check(unit, source_lines)
+        if not from_source_text and _is_unit_source_lines_sliced(
+            unit, source_lines, is_sliced_lines_fn
         ):
             return (
                 [_ensure_trailing_lf(ln) for ln in source_lines],

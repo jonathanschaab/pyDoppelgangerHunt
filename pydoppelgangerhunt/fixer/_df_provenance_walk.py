@@ -30,6 +30,7 @@ from pydoppelgangerhunt._ast_compat import (
 from pydoppelgangerhunt.fixer._df_cfg import (
     _CompoundClause,
     _apply_with_exit_invalidation,
+    _extract_pattern_bound_names,
     _extract_type_alias_or_pattern_name,
     _finally_may_suppress_active_exception,
     _loop_orelse_terminates,
@@ -236,6 +237,55 @@ class _CrossScopeMutationAcc(NamedTuple):
     susp_targets: Set[str]
 
 
+def _iter_nullcontext_enter_result_exprs(
+    expr: ast.AST,
+    prov: _SuppressProvenance,
+) -> Tuple[Tuple[ast.AST, bool], ...]:
+    """Returns candidate (enter_result_expr, is_direct) pairs for a contextlib.nullcontext(...) call."""
+    while isinstance(expr, ast.NamedExpr):
+        expr = expr.value
+    if not isinstance(expr, ast.Call):
+        return ()
+    if _resolve_tracked_factory_qualname(expr.func, prov) != "contextlib.nullcontext":
+        return ()
+    candidates: List[Tuple[ast.AST, bool]] = []
+    all_pos_starred = True
+    for arg in expr.args:
+        if isinstance(arg, ast.Starred):
+            candidates.append((arg.value, False))
+        else:
+            candidates.append((arg, True))
+            all_pos_starred = False
+            break
+    if all_pos_starred:
+        for kw in expr.keywords:
+            if kw.arg == "enter_result":
+                candidates.append((kw.value, True))
+            elif kw.arg is None:
+                candidates.append((kw.value, False))
+    return tuple(candidates)
+
+
+def _classify_nullcontext_enter_result_mode(
+    expr: ast.AST,
+    target: ast.AST,
+    call_prov: _SuppressProvenance,
+    eval_prov: _SuppressProvenance,
+) -> str:
+    """Classifies how a contextlib.nullcontext(...) enter_result taints optional_vars."""
+    candidates = _iter_nullcontext_enter_result_exprs(expr, call_prov)
+    if not candidates:
+        return "clear"
+    mode = "clear"
+    for enter_expr, is_direct in candidates:
+        enter_is_sup = _is_suppress_alias_target_expr(enter_expr, eval_prov)
+        if enter_is_sup and is_direct and isinstance(target, ast.Name):
+            return "suppress"
+        if enter_is_sup or _unpack_fallback_rhs_is_suspicious(enter_expr, eval_prov):
+            mode = "suspicious"
+    return mode
+
+
 def _collect_scope_escaping_into(
     shallow_nodes: Sequence[ast.AST],
     anc_locals: AbstractSet[str],
@@ -332,6 +382,50 @@ def _collect_scope_escaping_into(
                             acc.susp_targets.update(for_targets)
                     elif _unpack_fallback_rhs_is_suspicious(sub.iter, prov):
                         acc.susp_targets.update(for_targets)
+            elif isinstance(sub, (ast.With, ast.AsyncWith)):
+                for item in sub.items:
+                    if item.optional_vars is None:
+                        continue
+                    with_targets = (
+                        _extract_definite_target_names(item.optional_vars) & escaping
+                    )
+                    if not with_targets:
+                        continue
+                    acc.mutated.update(with_targets)
+                    enter_mode = _classify_nullcontext_enter_result_mode(
+                        item.context_expr, item.optional_vars, prov, prov
+                    )
+                    if enter_mode == "suppress":
+                        acc.sup_targets.update(with_targets)
+                    elif enter_mode == "suspicious":
+                        acc.susp_targets.update(with_targets)
+            elif is_match_node(sub):
+                subject = getattr(sub, "subject", None)
+                if isinstance(subject, ast.AST):
+                    subj_is_sup = _is_suppress_alias_target_expr(subject, prov)
+                    subj_is_susp = (
+                        not subj_is_sup
+                        and _unpack_fallback_rhs_is_suspicious(subject, prov)
+                    )
+                    for case in getattr(sub, "cases", ()):
+                        pat = getattr(case, "pattern", None)
+                        pat_names = set(_extract_pattern_bound_names(pat)) & escaping
+                        if not pat_names:
+                            continue
+                        acc.mutated.update(pat_names)
+                        if subj_is_sup:
+                            is_direct_cap = (
+                                pat is not None
+                                and type(pat).__name__ == "MatchAs"
+                                and getattr(pat, "pattern", None) is None
+                                and isinstance(getattr(pat, "name", None), str)
+                            )
+                            if is_direct_cap:
+                                acc.sup_targets.update(pat_names)
+                            else:
+                                acc.susp_targets.update(pat_names)
+                        elif subj_is_susp:
+                            acc.susp_targets.update(pat_names)
             elif isinstance(sub, ast.ExceptHandler) and isinstance(sub.name, str):
                 if sub.name in escaping:
                     acc.mutated.add(sub.name)
@@ -1579,12 +1673,16 @@ def _iter_with_item_provenance_steps(
             else post_expr_prov
         )
         if item.optional_vars is not None:
+            enter_eval_prov = eval_prov.merge_branch_conservative(post_enter_prov)
+            with_leaf_mode = _classify_nullcontext_enter_result_mode(
+                expr_head, item.optional_vars, eval_prov, enter_eval_prov
+            )
             post_item_prov = _advance_prov_through_target_leaves(
                 (item.optional_vars,),
                 post_enter_prov,
                 allow_positive=False,
                 is_conditional=opt_cond,
-                leaf_name_mode="clear",
+                leaf_name_mode=with_leaf_mode,
                 extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
             )
         else:

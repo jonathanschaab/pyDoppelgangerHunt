@@ -7,7 +7,7 @@ import keyword
 import os
 from collections import deque
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from pydoppelgangerhunt._ast_compat import safe_parse_ast
 from pydoppelgangerhunt.fixer._df_cfg import _lower_compound_clauses
@@ -886,17 +886,72 @@ class ModuleDependencyGraph:
 
         if not found and to_canon not in parent:
             return None
+        return self._reconstruct_bfs_path(to_canon, from_canon, parent)
 
-        # Reconstruct path
-        path: List[str] = [to_canon]
-        curr_node = to_canon
-        while curr_node in parent:
-            curr_node = parent[curr_node]
-            path.append(curr_node)
-            if curr_node == from_canon:
+    @staticmethod
+    def _reconstruct_bfs_path(
+        end_state: Any,
+        start_state: Any,
+        parent: Mapping[Any, Any],
+    ) -> List[str]:
+        """Reconstructs a module path from BFS parent links for str or (str, int) states."""
+        path: List[str] = [end_state[0] if isinstance(end_state, tuple) else end_state]
+        curr = end_state
+        while curr in parent:
+            curr = parent[curr]
+            path.append(curr[0] if isinstance(curr, tuple) else curr)
+            if curr == start_state:
                 break
         path.reverse()
         return path
+
+    def _find_cycle_path_with_ancestor_depth(
+        self, start_canon: str, target_canon: str
+    ) -> Optional[List[str]]:
+        """Finds a directed path from start_canon to target_canon, skipping implicit ancestor edges whose package was never exited."""
+        if not start_canon or not target_canon:
+            return None
+        if start_canon == target_canon:
+            return [start_canon]
+
+        target_parts = target_canon.split(".")
+        target_ancestors: Dict[str, int] = {
+            ".".join(target_parts[:i]): i for i in range(1, len(target_parts) + 1)
+        }
+
+        def _shared_depth(mod_name: str) -> int:
+            depth = 0
+            for a_part, b_part in zip(mod_name.split("."), target_parts):
+                if a_part != b_part:
+                    break
+                depth += 1
+            return depth
+
+        start_state: Tuple[str, int] = (start_canon, _shared_depth(start_canon))
+        parent: Dict[Tuple[str, int], Tuple[str, int]] = {}
+        visited: Set[Tuple[str, int]] = {start_state}
+        queue: deque[Tuple[str, int]] = deque([start_state])
+        found_state: Optional[Tuple[str, int]] = None
+
+        while queue:
+            curr, min_depth = queue.popleft()
+            if curr == target_canon:
+                found_state = (curr, min_depth)
+                break
+            for neighbor in self._get_sorted_neighbors(curr):
+                if (curr, neighbor) in self._ancestor_edges:
+                    anc_depth = target_ancestors.get(neighbor)
+                    if anc_depth is not None and min_depth >= anc_depth:
+                        continue
+                next_state = (neighbor, min(min_depth, _shared_depth(neighbor)))
+                if next_state not in visited:
+                    visited.add(next_state)
+                    parent[next_state] = (curr, min_depth)
+                    queue.append(next_state)
+
+        if found_state is None:
+            return None
+        return self._reconstruct_bfs_path(found_state, start_state, parent)
 
     def check_cycle_if_added(
         self, from_mod: str, to_mod: str
@@ -912,18 +967,8 @@ class ModuleDependencyGraph:
         if from_canon == to_canon:
             return [from_mod, to_mod]
 
-        # Implicit ancestor-initialization edges from to_canon (or its ancestor packages)
-        # back to from_canon (or its ancestor packages) do not trigger circular imports
-        # because from_canon's ancestor packages are already loaded or initializing.
-        ignored: Optional[Set[Tuple[str, str]]] = {
-            (u, v)
-            for (u, v) in self._ancestor_edges
-            if (u == to_canon or to_canon.startswith(f"{u}."))
-            and (v == from_canon or from_canon.startswith(f"{v}."))
-        } or None
-
-        existing_path = self.find_cycle_path(
-            from_mod=to_canon, to_mod=from_canon, ignored_edges=ignored
+        existing_path = self._find_cycle_path_with_ancestor_depth(
+            to_canon, from_canon
         )
         if existing_path is not None:
             return [from_mod] + existing_path
@@ -940,8 +985,8 @@ class ModuleDependencyGraph:
                 prefix = ".".join(parts[:i])
                 prefix_canon = self.canonicalize_module_name(prefix)
                 if prefix_canon != from_canon and not from_canon.startswith(f"{prefix_canon}."):
-                    prefix_path = self.find_cycle_path(
-                        from_mod=prefix_canon, to_mod=from_canon, ignored_edges=ignored
+                    prefix_path = self._find_cycle_path_with_ancestor_depth(
+                        prefix_canon, from_canon
                     )
                     if prefix_path is not None:
                         return [from_mod, to_mod] + prefix_path

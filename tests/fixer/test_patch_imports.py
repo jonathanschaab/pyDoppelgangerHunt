@@ -3514,3 +3514,135 @@ def test_queued_host_typing_collisions_slot_any_reversed_guarded_and_unresolvabl
             "def _shared():\n    from .. import util\n    return util()\n",
             [("pkg.sub.a", False), ("pkg.b", False)],
         )
+
+
+def test_helper_insertion_snapping_host_guarded_import_typing_collision_and_kwonly_posonly(
+    tmp_path: Path,
+) -> None:
+    """Verifies top-level helper insertion snapping, reversed host guarded imports, slot-aligned Any collisions, and kwonly/posonly checks."""
+    from pydoppelgangerhunt.fixer._patch_delegation import (  # pylint: disable=import-outside-toplevel,protected-access
+        _FilePatchPlan,
+        _find_safe_module_helper_insertion_index,
+    )
+    from pydoppelgangerhunt.fixer._patch_imports import (  # pylint: disable=import-outside-toplevel,protected-access
+        _collect_host_missing_imports,
+    )
+    from pydoppelgangerhunt.fixer.synthesis import (  # pylint: disable=import-outside-toplevel
+        synthesize_shared_helper_code,
+    )
+
+    # 1. Helper insertion snaps before enclosing compound statement rather than splitting it
+    mod_lines = [
+        "items = [1, 2, 3]\n",
+        "if items:\n",
+        "    res1 = _shared_c1_c2(items)\n",
+        "import os\n",
+        "res2 = _shared_c1_c2(items)\n",
+    ]
+    idx = _find_safe_module_helper_insertion_index(
+        mod_lines,
+        ["def _shared_c1_c2(items):\n    return [x * 2 + 1 for x in items]\n"],
+        max_line=3,
+    )
+    assert idx == 1
+    sf = tmp_path / "script.py"
+    sf.write_text(
+        "items = [1, 2, 3]\n"
+        "if items:\n"
+        "    res1 = [x * 2 + 1 for x in items]\n"
+        "import os\n"
+        "res2 = [x * 2 + 1 for x in items]\n",
+        encoding="utf-8",
+    )
+    patch = generate_refactoring_patch(
+        [
+            (
+                1.0,
+                {"file": str(sf), "name": "c1", "kind": "comprehension", "start": 3, "end": 3},
+                {"file": str(sf), "name": "c2", "kind": "comprehension", "start": 5, "end": 5},
+            )
+        ],
+        repo_root=str(tmp_path),
+        replace_clones=True,
+    )
+    assert "def _shared_c1_c2" in patch
+
+    # 2. Existing host with guarded import before unconditional sibling still emits missing submodule import
+    host_src = "USE_NET = False\nif USE_NET:\n    import urllib.request\nimport urllib.parse\n"
+    caller_src = (
+        "import urllib.request\nimport urllib.parse\n\n"
+        "def f(u):\n    return urllib.request.Request(urllib.parse.quote(u))\n"
+    )
+    hp = _FilePatchPlan(tmp_path / "_common.py", "_common.py", host_src, is_new_file=False)
+    missing = _collect_host_missing_imports(
+        host_plan=hp,
+        helper_code="def _shared(u):\n    return urllib.request.Request(urllib.parse.quote(u))\n",
+        scope={"globals": [], "local_imports": []},
+        source_texts=[(caller_src, "mod_a", False), (caller_src, "mod_b", False)],
+        host_mod="_common",
+    )
+    assert "import urllib.request" in missing
+
+    # 3. Synthesized Any collisions caught across *args+kwonly, free-var+kwonly, and swapped positional params
+    collision_cases = [
+        (
+            "vararg_kwonly.py",
+            "Any = 42\n\ndef f1(*args, b: Any) -> int:\n    res = len(args) + hash(b)\n    return res * 2\n\n"
+            "def f2(*args, b: Any) -> int:\n    res = len(args) + hash(b)\n    return res * 2\n",
+            (3, 5),
+            (7, 9),
+        ),
+        (
+            "free_kwonly.py",
+            "Any = 42\nc = 10\n\ndef f1(*, b: Any) -> int:\n    res = c + hash(b)\n    return res * 2\n\n"
+            "def f2(*, b: Any) -> int:\n    res = c + hash(b)\n    return res * 2\n",
+            (4, 6),
+            (8, 10),
+        ),
+        (
+            "swapped_any.py",
+            "Any = 42\n\ndef f1(a: Any, b: int) -> int:\n    res = hash(a) - len(str(b))\n    return res * 2\n\n"
+            "def f2(b: Any, a: str) -> int:\n    res = hash(b) - len(str(a))\n    return res * 2\n",
+            (3, 5),
+            (7, 9),
+        ),
+    ]
+    for fname, src, (s1, e1), (s2, e2) in collision_cases:
+        p = tmp_path / fname
+        p.write_text(src, encoding="utf-8")
+        c_patch = generate_refactoring_patch(
+            [
+                (
+                    1.0,
+                    {"file": str(p), "name": "f1", "kind": "function", "start": s1, "end": e1},
+                    {"file": str(p), "name": "f2", "kind": "function", "start": s2, "end": e2},
+                )
+            ],
+            repo_root=str(tmp_path),
+            replace_clones=True,
+        )
+        assert "def _shared_f1_f2" not in c_patch, fname
+
+    # 4. kwonly + **kwargs rejects paired PEP 570 posonly or free-var parameters
+    src_posonly = (
+        "def f1(*, a: int, **kwargs: int) -> int:\n    res = a + len(kwargs)\n    return res * 2\n\n"
+        "def f2(a: int, /, **kwargs: int) -> int:\n    res = a + len(kwargs)\n    return res * 2\n"
+    )
+    assert (
+        synthesize_shared_helper_code(
+            {"file": "p.py", "name": "f1", "kind": "function", "start": 1, "end": 3, "source_text": src_posonly},
+            {"file": "p.py", "name": "f2", "kind": "function", "start": 5, "end": 7, "source_text": src_posonly},
+        )
+        == ""
+    )
+    src_free = (
+        "a = 10\n\ndef f1(*, a: int, **kwargs: int) -> int:\n    res = a + len(kwargs)\n    return res * 2\n\n"
+        "def f2(**kwargs: int) -> int:\n    res = a + len(kwargs)\n    return res * 2\n"
+    )
+    assert (
+        synthesize_shared_helper_code(
+            {"file": "f.py", "name": "f1", "kind": "function", "start": 3, "end": 5, "source_text": src_free},
+            {"file": "f.py", "name": "f2", "kind": "function", "start": 7, "end": 9, "source_text": src_free},
+        )
+        == ""
+    )

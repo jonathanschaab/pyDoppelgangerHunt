@@ -525,6 +525,7 @@ def load_baseline(baseline_path: str) -> BaselineFingerprints:
         corpus_calibration: Optional[Dict[str, Any]] = None
         calib_cfg_hash: Optional[str] = None
         raw_explicit_hash: Optional[str] = None
+        raw_hash_absent = True
         explicit_hash_was_valid = False
         calib_commit: Optional[str] = None
         if isinstance(raw_calib, dict):
@@ -548,12 +549,18 @@ def load_baseline(baseline_path: str) -> BaselineFingerprints:
             max_idx_freq = normalize_calibration_max_index_frequency(raw_calib)
 
             raw_hash = raw_calib.get("config_hash")
+            raw_hash_absent = not isinstance(raw_hash, str) or not raw_hash.strip()
             raw_explicit_hash = _safe_hex_hash(raw_hash, (64,))
             raw_expected_hash = compute_calibration_config_hash(raw_calib)
             explicit_hash_was_valid = (
                 raw_explicit_hash is not None and raw_explicit_hash == raw_expected_hash
             )
-            calib_cfg_hash = raw_explicit_hash or raw_expected_hash
+            if raw_explicit_hash is not None:
+                calib_cfg_hash = raw_explicit_hash
+            elif isinstance(raw_hash, str) and raw_hash.strip():
+                calib_cfg_hash = raw_hash.strip()
+            else:
+                calib_cfg_hash = raw_expected_hash
 
             raw_commit = raw_calib.get("recorded_commit")
             calib_commit = _safe_hex_hash(raw_commit, (40, 64))
@@ -570,7 +577,10 @@ def load_baseline(baseline_path: str) -> BaselineFingerprints:
             _attach_calibration_flags(corpus_calibration, raw_calib)
             _attach_reduction_metrics(corpus_calibration, raw_calib)
 
-        top_cfg_hash = calib_cfg_hash or _safe_hex_hash(data.get("config_hash"), (64,))
+        top_cfg_hash = (
+            _safe_hex_hash(calib_cfg_hash, (64,))
+            or _safe_hex_hash(data.get("config_hash"), (64,))
+        )
         top_commit = calib_commit or _safe_hex_hash(data.get("recorded_commit"), (40, 64))
 
         raw_path_basis = data.get("path_basis")
@@ -610,7 +620,7 @@ def load_baseline(baseline_path: str) -> BaselineFingerprints:
                 scope_backfilled = True
             if "target" not in corpus_calibration and top_target:
                 corpus_calibration["target"] = top_target
-            if raw_explicit_hash is None or (explicit_hash_was_valid and scope_backfilled):
+            if raw_hash_absent or (explicit_hash_was_valid and scope_backfilled):
                 recomputed_hash = compute_calibration_config_hash(corpus_calibration)
                 if not calib_cfg_hash or calib_cfg_hash != recomputed_hash:
                     calib_cfg_hash = recomputed_hash
@@ -1210,6 +1220,22 @@ def _match_exact_and_namespaced_passes(
     return None
 
 
+def _extract_record_structural_hashes(rec: Dict[str, Any]) -> Tuple[str, str]:
+    """Extracts endpoint structural hashes from explicit fields or fingerprint fallbacks."""
+    h_a = str(rec.get("hash_a") or "")
+    h_b = str(rec.get("hash_b") or "")
+    if (not h_a or not h_b) and rec.get("structural_fingerprint"):
+        _, p_ha, _, p_hb = _parse_structural_fingerprint(str(rec["structural_fingerprint"]))
+        h_a = h_a or p_ha
+        h_b = h_b or p_hb
+    if (not h_a or not h_b) and rec.get("pure_structural_fingerprint"):
+        parts = str(rec["pure_structural_fingerprint"]).split(" <===> ")
+        if len(parts) == 2:
+            h_a = h_a or parts[0]
+            h_b = h_b or parts[1]
+    return h_a, h_b
+
+
 def _match_structural_and_boundary_passes(
     unconsumed: List[Dict[str, Any]],
     *,
@@ -1266,17 +1292,7 @@ def _match_structural_and_boundary_passes(
         if consumed_ids is not None and id(rec) in consumed_ids:
             continue
         if rec.get("pure_structural_fingerprint") == c_pure_sfp:
-            h_a = str(rec.get("hash_a", ""))
-            h_b = str(rec.get("hash_b", ""))
-            if (not h_a or not h_b) and rec.get("structural_fingerprint"):
-                _, p_ha, _, p_hb = _parse_structural_fingerprint(str(rec["structural_fingerprint"]))
-                h_a = h_a or p_ha
-                h_b = h_b or p_hb
-            if (not h_a or not h_b) and rec.get("pure_structural_fingerprint"):
-                parts = str(rec["pure_structural_fingerprint"]).split(" <===> ")
-                if len(parts) == 2:
-                    h_a = h_a or parts[0]
-                    h_b = h_b or parts[1]
+            h_a, h_b = _extract_record_structural_hashes(rec)
             if h_a and h_b and h_a != h_b:
                 if not rec.get("name_a") or _record_matches_names(rec, c_names):
                     return rec
@@ -2034,10 +2050,7 @@ def _evaluate_single_prune_record(
     if not f_a and not f_b:
         f_a, _, _, f_b, _, _ = _extract_record_endpoint_data(item)
 
-    h_a = str(item.get("hash_a", ""))
-    h_b = str(item.get("hash_b", ""))
-    if not h_a and not h_b and item.get("structural_fingerprint"):
-        _, h_a, _, h_b = _parse_structural_fingerprint(str(item["structural_fingerprint"]))
+    h_a, h_b = _extract_record_structural_hashes(item)
 
     (
         r_repo_fa,
@@ -2132,13 +2145,13 @@ def _update_pruned_calibration_metadata(
         prior_valid_or_absent = (
             not prior_hash or prior_hash == compute_calibration_config_hash(calib_entry)
         )
-        target_rel = data.get("target_repo_relative")
-        if target_rel:
-            if not calib_entry.get("target_repo_relative"):
-                calib_entry["target_repo_relative"] = target_rel
-            if not calib_entry.get("scope"):
-                calib_entry["scope"] = target_rel
         if prior_valid_or_absent:
+            target_rel = data.get("target_repo_relative")
+            if target_rel:
+                if not calib_entry.get("target_repo_relative"):
+                    calib_entry["target_repo_relative"] = target_rel
+                if not calib_entry.get("scope"):
+                    calib_entry["scope"] = target_rel
             recomputed_calib_hash = compute_calibration_config_hash(calib_entry)
             calib_entry["config_hash"] = recomputed_calib_hash
             data["config_hash"] = recomputed_calib_hash

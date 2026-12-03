@@ -907,17 +907,24 @@ def _collect_target_names(target: ast.AST, *, mode: str) -> Set[str]:
                 if curr.generators:
                     stack.append((curr.generators[0].iter, True))
                     comp_targets: Set[str] = set()
-                    comp_exprs: List[ast.AST] = []
                     for g_idx, gen in enumerate(curr.generators):
                         if g_idx > 0:
-                            comp_exprs.append(gen.iter)
+                            names.update(
+                                _collect_target_names(gen.iter, mode="receiver")
+                                - comp_targets
+                            )
                         comp_targets.update(_extract_target_bound_names(gen.target))
-                        comp_exprs.extend(gen.ifs)
-                    if isinstance(curr, ast.DictComp):
-                        comp_exprs.extend((curr.key, curr.value))
-                    else:
-                        comp_exprs.append(curr.elt)
-                    for comp_e in comp_exprs:
+                        for if_expr in gen.ifs:
+                            names.update(
+                                _collect_target_names(if_expr, mode="receiver")
+                                - comp_targets
+                            )
+                    body_exprs: Tuple[ast.AST, ...] = (
+                        (curr.key, curr.value)
+                        if isinstance(curr, ast.DictComp)
+                        else (curr.elt,)
+                    )
+                    for comp_e in body_exprs:
                         names.update(
                             _collect_target_names(comp_e, mode="receiver") - comp_targets
                         )

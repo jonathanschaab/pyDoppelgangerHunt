@@ -870,7 +870,9 @@ class CanonicalPathResolver:
             dt_keys = getattr(diff_keys, "diff_target_keys")
         if dr_keys is None and hasattr(diff_keys, "diff_repo_keys"):
             dr_keys = getattr(diff_keys, "diff_repo_keys")
-        if dt_keys is None and self.diff_target_keys is not None:
+        if (dt_keys is None or dr_keys is None) and (
+            self.diff_target_keys is not None or self.diff_repo_keys is not None
+        ):
             if self._bound_diff_id is not None and self._bound_diff_id == id(diff_keys):
                 cached = self._tagged_keys_cache
                 bound_valid = (
@@ -883,8 +885,10 @@ class CanonicalPathResolver:
                     )
                 )
                 if bound_valid:
-                    dt_keys = self.diff_target_keys
-                    dr_keys = self.diff_repo_keys
+                    if dt_keys is None:
+                        dt_keys = self.diff_target_keys
+                    if dr_keys is None:
+                        dr_keys = self.diff_repo_keys
         return dt_keys, dr_keys
 
     def _probe_keys_in_diff(

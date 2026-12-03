@@ -268,6 +268,7 @@ _ARG_RESTRICTED_FACTORY_QUALS: frozenset[str] = frozenset(
         "asyncio.Condition",
         "sqlite3.connect",
         "builtins.open",
+        "__builtins__.open",
         "io.open",
         "io.FileIO",
     }

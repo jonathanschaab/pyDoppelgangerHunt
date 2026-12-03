@@ -707,6 +707,15 @@ class _ScopeVisitor(ast.NodeVisitor):
             self._record_store_name(node.name)
         for stmt in node.body:
             self.visit(stmt)
+        if (
+            node.name
+            and isinstance(node.name, str)
+            and self._scope_stack
+            and self._scope_stack[-1].is_class
+            and node.name not in self._scope_stack[-1].globals
+            and node.name not in self._scope_stack[-1].nonlocals
+        ):
+            self._scope_stack[-1].names.discard(node.name)
 
     def visit_Assign(self, node: ast.Assign) -> None:
         self.visit(node.value)

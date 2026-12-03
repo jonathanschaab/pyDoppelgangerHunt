@@ -142,6 +142,7 @@ _TYPING_NON_TYPE_CALLABLES: FrozenSet[str] = frozenset(
         "TypeVar",
         "ParamSpec",
         "TypeVarTuple",
+        "TYPE_CHECKING",
     }
 )
 
@@ -345,7 +346,9 @@ def _extract_target_names(target: ast.AST) -> Set[str]:
     }
 
 
-def _collect_scope_bound_names(stmts: Sequence[ast.stmt]) -> Tuple[Set[str], Set[str]]:
+def _collect_scope_bound_names(
+    stmts: Sequence[ast.stmt], *, include_bare_annassign: bool = True
+) -> Tuple[Set[str], Set[str]]:
     """Collects (all_bound, non_import_bound) names directly within a block.
 
     Does not descend into nested callable/class scopes or treat comprehension
@@ -383,6 +386,14 @@ def _collect_scope_bound_names(stmts: Sequence[ast.stmt]) -> Tuple[Set[str], Set
             for alias in node.names:
                 if alias.name != "*":
                     all_bound.add(alias.asname or alias.name.split(".", 1)[0])
+            continue
+        if (
+            not include_bare_annassign
+            and isinstance(node, ast.AnnAssign)
+            and node.value is None
+            and isinstance(node.target, ast.Name)
+        ):
+            stack.append(node.annotation)
             continue
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             all_bound.add(node.id)
@@ -470,6 +481,7 @@ def _extract_string_quote_delim(raw_token: str) -> str:
 def _find_py312_pep701_fstring_errors(text: str, rel_path: str) -> List[str]:
     """Detects Python 3.12+ PEP 701 f-string syntax (quote reuse, backslashes, comments, newlines)."""
     fstart_tok = getattr(tokenize, "FSTRING_START", None)
+    fmiddle_tok = getattr(tokenize, "FSTRING_MIDDLE", None)
     fend_tok = getattr(tokenize, "FSTRING_END", None)
     if fstart_tok is None or fend_tok is None:
         return []
@@ -493,13 +505,13 @@ def _find_py312_pep701_fstring_errors(text: str, rel_path: str) -> List[str]:
             line_no = tok.start[0]
             if tok_type == fstart_tok:
                 delim = _extract_string_quote_delim(tok_str)
-                if f_stack and f_stack[-1][1] > 0:
-                    if any(outer_q in delim for outer_q, _ in f_stack):
-                        _add_err(
-                            line_no,
-                            "quote",
-                            "PEP 701 f-string quote reuse inside '{...}' requires Python 3.12+",
-                        )
+                active_outer_qs = [q for q, depth in f_stack if depth > 0]
+                if active_outer_qs and any(oq in tok_str for oq in active_outer_qs):
+                    _add_err(
+                        line_no,
+                        "quote",
+                        "PEP 701 f-string quote reuse inside '{...}' requires Python 3.12+",
+                    )
                 f_stack.append((delim, 0))
             elif tok_type == fend_tok:
                 if f_stack:
@@ -511,15 +523,18 @@ def _find_py312_pep701_fstring_errors(text: str, rel_path: str) -> List[str]:
                 elif tok_type == tokenize.OP and tok_str == "}":
                     outer_q, depth = f_stack[-1]
                     f_stack[-1] = (outer_q, max(0, depth - 1))
-                elif f_stack[-1][1] > 0:
-                    if tok_type == tokenize.STRING:
-                        s_delim = _extract_string_quote_delim(tok_str)
-                        if any(outer_q in s_delim for outer_q, _ in f_stack):
-                            _add_err(
-                                line_no,
-                                "quote",
-                                "PEP 701 f-string quote reuse inside '{...}' requires Python 3.12+",
-                            )
+                else:
+                    active_outer_qs = [q for q, depth in f_stack if depth > 0]
+                    if not active_outer_qs:
+                        continue
+                    if tok_type in (tokenize.STRING, fmiddle_tok) and any(
+                        oq in tok_str for oq in active_outer_qs
+                    ):
+                        _add_err(
+                            line_no,
+                            "quote",
+                            "PEP 701 f-string quote reuse inside '{...}' requires Python 3.12+",
+                        )
                     if "\\" in tok_str:
                         _add_err(
                             line_no,
@@ -532,9 +547,9 @@ def _find_py312_pep701_fstring_errors(text: str, rel_path: str) -> List[str]:
                             "comment",
                             "PEP 701 comment inside f-string '{...}' expression requires Python 3.12+",
                         )
-                    elif tok_type == tokenize.NL and any(
-                        len(outer_q) == 1 for outer_q, _ in f_stack
-                    ):
+                    if (
+                        tok_type == tokenize.NL or "\n" in tok_str or "\r" in tok_str
+                    ) and any(len(oq) == 1 for oq in active_outer_qs):
                         _add_err(
                             line_no,
                             "newline",
@@ -545,17 +560,93 @@ def _find_py312_pep701_fstring_errors(text: str, rel_path: str) -> List[str]:
     return errors
 
 
-def _find_py311_starred_subscript_errors(tree: ast.AST, rel_path: str) -> List[str]:
+def _slice_utf8_source_span(
+    line_bytes: Sequence[bytes],
+    start_line: int,
+    start_col: int,
+    end_line: int,
+    end_col: int,
+) -> Optional[str]:
+    """Extracts the UTF-8 source slice between 1-based AST (line, byte_col) coordinates."""
+    if (
+        start_line < 1
+        or end_line < start_line
+        or end_line > len(line_bytes)
+        or start_col < 0
+        or end_col < 0
+    ):
+        return None
+    if start_line == end_line:
+        chunk = line_bytes[start_line - 1][start_col:end_col]
+    else:
+        parts = [
+            line_bytes[start_line - 1][start_col:],
+            *line_bytes[start_line : end_line - 1],
+            line_bytes[end_line - 1][:end_col],
+        ]
+        chunk = b"".join(parts)
+    return chunk.decode("utf-8", errors="replace")
+
+
+def _is_unparenthesized_starred_tuple_slice(
+    slc: ast.Tuple, line_bytes: Sequence[bytes]
+) -> bool:
+    """Returns True when an ast.Tuple subscript slice has a direct ast.Starred outside parentheses."""
+    first_star = next((elt for elt in slc.elts if isinstance(elt, ast.Starred)), None)
+    if first_star is None:
+        return False
+    s_line = getattr(slc, "lineno", None)
+    s_col = getattr(slc, "col_offset", None)
+    e_line = getattr(first_star, "lineno", None)
+    e_col = getattr(first_star, "col_offset", None)
+    if not (
+        isinstance(s_line, int)
+        and isinstance(s_col, int)
+        and isinstance(e_line, int)
+        and isinstance(e_col, int)
+    ):
+        return True
+    prefix = _slice_utf8_source_span(line_bytes, s_line, s_col, e_line, e_col)
+    if prefix is None:
+        return True
+    if not prefix.strip():
+        return True
+    depth = 0
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(prefix).readline):
+            if tok.type == tokenize.OP:
+                if tok.string in ("(", "[", "{"):
+                    depth += 1
+                elif tok.string in (")", "]", "}"):
+                    depth = max(0, depth - 1)
+    except (tokenize.TokenError, IndentationError):
+        return depth == 0
+    return depth == 0
+
+
+def _find_py311_starred_subscript_errors(
+    tree: ast.AST, rel_path: str, text: str = ""
+) -> List[str]:
     """Detects Python 3.11+ PEP 646 starred expressions inside subscript slices."""
     errors: List[str] = []
+    line_bytes: Optional[List[bytes]] = None
     for node in ast.walk(tree):
         if not isinstance(node, ast.Subscript):
             continue
         slc = node.slice
-        has_starred = isinstance(slc, ast.Starred) or (
-            isinstance(slc, ast.Tuple)
-            and any(isinstance(elt, ast.Starred) for elt in slc.elts)
-        )
+        if isinstance(slc, ast.Starred):
+            has_starred = True
+        elif isinstance(slc, ast.Tuple) and any(
+            isinstance(elt, ast.Starred) for elt in slc.elts
+        ):
+            if text:
+                if line_bytes is None:
+                    line_bytes = [ln.encode("utf-8") for ln in text.splitlines(keepends=True)]
+                has_starred = _is_unparenthesized_starred_tuple_slice(slc, line_bytes)
+            else:
+                has_starred = True
+        else:
+            has_starred = False
         if has_starred:
             lineno = getattr(node, "lineno", 1) or 1
             errors.append(
@@ -726,14 +817,14 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
                 return True
             resolved = self._resolve_call_target(expr.id)
             if resolved and "." in resolved:
-                mod, attr = resolved.split(".", 1)
+                mod, attr = resolved.rsplit(".", 1)
                 if mod in ("typing", "typing_extensions", "collections.abc"):
                     return attr not in _TYPING_NON_TYPE_CALLABLES
             return False
         if isinstance(expr, ast.Attribute):
             resolved = self._resolve_call_target(_call_target_name(expr))
             if resolved and "." in resolved:
-                mod, attr = resolved.split(".", 1)
+                mod, attr = resolved.rsplit(".", 1)
                 if mod in ("typing", "typing_extensions", "collections.abc"):
                     return attr not in _TYPING_NON_TYPE_CALLABLES
             return False
@@ -768,7 +859,9 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
             self._in_annotation -= 1
 
     def visit_Module(self, node: ast.Module) -> None:
-        all_bound, non_imp = _collect_scope_bound_names(node.body)
+        all_bound, non_imp = _collect_scope_bound_names(
+            node.body, include_bare_annassign=False
+        )
         self._push_scope("module", all_bound, non_imp)
         try:
             self.generic_visit(node)
@@ -853,7 +946,9 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
         try:
             for stmt in node.body:
                 self.visit(stmt)
-                s_all, s_non_imp = _collect_scope_bound_names([stmt])
+                s_all, s_non_imp = _collect_scope_bound_names(
+                    [stmt], include_bare_annassign=False
+                )
                 self._bound_scopes[-1].update(s_all)
                 self._non_import_locals[-1].update(s_non_imp)
         finally:
@@ -1211,10 +1306,11 @@ class _Py39RuntimeVisitor(ast.NodeVisitor):
                 tv_exprs: List[ast.AST] = list(node.args[1:])
                 for kw in node.keywords:
                     if kw.arg == "default":
-                        self._report(
-                            node,
-                            "typing.TypeVar(..., default=...) requires Python 3.13+",
-                        )
+                        if target != "typing_extensions.TypeVar":
+                            self._report(
+                                node,
+                                "typing.TypeVar(..., default=...) requires Python 3.13+",
+                            )
                         tv_exprs.append(kw.value)
                     elif kw.arg == "bound":
                         tv_exprs.append(kw.value)
@@ -1285,7 +1381,9 @@ def check_paths(
                 continue
             syntax_errors.extend(_find_py310_parenthesized_with_errors(text, rel_str))
             syntax_errors.extend(_find_py312_pep701_fstring_errors(text, rel_str))
-            syntax_errors.extend(_find_py311_starred_subscript_errors(tree, rel_str))
+            syntax_errors.extend(
+                _find_py311_starred_subscript_errors(tree, rel_str, text=text)
+            )
             visitor = _Py39RuntimeVisitor(
                 rel_str, has_future_annotations=_has_future_annotations(tree)
             )

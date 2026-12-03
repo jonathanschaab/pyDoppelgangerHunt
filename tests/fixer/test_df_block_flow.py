@@ -2358,3 +2358,99 @@ def test_block_assignment_bare_annassign_assert_and_conditional_with_target() ->
     w_def, w_cond = _analyze_block_assignment(with_stmts)
     assert "x" not in w_def
     assert "x" not in w_cond
+
+
+def test_abrupt_finally_and_mid_handler_deletions_preserved() -> None:
+    """Verifies abrupt-path finally deletions survive normal bindings and mid-handler deletions reach handlers/finally."""
+    from pydoppelgangerhunt.fixer._df_block_flow import (  # pylint: disable=import-outside-toplevel,protected-access
+        _analyze_block_assignment,
+    )
+    from pydoppelgangerhunt.fixer.scope import (  # pylint: disable=import-outside-toplevel
+        inspect_single_unit_scope,
+    )
+
+    src_abrupt = (
+        "import contextlib\n"
+        "try:\n"
+        "    risky()\n"
+        "    x = 10\n"
+        "    z = 1\n"
+        "finally:\n"
+        "    if cond:\n"
+        "        with contextlib.suppress(Exception):\n"
+        "            _ = z\n"
+        "            return 0\n"
+        "        del x\n"
+    )
+    may_a: set[str] = set()
+    live_a: set[str] = set()
+    _analyze_block_assignment(ast.parse(src_abrupt).body, may_deleted=may_a, live_in_deleted=live_a)
+    assert "x" in may_a
+
+    src_rebound = (
+        "import contextlib\n\n"
+        "def f(risky, cond):\n"
+        "    x = 1\n"
+        "    try:\n"
+        "        risky()\n"
+        "        del x\n"
+        "        x = 10\n"
+        "        z = 1\n"
+        "    finally:\n"
+        "        if cond:\n"
+        "            with contextlib.suppress(Exception):\n"
+        "                _ = z\n"
+        "                return 0\n"
+        "            del x\n"
+        "    return x\n"
+    )
+    sc = inspect_single_unit_scope(
+        {
+            "file": "abrupt.py",
+            "kind": "compound_block",
+            "start": 5,
+            "end": 15,
+            "source_text": src_rebound,
+        }
+    )
+    assert "deleted_output" in sc["control_flow_hazards"]
+
+    src_mid_fin = (
+        "import contextlib\n"
+        "x = 1\n"
+        "try:\n"
+        "    risky()\n"
+        "except ValueError:\n"
+        "    del x\n"
+        "    maybe_fail()\n"
+        "    x = 2\n"
+        "finally:\n"
+        "    with contextlib.suppress(Exception):\n"
+        "        _ = x\n"
+        "        return 0\n"
+        "    del z\n"
+    )
+    may_b: set[str] = set()
+    live_b: set[str] = set()
+    _analyze_block_assignment(ast.parse(src_mid_fin).body, may_deleted=may_b, live_in_deleted=live_b)
+    assert "z" in may_b and "z" in live_b
+
+    if sys.version_info >= (3, 11):
+        src_trystar = (
+            "import contextlib\n"
+            "x = 1\n"
+            "try:\n"
+            "    risky()\n"
+            "except* ValueError:\n"
+            "    del x\n"
+            "    maybe_fail()\n"
+            "    x = 2\n"
+            "except* KeyError:\n"
+            "    with contextlib.suppress(Exception):\n"
+            "        _ = x\n"
+            "        y = 1\n"
+            "    del y\n"
+        )
+        live_ts: set[str] = set()
+        _analyze_block_assignment(ast.parse(src_trystar).body, live_in_deleted=live_ts)
+        assert "y" in live_ts

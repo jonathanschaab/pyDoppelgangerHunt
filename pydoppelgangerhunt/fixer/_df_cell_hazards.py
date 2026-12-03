@@ -178,7 +178,10 @@ from pydoppelgangerhunt.fixer._df_visitors import (
 )
 from pydoppelgangerhunt.fixer._df_suppress_prov import _SAFE_EXCEPTION_TYPE_NAMES
 from pydoppelgangerhunt.fixer._df_with_rules import _is_non_raising_store_target
-from pydoppelgangerhunt.parser import _node_is_effectively_async
+from pydoppelgangerhunt.parser import (
+    _node_is_effectively_async,
+    iter_nested_scope_header_nodes,
+)
 
 __all__ = [
     "_HEURISTIC_GLOBAL_SAFE_BUILTINS",
@@ -341,13 +344,13 @@ def _collect_unshadowed_chain_closure_info(
         unshadowed_fn_locals = set(info.fn_locals) - inner_shadowed
         chain_locals.update(unshadowed_fn_locals)
         concurrent_vars.update(
-            unshadowed_fn_locals & (set(info.concurrent_sibling_vars) - inner_shadowed)
+            chain_locals & (set(info.concurrent_sibling_vars) - inner_shadowed)
         )
         post_reads.update(
-            unshadowed_fn_locals & (set(info.post_reads) - inner_shadowed)
+            chain_locals & (set(info.post_reads) - inner_shadowed)
         )
         loop_mutated.update(
-            unshadowed_fn_locals & (set(info.loop_mutated) - inner_shadowed)
+            chain_locals & (set(info.loop_mutated) - inner_shadowed)
         )
     sib_closures = _propagate_lexically_scoped_chain_closures(
         chain_infos, len(chain_infos) - 1
@@ -537,15 +540,24 @@ def _extract_pep227_class_skipping_free_reads(
         curr = stack.pop()
         if isinstance(
             curr,
-            (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, *_COMPREHENSION_TYPES),
+            (
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+                ast.Lambda,
+                ast.ClassDef,
+                *_COMPREHENSION_TYPES,
+            ),
         ):
             reads.update(
                 _extract_nested_scope_free_reads(
                     curr, include_header=False, include_body=True
                 )
             )
-            if isinstance(curr, _COMPREHENSION_TYPES) and curr.generators:
-                stack.append(curr.generators[0].iter)
+            if isinstance(curr, _COMPREHENSION_TYPES):
+                if curr.generators:
+                    stack.append(curr.generators[0].iter)
+            else:
+                stack.extend(iter_nested_scope_header_nodes(curr))
             continue
         if is_type_alias_node(curr):
             reads.update(_extract_type_alias_free_reads(curr))
@@ -1783,12 +1795,13 @@ def _expr_can_raise_before_later_eval(expr: ast.AST) -> bool:
     """Returns True when evaluating expr can raise or execute arbitrary code before later sibling expressions."""
     if isinstance(expr, (ast.Constant, ast.Name)):
         return False
-    if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+    if isinstance(expr, (ast.Tuple, ast.List)):
         return any(_expr_can_raise_before_later_eval(e) for e in expr.elts)
+    if isinstance(expr, ast.Set):
+        return any(not isinstance(e, ast.Constant) for e in expr.elts)
     if isinstance(expr, ast.Dict):
         return any(
-            (k is not None and _expr_can_raise_before_later_eval(k))
-            or _expr_can_raise_before_later_eval(v)
+            not isinstance(k, ast.Constant) or _expr_can_raise_before_later_eval(v)
             for k, v in zip(expr.keys, expr.values)
         )
     return True
@@ -1799,13 +1812,18 @@ def _push_ordered_expr_children(
     ordered_children: Sequence[ast.AST],
     in_cond: bool,
     shadowed: frozenset[str],
+    *,
+    extra_raising_indices: AbstractSet[int] = frozenset(),
 ) -> None:
     """Pushes left-to-right ordered expression children, marking children after any raising sibling conditional."""
     cur_cond = in_cond
     entries: List[Tuple[ast.AST, bool, frozenset[str]]] = []
-    for child in ordered_children:
+    for idx, child in enumerate(ordered_children):
         entries.append((child, cur_cond, shadowed))
-        if not cur_cond and _expr_can_raise_before_later_eval(child):
+        if not cur_cond and (
+            idx in extra_raising_indices
+            or _expr_can_raise_before_later_eval(child)
+        ):
             cur_cond = True
     for entry in reversed(entries):
         stack.append(entry)
@@ -1853,26 +1871,66 @@ def _collect_conditionally_evaluated_expr_inputs(
         if isinstance(curr, ast.Subscript):
             _push_ordered_expr_children(stack, (curr.value, curr.slice), in_cond, shadowed)
             continue
+        if isinstance(curr, ast.Slice):
+            slice_children = [
+                part
+                for part in (curr.lower, curr.upper, curr.step)
+                if part is not None
+            ]
+            _push_ordered_expr_children(stack, slice_children, in_cond, shadowed)
+            continue
         if isinstance(curr, ast.Call):
             call_children: List[ast.AST] = [curr.func, *curr.args]
+            call_raising_indices: Set[int] = set()
             for kw in curr.keywords:
                 if kw.value is not None:
+                    if kw.arg is None:
+                        call_raising_indices.add(len(call_children))
                     call_children.append(kw.value)
-            _push_ordered_expr_children(stack, call_children, in_cond, shadowed)
+            _push_ordered_expr_children(
+                stack,
+                call_children,
+                in_cond,
+                shadowed,
+                extra_raising_indices=call_raising_indices,
+            )
             continue
         if isinstance(curr, (ast.Tuple, ast.List, ast.Set)):
             _push_ordered_expr_children(stack, curr.elts, in_cond, shadowed)
             continue
         if isinstance(curr, ast.Dict):
             dict_children: List[ast.AST] = []
+            dict_raising_indices: Set[int] = set()
             for k, v in zip(curr.keys, curr.values):
                 if k is not None:
                     dict_children.append(k)
+                else:
+                    dict_raising_indices.add(len(dict_children))
                 dict_children.append(v)
-            _push_ordered_expr_children(stack, dict_children, in_cond, shadowed)
+            _push_ordered_expr_children(
+                stack,
+                dict_children,
+                in_cond,
+                shadowed,
+                extra_raising_indices=dict_raising_indices,
+            )
             continue
         if isinstance(curr, ast.JoinedStr):
             _push_ordered_expr_children(stack, curr.values, in_cond, shadowed)
+            continue
+        if isinstance(curr, ast.FormattedValue):
+            fv_children: List[ast.AST] = [curr.value]
+            if curr.format_spec is not None:
+                fv_children.append(curr.format_spec)
+            _push_ordered_expr_children(
+                stack,
+                fv_children,
+                in_cond,
+                shadowed,
+                extra_raising_indices=(
+                    frozenset({0}) if curr.conversion != -1 else frozenset()
+                ),
+            )
             continue
         if isinstance(curr, _COMPREHENSION_TYPES):
             comp_shadowed = set(shadowed)

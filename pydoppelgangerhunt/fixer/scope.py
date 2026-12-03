@@ -356,7 +356,13 @@ def _find_enclosing_pre_bound_names(
 
     for scope_node in active_scopes:
         is_class_scope = isinstance(scope_node, ast.ClassDef)
-        if isinstance(scope_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        scope_bound: Set[str] = set()
+        target_bound = scope_bound if is_class_scope else bound_before
+        cls_escaping_decls: AbstractSet[str] = frozenset()
+        if isinstance(scope_node, ast.ClassDef):
+            cls_bindings = _collect_scope_direct_bindings(scope_node.body)
+            cls_escaping_decls = cls_bindings.nonlocals | cls_bindings.globals
+        elif isinstance(scope_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             bound_before.difference_update(
                 _extract_strict_fn_local_names(scope_node)
             )
@@ -379,7 +385,7 @@ def _find_enclosing_pre_bound_names(
                     )
                     or _is_before_unit(c_end, c_end_col)
                 ):
-                    bound_before.add(curr.name)
+                    target_bound.add(curr.name)
                 if not is_class_scope:
                     stack.extend(
                         (hdr, is_branched)
@@ -397,12 +403,12 @@ def _find_enclosing_pre_bound_names(
                 curr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
             ):
                 if _is_before_unit(c_start, c_col) and not is_class_scope:
-                    bound_before.update(_extract_comprehension_walrus_names(curr))
+                    target_bound.update(_extract_comprehension_walrus_names(curr))
                 continue
             alias_name = _extract_type_alias_name(curr)
             if alias_name is not None:
                 if _is_before_unit(c_start, c_col):
-                    bound_before.add(alias_name)
+                    target_bound.add(alias_name)
                 continue
             if (
                 isinstance(curr, ast.AnnAssign)
@@ -443,13 +449,15 @@ def _find_enclosing_pre_bound_names(
                     in_loop = True
             if _is_before_unit(c_start, c_col):
                 if isinstance(curr, ast.Name) and isinstance(curr.ctx, ast.Store):
-                    bound_before.add(curr.id)
+                    target_bound.add(curr.id)
                 elif (
                     isinstance(curr, ast.Name)
                     and isinstance(curr.ctx, ast.Del)
                     and not is_branched
                 ):
-                    bound_before.discard(curr.id)
+                    target_bound.discard(curr.id)
+                    if is_class_scope and curr.id in cls_escaping_decls:
+                        bound_before.discard(curr.id)
                 elif (
                     isinstance(curr, ast.ExceptHandler)
                     and isinstance(curr.name, str)
@@ -461,14 +469,16 @@ def _find_enclosing_pre_bound_names(
                         u_end_col=u_end_col,
                     )
                 ):
-                    bound_before.add(curr.name)
+                    target_bound.add(curr.name)
                 else:
-                    bound_before.update(_extract_non_name_bound_names(curr))
+                    target_bound.update(_extract_non_name_bound_names(curr))
             child_branched = is_branched or _is_branching_cfg_node(curr)
             stack.extend(
                 (ch, child_branched)
                 for ch in reversed(list(ast.iter_child_nodes(curr)))
             )
+        if is_class_scope:
+            bound_before.update(scope_bound)
     return bound_before, in_loop
 
 
@@ -989,6 +999,7 @@ def _analyze_subroutine_conditional_live_ins(
                     rejected_escaping_vars.add(v)
                     if (
                         v in pre_bound
+                        or v in def_pre_bound
                         or in_loop
                         or (
                             v in visitor.read_before_write
@@ -2042,8 +2053,8 @@ def _align_symmetric_var_list(list1: List[str], list2: List[str]) -> List[str]:
     """Aligns shared variables between two units, preserving side 1 order if equal length."""
     common = [var for var in list1 if var in list2]
     if len(list1) == len(list2):
-        return common if len(common) == len(list1) else list1
-    return common if common else list1
+        return common if len(common) == len(list1) else list(list1)
+    return common if common else list(list1)
 
 
 def _has_type_param_default(tp_str: str) -> bool:

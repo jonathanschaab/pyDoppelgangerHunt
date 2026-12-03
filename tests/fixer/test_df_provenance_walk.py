@@ -5422,3 +5422,278 @@ def test_match_subject_taint_propagates_to_case_capture_in_strict_mode() -> None
         }
     )
     assert sc["is_control_flow_safe"] is False, sc
+
+
+@pytest.mark.parametrize(
+    ("src", "mode", "expect_safe", "min_py"),
+    [
+        pytest.param(
+            "from contextlib import nullcontext\n"
+            "def nullcontext(compute=None):\n"
+            "    if compute is None:\n"
+            "        return custom_cm()\n"
+            "    with nullcontext():\n"
+            "        v = compute()\n"
+            "    cb = lambda: v\n"
+            "    return cb()\n",
+            "pedantic",
+            False,
+            (3, 9),
+            id="top_level_def_shadowing_imported_nullcontext_drops_positive_proof",
+        ),
+        pytest.param(
+            "from contextlib import nullcontext, suppress\n"
+            "def run(compute):\n"
+            "    cm = nullcontext\n"
+            "    match suppress:\n"
+            "        case alias if (cm := alias) and False:\n"
+            "            return 0\n"
+            "        case _:\n"
+            "            with cm(ValueError):\n"
+            "                v = compute()\n"
+            "    cb = lambda: v\n"
+            "    return cb()\n",
+            "strict",
+            False,
+            (3, 10),
+            id="match_failed_guard_walrus_retains_pattern_subject_suppressor_taint",
+        ),
+        pytest.param(
+            "from contextlib import suppress\n"
+            "match suppress:\n"
+            "    case cm:\n"
+            "        def run(compute):\n"
+            "            with cm(ValueError):\n"
+            "                v = compute()\n"
+            "            cb = lambda: v\n"
+            "            return cb()\n",
+            "strict",
+            False,
+            (3, 10),
+            id="module_seed_propagates_enclosing_match_subject_taint_into_nested_def",
+        ),
+        pytest.param(
+            "from contextlib import nullcontext, suppress\n"
+            "def run(compute):\n"
+            "    cm = nullcontext\n"
+            "    def mutate():\n"
+            "        nonlocal cm\n"
+            "        match suppress:\n"
+            "            case cm:\n"
+            "                pass\n"
+            "    mutate()\n"
+            "    with cm(ValueError):\n"
+            "        v = compute()\n"
+            "    cb = lambda: v\n"
+            "    return cb()\n",
+            "strict",
+            False,
+            (3, 10),
+            id="cross_scope_match_pattern_binding_taints_outer_cm",
+        ),
+        pytest.param(
+            "from contextlib import nullcontext, suppress\n"
+            "def run(compute):\n"
+            "    cm = nullcontext\n"
+            "    _ = [(cm := x) for x in (suppress,)]\n"
+            "    with cm(ValueError):\n"
+            "        v = compute()\n"
+            "    cb = lambda: v\n"
+            "    return cb()\n",
+            "strict",
+            False,
+            (3, 9),
+            id="comprehension_iter_taint_propagates_to_walrus_target",
+        ),
+        pytest.param(
+            "from contextlib import nullcontext, suppress\n"
+            "def run(compute):\n"
+            "    with nullcontext(suppress) as cm:\n"
+            "        with cm(ValueError):\n"
+            "            v = compute()\n"
+            "    cb = lambda: v\n"
+            "    return cb()\n",
+            "strict",
+            False,
+            (3, 9),
+            id="nullcontext_enter_result_propagates_suppressor_taint_to_as_target",
+        ),
+        pytest.param(
+            "from contextlib import nullcontext, suppress\n"
+            "cm = nullcontext()\n"
+            "def run(compute):\n"
+            "    guard = nullcontext\n"
+            "    def flip():\n"
+            "        nonlocal guard\n"
+            "        guard = suppress\n"
+            "    with cm:\n"
+            "        pass\n"
+            "    with guard():\n"
+            "        v = compute()\n"
+            "    cb = lambda: v\n"
+            "    return cb()\n",
+            "pedantic",
+            True,
+            (3, 9),
+            id="module_seeded_nullcontext_instance_retains_pure_non_mutating_tag",
+        ),
+    ],
+)
+def test_provenance_shadowing_match_comp_nullcontext_and_pure_module_seeding(
+    src: str,
+    mode: str,
+    expect_safe: bool,
+    min_py: tuple[int, int],
+) -> None:
+    """Verifies self-def shadowing, match/comp/nullcontext taint propagation, and pure module-seeded instances."""
+    if sys.version_info < min_py:
+        pytest.skip(f"Requires Python {min_py[0]}.{min_py[1]}+")
+    clear_dataflow_cache()
+    cb_line = next(
+        idx for idx, ln in enumerate(src.splitlines(), start=1) if "cb = lambda: v" in ln
+    )
+    sc = inspect_single_unit_scope(
+        {
+            "file": "prov_cases.py",
+            "kind": "subroutine",
+            "start": cb_line,
+            "end": cb_line,
+            "source_text": src,
+            "closure_strictness": mode,
+        }
+    )
+    assert sc["is_control_flow_safe"] is expect_safe, sc
+
+
+def test_dunder_builtins_open_is_arg_restricted_and_depth_limit_clears_pure_instances() -> None:
+    """Verifies __builtins__.open requires arg-restricted validation and depth-limit clears pure/wildcard fields."""
+    from pydoppelgangerhunt.fixer._df_provenance_walk import (  # pylint: disable=import-outside-toplevel,protected-access
+        _classify_with_suppression,
+        _update_suppress_provenance_from_stmts,
+    )
+    from pydoppelgangerhunt.fixer._df_suppress_prov import (  # pylint: disable=import-outside-toplevel,protected-access
+        _EMPTY_SUPPRESS_PROVENANCE,
+        _SuppressProvenance,
+    )
+    from pydoppelgangerhunt.fixer._df_with_rules import (  # pylint: disable=import-outside-toplevel,protected-access
+        _conservatively_update_prov_at_depth_limit,
+    )
+
+    src = (
+        "import contextlib\n"
+        "if flag:\n"
+        "    cm = contextlib.nullcontext\n"
+        "else:\n"
+        "    cm = __builtins__.open\n"
+        "with cm():\n"
+        "    pass\n"
+    )
+    mod = ast.parse(src)
+    prov = _update_suppress_provenance_from_stmts(
+        mod.body[:2], _EMPTY_SUPPRESS_PROVENANCE, in_branch=False
+    )
+    with_stmt = mod.body[2]
+    assert isinstance(with_stmt, ast.With)
+    assert _classify_with_suppression(with_stmt, prov) != "non_suppressing"
+
+    seeded = _SuppressProvenance(
+        pure_non_mutating_instances=frozenset({"cm"}),
+        wildcard_aliases=frozenset({("w", "pkg.*")}),
+    )
+    clamped = _conservatively_update_prov_at_depth_limit(ast.parse("x = 1\n").body, seeded)
+    assert clamped.pure_non_mutating_instances == frozenset()
+    assert clamped.wildcard_aliases == frozenset()
+
+
+def test_nullcontext_enter_result_starred_kwargs_and_walrus_order() -> None:
+    """Verifies nullcontext enter_result propagation across starred/kw unpacking, walrus rebinds, and cross-scope with."""
+    from pydoppelgangerhunt.fixer._df_provenance_walk import (  # pylint: disable=import-outside-toplevel,protected-access
+        _iter_with_item_provenance_steps,
+        _update_suppress_provenance_from_stmts,
+    )
+    from pydoppelgangerhunt.fixer._df_suppress_prov import (  # pylint: disable=import-outside-toplevel,protected-access
+        _EMPTY_SUPPRESS_PROVENANCE,
+    )
+
+    cases = [
+        (
+            "from contextlib import nullcontext, suppress\n"
+            "with nullcontext(*(), suppress) as cm:\n"
+            "    pass\n"
+        ),
+        (
+            "from contextlib import nullcontext, suppress\n"
+            "with nullcontext(*(), enter_result=suppress) as cm:\n"
+            "    pass\n"
+        ),
+        (
+            "from contextlib import nullcontext, suppress\n"
+            "with nullcontext(**{}, enter_result=suppress) as cm:\n"
+            "    pass\n"
+        ),
+        (
+            "from contextlib import nullcontext, suppress\n"
+            "with nullcontext(**{}, **{'enter_result': suppress}) as cm:\n"
+            "    pass\n"
+        ),
+        (
+            "from contextlib import nullcontext, suppress\n"
+            "s = suppress\n"
+            "with (s := nullcontext(s)) as cm:\n"
+            "    pass\n"
+        ),
+        (
+            "from contextlib import nullcontext, suppress\n"
+            "s = suppress\n"
+            "with nullcontext(s, *([] if (s := 1) and False else [])) as cm:\n"
+            "    pass\n"
+        ),
+    ]
+    for src in cases:
+        mod = ast.parse(src)
+        pre_prov = _update_suppress_provenance_from_stmts(
+            mod.body[:-1], _EMPTY_SUPPRESS_PROVENANCE, in_branch=False
+        )
+        with_stmt = mod.body[-1]
+        assert isinstance(with_stmt, ast.With)
+        steps = list(_iter_with_item_provenance_steps(with_stmt, pre_prov))
+        post_item_prov = steps[-1].post_item_prov
+        assert "cm" in (post_item_prov.suppressors | post_item_prov.suspicious_aliases), (
+            src,
+            post_item_prov,
+        )
+
+    # Negative control: non-suppressing enter_result leaves cm untainted
+    neg_mod = ast.parse(
+        "from contextlib import nullcontext\n"
+        "with nullcontext(*(), 123) as cm:\n"
+        "    pass\n"
+    )
+    neg_pre = _update_suppress_provenance_from_stmts(
+        neg_mod.body[:1], _EMPTY_SUPPRESS_PROVENANCE, in_branch=False
+    )
+    neg_with = neg_mod.body[1]
+    assert isinstance(neg_with, ast.With)
+    neg_prov = list(_iter_with_item_provenance_steps(neg_with, neg_pre))[-1].post_item_prov
+    assert "cm" not in (neg_prov.suppressors | neg_prov.suspicious_aliases)
+
+    # Cross-scope nonlocal mutation via nullcontext(*(), suppress) as cm
+    cs_mod = ast.parse(
+        "from contextlib import nullcontext, suppress\n"
+        "def f():\n"
+        "    cm = nullcontext\n"
+        "    def helper():\n"
+        "        nonlocal cm\n"
+        "        with nullcontext(*(), suppress) as cm:\n"
+        "            pass\n"
+        "    helper()\n"
+    )
+    cs_pre = _update_suppress_provenance_from_stmts(
+        cs_mod.body[:1], _EMPTY_SUPPRESS_PROVENANCE, in_branch=False
+    )
+    fn_node = cs_mod.body[1]
+    assert isinstance(fn_node, ast.FunctionDef)
+    cs_prov = _update_suppress_provenance_from_stmts(
+        fn_node.body, cs_pre, in_branch=False
+    )
+    assert "cm" in (cs_prov.suppressors | cs_prov.suspicious_aliases), cs_prov

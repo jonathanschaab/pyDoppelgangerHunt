@@ -392,20 +392,44 @@ def _merge_unit_into(
         target_start,
         t_sc if t_sc is not None else -1,
         -target_end,
-        -(t_ec if t_ec is not None else -1),
+        (0, 0) if t_ec is None else (1, -t_ec),
     )
     d_order = (
         donor_start,
         d_sc if d_sc is not None else -1,
         -donor_end,
-        -(d_ec if d_ec is not None else -1),
+        (0, 0) if d_ec is None else (1, -d_ec),
     )
     if t_order <= d_order:
-        first_u, first_s, first_e = target_unit, target_start, target_end
-        second_u, second_s, second_e = donor_unit, donor_start, donor_end
+        first_u, first_s, first_e, first_sc, first_ec = (
+            target_unit,
+            target_start,
+            target_end,
+            t_sc,
+            t_ec,
+        )
+        second_u, second_s, second_e, second_sc, second_ec = (
+            donor_unit,
+            donor_start,
+            donor_end,
+            d_sc,
+            d_ec,
+        )
     else:
-        first_u, first_s, first_e = donor_unit, donor_start, donor_end
-        second_u, second_s, second_e = target_unit, target_start, target_end
+        first_u, first_s, first_e, first_sc, first_ec = (
+            donor_unit,
+            donor_start,
+            donor_end,
+            d_sc,
+            d_ec,
+        )
+        second_u, second_s, second_e, second_sc, second_ec = (
+            target_unit,
+            target_start,
+            target_end,
+            t_sc,
+            t_ec,
+        )
 
     first_tokens = list(first_u.get("tokens") or [])
     second_tokens = list(second_u.get("tokens") or [])
@@ -424,8 +448,16 @@ def _merge_unit_into(
         if spans_overlap
         else False
     )
+    unbounded_second_exceeds_first = (
+        (first_s == second_s and first_sc is not None and second_sc is None)
+        or (first_e == second_e and first_ec is not None and second_ec is None)
+    )
     contains_second = (
-        spans_overlap and first_s <= second_s and second_e <= first_e and col_enclosed
+        spans_overlap
+        and first_s <= second_s
+        and second_e <= first_e
+        and col_enclosed
+        and not unbounded_second_exceeds_first
     )
 
     if contains_second:
@@ -723,7 +755,7 @@ def suppress_subclones(
                 if not is_strictly_smaller:
                     continue
 
-                if sim_parent >= sim_child - sim_tolerance:
+                if sim_parent + _BOUND_EPS >= sim_child - sim_tolerance:
                     suppressed_indices.add(j)
                     break
 
@@ -918,6 +950,27 @@ def _find_calibration_mode_mismatch(
         for x in (excludes or [])
         if str(x).strip()
     })
+    int_bounds = (
+        (None, "min_lines", 8),
+        (None, "min_tokens", 15),
+        ("sliding_window", "window_size", 5),
+        ("complex_expressions", "min_expr_complexity", 4),
+    )
+
+    def _find_int_bounds_mismatch() -> Optional[str]:
+        for flag_active, int_key, default_int in int_bounds:
+            if flag_active is None or kwargs.get(flag_active, False):
+                c_raw = calib.get(int_key, default_int)
+                s_raw = kwargs.get(int_key, default_int)
+                if isinstance(c_raw, bool) or isinstance(s_raw, bool):
+                    return f"{int_key} (malformed integer)"
+                try:
+                    if int(c_raw) != int(s_raw):
+                        return f"{int_key} (calibrated: {c_raw}, scan: {s_raw})"
+                except (ValueError, TypeError, OverflowError):
+                    return f"{int_key} (malformed integer)"
+        return None
+
     hash_tampered = False
     if calib_hash:
         persisted_calib_hash = compute_calibration_config_hash(calib)
@@ -938,7 +991,10 @@ def _find_calibration_mode_mismatch(
                 "excludes": clean_active_ex,
                 "scope": target_scope,
             })
-            if calib_hash == compute_calibration_config_hash(active_cfg):
+            if (
+                calib_hash == compute_calibration_config_hash(active_cfg)
+                and _find_int_bounds_mismatch() is None
+            ):
                 return None
     if _safe_bool(calib.get("bag_of_tokens", False)) != bool(bag_of_tokens):
         return f"bag_of_tokens (calibrated: {calib.get('bag_of_tokens', False)}, scan: {bag_of_tokens})"
@@ -992,23 +1048,9 @@ def _find_calibration_mode_mismatch(
         if _safe_bool(calib.get(flag, default_val)) != bool(scan_val):
             return f"{flag} (calibrated: {calib.get(flag, default_val)}, scan: {scan_val})"
 
-    int_bounds = (
-        (None, "min_lines", 8),
-        (None, "min_tokens", 15),
-        ("sliding_window", "window_size", 5),
-        ("complex_expressions", "min_expr_complexity", 4),
-    )
-    for flag_active, int_key, default_int in int_bounds:
-        if flag_active is None or kwargs.get(flag_active, False):
-            c_raw = calib.get(int_key, default_int)
-            s_raw = kwargs.get(int_key, default_int)
-            if isinstance(c_raw, bool) or isinstance(s_raw, bool):
-                return f"{int_key} (malformed integer)"
-            try:
-                if int(c_raw) != int(s_raw):
-                    return f"{int_key} (calibrated: {c_raw}, scan: {s_raw})"
-            except (ValueError, TypeError, OverflowError):
-                return f"{int_key} (malformed integer)"
+    int_mismatch = _find_int_bounds_mismatch()
+    if int_mismatch is not None:
+        return int_mismatch
 
     calib_scope = calib.get("scope") or calib.get("target_repo_relative")
     norm_calib_scope = (

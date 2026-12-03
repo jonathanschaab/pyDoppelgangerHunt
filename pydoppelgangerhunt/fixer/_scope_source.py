@@ -1869,7 +1869,7 @@ def _parse_unit_scope_ast(
     candidate_stmts: List[ast.stmt] = []
     clause_dedented = _normalize_clause_header_snippet(dedented)
     has_clause_alt = clause_dedented != dedented
-    paren_dedented: Optional[str] = f"({dedented})" if allow_paren_expr else None
+    paren_dedented: Optional[str] = f"({dedented}\n)" if allow_paren_expr else None
 
     parse_candidates: List[Tuple[str, int]] = [
         (dedented, 0),

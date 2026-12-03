@@ -1361,7 +1361,7 @@ def _propagate_sibling_closures(
 
 
 def _make_nested_fn_scope_context(
-    fn_node: Union[ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef],
+    fn_node: Union[ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda],
     own_locals: frozenset[str],
     scope_ctx: Optional[_FnScopeContext] = None,
     *,
@@ -1375,8 +1375,13 @@ def _make_nested_fn_scope_context(
     )
     parent_map: Optional[Mapping[ast.AST, ast.AST]]
     has_nonempty_pmap: bool
+    first_body_node: Optional[ast.AST] = (
+        fn_node.body
+        if isinstance(fn_node, ast.Lambda)
+        else (fn_node.body[0] if fn_node.body else None)
+    )
     if prev_stored is not None and (
-        not fn_node.body or fn_node.body[0] in prev_stored
+        first_body_node is None or first_body_node in prev_stored
     ):
         parent_map = prev_stored
         has_nonempty_pmap = bool(prev_stored)
@@ -1931,9 +1936,12 @@ class _FnOuterCarrierInfo(NamedTuple):
     alias_edges: Tuple[_CarrierEdge, ...] = ()
     param_target_edges: Tuple[Tuple[str, str, bool], ...] = ()
     param_signature: Tuple[Tuple[str, ...], Optional[str], Optional[str]] = ((), None, None)
+    kw_bindable_params: frozenset[str] = frozenset()
 
 
-_EMPTY_FN_OUTER_CARRIER_INFO = _FnOuterCarrierInfo(frozenset(), (), (), ((), None, None))
+_EMPTY_FN_OUTER_CARRIER_INFO = _FnOuterCarrierInfo(
+    frozenset(), (), (), ((), None, None), frozenset()
+)
 
 
 def _propagate_local_ref_map(
@@ -1969,11 +1977,14 @@ def _finalize_fn_outer_carrier_info(
     *,
     local_param_refs: Optional[Dict[str, Set[str]]] = None,
     param_signature: Tuple[Tuple[str, ...], Optional[str], Optional[str]] = ((), None, None),
+    kw_bindable_params: frozenset[str] = frozenset(),
 ) -> _FnOuterCarrierInfo:
     """Propagates local closure symbols, outer free-var refs, and param refs into final outer carrier info."""
     if not outer_candidates:
         return (
-            _FnOuterCarrierInfo(frozenset(targets), (), (), param_signature)
+            _FnOuterCarrierInfo(
+                frozenset(targets), (), (), param_signature, kw_bindable_params
+            )
             if targets
             else _EMPTY_FN_OUTER_CARRIER_INFO
         )
@@ -2012,11 +2023,12 @@ def _finalize_fn_outer_carrier_info(
         alias_edges,
         param_target_edges,
         param_signature if param_target_edges else ((), None, None),
+        kw_bindable_params if param_target_edges else frozenset(),
     )
 
 
 def _extract_fn_outer_carrier_info_uncached(
-    fn_node: Union[ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef],
+    fn_node: Union[ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda],
     fn_globals: AbstractSet[str] = frozenset(),
     scope_ctx: Optional[_FnScopeContext] = None,
     *,
@@ -2071,16 +2083,25 @@ def _extract_fn_outer_carrier_info_uncached(
         d_outer = ((d_loads | d_calls) - fn_g) - unshadowed_builtins
         if d_outer:
             local_outer_refs.setdefault(param_name, set()).update(d_outer)
+    root_body: Sequence[ast.AST] = (
+        (fn_node.body,) if isinstance(fn_node, ast.Lambda) else fn_node.body
+    )
     stack: List[
         Tuple[ast.AST, Set[str], Set[str], Set[str], Set[str], frozenset[str]]
     ] = [
         (stmt, own_locals, direct_nl, fn_g, cls_g, root_cls_shadows)
-        for stmt in fn_node.body
+        for stmt in root_body
     ]
     while stack:
         sub, cur_locals, cur_nl, cur_fn_g, cur_cls_g, cur_cls_shadows = stack.pop()
         if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             local_closure_syms.add(sub.name)
+            sub_local_reads = (
+                _extract_cached_scope_free_reads(sub, use_cache=use_cache)
+                & (cur_locals - cur_nl)
+            ) - {sub.name}
+            if sub_local_reads:
+                local_edges.append((sub.name, sub_local_reads))
             for hdr in iter_nested_scope_header_nodes(sub):
                 stack.append(
                     (hdr, cur_locals, cur_nl, cur_fn_g, cur_cls_g, cur_cls_shadows)
@@ -2211,7 +2232,7 @@ def _extract_fn_outer_carrier_info_uncached(
             )
             has_inline = bool(c_reads or c_muts)
             val_refs = c_loads | c_calls
-            local_val_refs = val_refs & (strict_locals | cur_cls_shadows)
+            local_val_refs = (val_refs | c_reads) & (strict_locals | cur_cls_shadows)
             outer_val_refs = (
                 val_refs - strict_locals - cur_fn_g - cur_cls_g
             ) - active_non_closure_builtins
@@ -2252,7 +2273,8 @@ def _extract_fn_outer_carrier_info_uncached(
     _add_local_mutation_back_edges(local_edges, local_rebound_edges, local_mutated)
     local_param_refs: Optional[Dict[str, Set[str]]] = None
     param_sig: Tuple[Tuple[str, ...], Optional[str], Optional[str]] = ((), None, None)
-    if isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+    kw_bindable: frozenset[str] = frozenset()
+    if isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
         fn_args = fn_node.args
         pos_params = tuple(
             a.arg for a in (*getattr(fn_args, "posonlyargs", ()), *fn_args.args)
@@ -2260,6 +2282,7 @@ def _extract_fn_outer_carrier_info_uncached(
         kwonly_params = tuple(a.arg for a in fn_args.kwonlyargs)
         vararg_name = fn_args.vararg.arg if fn_args.vararg else None
         kwarg_name = fn_args.kwarg.arg if fn_args.kwarg else None
+        kw_bindable = frozenset(a.arg for a in (*fn_args.args, *fn_args.kwonlyargs))
         all_p = (
             set(pos_params)
             | set(kwonly_params)
@@ -2277,6 +2300,7 @@ def _extract_fn_outer_carrier_info_uncached(
         outer_candidates,
         local_param_refs=local_param_refs,
         param_signature=param_sig,
+        kw_bindable_params=kw_bindable,
     )
 
 
@@ -2289,7 +2313,7 @@ def _extract_fn_outer_carrier_info(
 ) -> _FnOuterCarrierInfo:
     """Returns cached direct outer carrier targets and outer-ref alias edges mutated in fn_node."""
     if not isinstance(
-        fn_node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        fn_node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
     ):
         return _EMPTY_FN_OUTER_CARRIER_INFO
     eff_cache = use_cache and _scope_ctx_allows_node_cache(fn_node, scope_ctx)

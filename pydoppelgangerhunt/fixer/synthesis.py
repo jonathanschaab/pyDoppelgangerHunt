@@ -1051,10 +1051,13 @@ def _has_incompatible_param_kinds(
         return False
     m1 = {p["name"].lstrip("*"): str(p.get("kind") or "pos") for p in param_details1}
     m2 = {p["name"].lstrip("*"): str(p.get("kind") or "pos") for p in param_details2}
+    posonly2 = {
+        p["name"].lstrip("*"): bool(p.get("posonly")) for p in param_details2
+    }
     use_pos = positional_target_map or set(inputs1) != set(inputs2)
     pairs = list(zip(inputs1, inputs2)) if use_pos else [(v, v) for v in inputs1]
     has_kwarg = False
-    has_renamed_kwonly = False
+    has_incompatible_kwonly = False
     for v1, v2 in pairs:
         c1, c2 = v1.lstrip("*"), v2.lstrip("*")
         k1 = (
@@ -1071,9 +1074,9 @@ def _has_incompatible_param_kinds(
             return True
         if k1 == "kwarg" or k2 == "kwarg":
             has_kwarg = True
-        if k1 == "kwonly" and c1 != c2:
-            has_renamed_kwonly = True
-    return has_kwarg and has_renamed_kwonly
+        if k1 == "kwonly" and (c1 != c2 or c2 not in m2 or posonly2.get(c2, False)):
+            has_incompatible_kwonly = True
+    return has_kwarg and has_incompatible_kwonly
 
 
 def _resolve_pair_input_mapping(

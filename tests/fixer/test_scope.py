@@ -2779,3 +2779,75 @@ def test_scope_legacy_type_deleted_live_in_multiline_lambda_cr_dedent_and_case_c
             {"file": "m.py", "kind": "closure", "start": 3, "end": 4, "source_text": tp_src}
         )
         assert "type_param_closure_capture" in sc_tp["control_flow_hazards"]
+
+
+def test_class_del_except_pep3110_multiline_comment_and_symmetric_input_immutability() -> None:
+    """Verifies class-body del isolation, PEP 3110 except cleanup, trailing-comment lambda parsing, and list copy safety."""
+    # 1. Class-body del x removes class binding without erasing enclosing function x
+    cls_del_src = (
+        "def outer(flag):\n"
+        "    x = 1\n"
+        "    class C:\n"
+        "        x = 2\n"
+        "        del x\n"
+        "        if flag:\n"
+        "            x = 3\n"
+        "            y = 0\n"
+        "        else:\n"
+        "            y = x + 1\n"
+        "    return C.y\n"
+    )
+    sc_del = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "subroutine", "start": 6, "end": 10, "source_text": cls_del_src}
+    )
+    assert sc_del["is_control_flow_safe"] is False
+    assert "conditional_live_in" in sc_del["closure_hazard_reasons"]
+
+    # 2. Trailing comment on multiline lambda closure still parses cleanly with parenthesized newline
+    lam_src = (
+        "def outer():\n"
+        "    a = 1\n"
+        "    fn = (\n"
+        "        lambda x:\n"
+        "        x + a  # capture a\n"
+        "    )\n"
+        "    a = 2\n"
+        "    return fn\n"
+    )
+    sc_lam = inspect_single_unit_scope(
+        {
+            "file": "m.py",
+            "kind": "closure",
+            "start": 4,
+            "end": 5,
+            "source_text": lam_src,
+            "source_code": "lambda x:\n    x + a  # capture a",
+        }
+    )
+    assert "a" in sc_lam["free_vars"]
+    assert sc_lam["is_control_flow_safe"] is False
+
+    # 3. analyze_unit_variable_scope does not mutate caller's scope1['inputs']
+    u1 = {"file": "a.py", "kind": "function", "name": "f", "start": 1, "end": 2, "source_text": "def f(a, self):\n    return a - self\n"}
+    u2 = {"file": "b.py", "kind": "function", "name": "g", "start": 1, "end": 2, "source_text": "def g(self, b):\n    return self - b\n"}
+    s1 = inspect_single_unit_scope(u1)
+    s2 = inspect_single_unit_scope(u2)
+    before_inputs = list(s1["inputs"])
+    analyze_unit_variable_scope(u1, u2, scope1=s1, scope2=s2)
+    assert s1["inputs"] == before_inputs
+
+    # 4. PEP 3110 except handler target is deleted from class frame on block exit
+    pep3110_src = (
+        "def outer(x):\n"
+        "    class C:\n"
+        "        try:\n"
+        "            raise ValueError()\n"
+        "        except ValueError as x:\n"
+        "            pass\n"
+        "        y = x\n"
+        "    return C\n"
+    )
+    sc_exc = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "subroutine", "start": 2, "end": 7, "source_text": pep3110_src}
+    )
+    assert "x" in sc_exc["free_vars"] and "x" in sc_exc["inputs"]

@@ -1598,3 +1598,32 @@ def test_sibling_common_extraction_and_relative_submodule_import_avoid_false_cyc
     # Negative control: explicit import of pkg inside pkg._common IS a real cycle
     graph.add_dependency("pkg._common", "pkg")
     assert graph.check_cycle_if_added("pkg.mod_a", "pkg._common") is not None
+
+
+def test_sibling_common_importing_sibling_submodule_avoids_false_cycle(
+    tmp_path: Path,
+) -> None:
+    """Verifies pkg.mod_a -> pkg._common -> pkg.sub does not false-cycle while external detours still do."""
+    root = tmp_path / "repo"
+    pkg = root / "pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("from .mod_a import compute_a\n", encoding="utf-8")
+    (pkg / "mod_a.py").write_text("def compute_a(x): return x + 1\n", encoding="utf-8")
+    (pkg / "sub.py").write_text("X = 1\n", encoding="utf-8")
+    (pkg / "_common.py").write_text(
+        "from . import sub\ndef shared(x): return x + sub.X\n",
+        encoding="utf-8",
+    )
+
+    graph = build_module_graph(root)
+    assert graph.check_cycle_if_added("pkg.mod_a", "pkg._common") is None
+
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    graph_init = build_module_graph(root)
+    assert graph_init.check_cycle_if_added("pkg", "pkg._common") is None
+
+    # Negative control: detouring outside pkg before re-entering pkg.sub IS a real cycle
+    (pkg / "_common.py").write_text("import ext\n", encoding="utf-8")
+    (root / "ext.py").write_text("import pkg.sub\n", encoding="utf-8")
+    graph_cycle = build_module_graph(root)
+    assert graph_cycle.check_cycle_if_added("pkg", "pkg._common") is not None

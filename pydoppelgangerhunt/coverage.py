@@ -178,6 +178,6 @@ def check_asymmetric_coverage(
     """Detects if a clone pair has asymmetrical test coverage, posing a silent bug risk."""
     cov1 = compute_unit_coverage(u1, coverage_data)
     cov2 = compute_unit_coverage(u2, coverage_data)
-    if abs(cov1 - cov2) >= min_diff:
+    if abs(cov1 - cov2) + 1e-12 >= min_diff:
         return cov1, cov2
     return None

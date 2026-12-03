@@ -621,11 +621,12 @@ def _resolve_enclosing_scopes_by_coords(
                 u_start_col=eff_s_col,
                 u_end_col=eff_e_col,
             )
-            res = list(matched_fns)
+            res: List[ast.AST] = []
             if isinstance(imm, ast.ClassDef) and (
                 include_classes or not is_fn_like
             ):
                 res.append(imm)
+            res.extend(reversed(matched_fns))
             if isinstance(module_tree, ast.Module):
                 res.append(module_tree)
             return res
@@ -725,10 +726,8 @@ def _extract_scope_local_names(
         curr: Optional[ast.AST] = parent_map.get(scope_node)
         if curr is None and not enclosing_scopes:
             first_coord_enc = not _is_function_like_scope_node(scope_node)
-            for enc in reversed(
-                _resolve_enclosing_scopes_by_coords(
-                    scope_node, module_tree, include_classes=True
-                )
+            for enc in _resolve_enclosing_scopes_by_coords(
+                scope_node, module_tree, include_classes=True
             ):
                 if include_classes or not isinstance(enc, ast.ClassDef) or first_coord_enc:
                     names.update(_get_cached_single_node_local_names(enc))
@@ -1102,7 +1101,10 @@ def _walk_scope_closure_stmts(
             continue
 
         if is_type_alias_node(stmt):
-            ta_reads = frozenset(_extract_type_alias_free_reads(stmt) - cur_bound)
+            ta_reads = frozenset(
+                _extract_type_alias_free_reads(stmt, include_own_name=True)
+                - cur_bound
+            )
             if ta_reads:
                 closures.append((_ClosurePos(stmt_start, stmt_col), ta_reads))
             continue

@@ -824,13 +824,14 @@ def _apply_baseline_and_diff_filters(
                 )
                 chosen_basis = "target"
 
+        effective_diff_root = target_repo_root if chosen_basis == "target" else git_diff_root
         clones = filter_clones_by_git_diff(
             clones,
             modified_ranges,
             policy=diff_policy,
             min_overlap_ratio=min_overlap,
             unit_basis=chosen_basis,
-            repo_root=git_diff_root,
+            repo_root=effective_diff_root,
         )
         if args.format == "text":
             print(f"[INFO] Filtered by git diff (policy={diff_policy}): {len(clones)} clone pair(s) touch modified lines.")
@@ -1599,6 +1600,7 @@ class _CliRunOptions(NamedTuple):
     threshold: float
     min_diff_overlap: float
     min_cluster_similarity: float
+    linkage: str
     linkage_tolerance: float
     cfg_exemptions: Optional[List[Tuple[str, ...]]]
     method_binding: str
@@ -1707,6 +1709,14 @@ def _resolve_cli_run_options(
         "min_cluster_similarity",
         threshold,
     )
+    raw_linkage = args.linkage if args.linkage is not None else tool_cfg.get("linkage", "single")
+    valid_linkages = ("single", "complete", "quasi_complete", "average", "medoid", "centroid")
+    if not isinstance(raw_linkage, str) or raw_linkage not in valid_linkages:
+        parser.error(
+            f"Unsupported linkage strategy {raw_linkage!r}. "
+            "Expected 'single', 'complete', 'quasi_complete', 'average', or 'medoid'."
+        )
+    linkage = raw_linkage
     linkage_tolerance = _parse_float_option(
         parser,
         "linkage_tolerance",
@@ -1812,6 +1822,7 @@ def _resolve_cli_run_options(
         threshold=threshold,
         min_diff_overlap=min_diff_overlap,
         min_cluster_similarity=min_cluster_similarity,
+        linkage=linkage,
         linkage_tolerance=linkage_tolerance,
         cfg_exemptions=cfg_exemptions,
         method_binding=method_binding,
@@ -2004,7 +2015,7 @@ def _main_impl(argv: Optional[Sequence[str]] = None) -> int:
     if cluster_enabled:
         families = cluster_clone_families(
             clones,
-            linkage=args.linkage or str(tool_cfg.get("linkage", "single")),
+            linkage=opts.linkage,
             min_similarity_floor=opts.min_cluster_similarity,
             linkage_tolerance=opts.linkage_tolerance,
         )

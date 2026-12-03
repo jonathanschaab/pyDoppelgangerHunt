@@ -1669,6 +1669,17 @@ def _find_safe_module_helper_insertion_index(
     if mod_tree is None:
         return base_idx
     if max_line is not None and base_idx > max_line - 1:
+        snapped_max_idx = max_line - 1
+        for stmt in mod_tree.body:
+            stmt_start = _earliest_stmt_line(stmt, 1)
+            stmt_end = int(
+                getattr(stmt, "end_lineno", None)
+                or getattr(stmt, "lineno", stmt_start)
+                or stmt_start
+            )
+            if stmt_start <= max_line <= stmt_end:
+                snapped_max_idx = stmt_start - 1
+                break
         min_header_idx = _find_header_cookie_boundary(lines)
         doc_end = _extract_module_docstring_end_line(mod_tree)
         future_end = max(
@@ -1686,7 +1697,7 @@ def _find_safe_module_helper_insertion_index(
             default=0,
         )
         floor_idx = max(min_header_idx, doc_end, future_end)
-        base_idx = max(floor_idx, max_line - 1)
+        base_idx = max(floor_idx, snapped_max_idx)
     has_future_ann = any(
         isinstance(stmt, ast.ImportFrom)
         and stmt.level == 0

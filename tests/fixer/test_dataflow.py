@@ -5246,3 +5246,211 @@ def test_downstream_reads_header_lambda_except_and_dynamic_local_bindings() -> N
     assert isinstance(call_recv, ast.Expr) and isinstance(call_recv.value, ast.Call)
     assert isinstance(call_recv.value.func, ast.Attribute)
     assert "d" in _extract_receiver_root_names(call_recv.value.func.value)
+
+
+def test_class_body_eager_refs_dynamic_shadowing_and_presliced_subroutine_pairing(
+    tmp_path: Path,
+) -> None:
+    """Verifies class-body eager captures, branch-safe dynamic shadowing, try alias reads, and pre-sliced pairing."""
+    from pydoppelgangerhunt.fixer._df_hazards import (  # pylint: disable=import-outside-toplevel,protected-access
+        _enclosing_try_reads_outputs,
+    )
+    from pydoppelgangerhunt.fixer._df_scope_ctx import (  # pylint: disable=import-outside-toplevel,protected-access
+        _extract_receiver_root_names,
+    )
+    from pydoppelgangerhunt.fixer.scope import (  # pylint: disable=import-outside-toplevel
+        inspect_single_unit_scope,
+    )
+
+    # 1. Class body eager genexp, IIFE lambda, and immediate helper call capture outer C
+    for body_line in (
+        "        total = sum(C for _ in range(1))",
+        "        total = (lambda: C)()",
+        "        def _init(): return C\n        total = _init()",
+    ):
+        cls_src = f"def outer():\n    C = 10\n    class C:\n{body_line}\n    return C.total\n"
+        end_line = 3 + body_line.count("\n") + 1
+        sc = inspect_single_unit_scope(
+            {
+                "file": "cls_eager.py",
+                "kind": "compound_block",
+                "start": 3,
+                "end": end_line,
+                "source_text": cls_src,
+            }
+        )
+        assert "C" in sc["inputs"], (body_line, sc["inputs"])
+
+    # 2. Dynamic builtin shadowing does not leak out of loops, one-armed del, or late-bound module defs
+    assert collect_downstream_read_names(
+        "x = 1\nfor _ in []:\n    locals = lambda: {}\ny = locals()\n",
+        {"start": 1, "end": 1, "kind": "sliding_window"},
+        {"x"},
+    ) == {"x"}
+    assert collect_downstream_read_names(
+        "x = 1\nlocals = lambda: {}\nif flag:\n    del locals\ny = locals()\n",
+        {"start": 1, "end": 1, "kind": "sliding_window"},
+        {"x"},
+    ) == {"x"}
+    assert collect_downstream_read_names(
+        "globals = lambda: {}\ndef helper():\n    return globals()\ndel globals\nx = 1\ny = helper()\n",
+        {"start": 5, "end": 5, "kind": "sliding_window"},
+        {"x"},
+    ) == {"x"}
+
+    # 3. Enclosing try catches module-level globals() helper alias and respects shadowed parameter 'dir'
+    mod_try = ast.parse(
+        "def get_g():\n    return globals()\n\ntry:\n    x = 1\n    risky()\n"
+        "except ValueError:\n    get_g()\n    raise\n"
+    )
+    assert _enclosing_try_reads_outputs(mod_try, 5, 5, {"x"}) is True
+    fn_dir = ast.parse(
+        "def f(dir):\n    try:\n        x = 1\n    except ValueError:\n        pass\n    return dir\n"
+    ).body[0]
+    assert _enclosing_try_reads_outputs(fn_dir, 3, 3, {"x"}) is False
+
+    # 4. Pre-sliced kindless units load file text to classify subroutine cleanup hazards
+    mod_py = tmp_path / "mod_cleanup.py"
+    mod_py.write_text(
+        "def f1(risky):\n    try:\n        x = 1\n        y = x + 1\n        risky()\n    finally:\n        use(y)\n\n"
+        "def f2(risky):\n    try:\n        a = 1\n        b = a + 1\n        risky()\n    finally:\n        use(b)\n",
+        encoding="utf-8",
+    )
+    u1 = {
+        "file": str(mod_py),
+        "start": 3,
+        "end": 4,
+        "source_lines": ["        x = 1\n", "        y = x + 1\n"],
+        "source_lines_is_sliced": True,
+    }
+    u2 = {
+        "file": str(mod_py),
+        "start": 11,
+        "end": 12,
+        "source_lines": ["        a = 1\n", "        b = a + 1\n"],
+        "source_lines_is_sliced": True,
+    }
+    res_pair = resolve_clone_pair_outputs(
+        u1,
+        u2,
+        inspect_single_unit_scope(u1, repo_root=str(tmp_path)),
+        inspect_single_unit_scope(u2, repo_root=str(tmp_path)),
+        repo_root=str(tmp_path),
+        return_details=True,
+    )
+    assert res_pair.outputs is None
+
+    # 5. Incremental comprehension targets preserve outer receiver roots and kind/type alias parity
+    comp_expr = ast.parse("[box for _ in [1] for box in box][0].append", mode="eval").body
+    assert "box" in _extract_receiver_root_names(comp_expr)
+    alias_src = "def outer():\n    def inner():\n        x = 1\n    return inner()\n"
+    assert collect_downstream_read_names(
+        alias_src, {"kind": "closure", "start": 2, "end": 3}, {"inner"}
+    ) == collect_downstream_read_names(
+        alias_src, {"type": "closure", "start": 2, "end": 3}, {"inner"}
+    )
+
+
+def test_dynamic_builtin_shadow_and_class_body_branch_preservation() -> None:
+    """Verifies global/nonlocal dynamic builtins, try/loop shadow deletions, module fn ref unions, and class-body branch guards."""
+    from pydoppelgangerhunt.fixer._df_hazards import (  # pylint: disable=import-outside-toplevel,protected-access
+        _scope_reads_outputs_after_line,
+    )
+    from pydoppelgangerhunt.fixer._df_visitors import (  # pylint: disable=import-outside-toplevel,protected-access
+        _extract_class_body_split_free_reads,
+    )
+
+    # 1. global eval inside a function is not locally shadowed
+    global_eval_src = (
+        "def f(flag):\n"
+        "    global eval\n"
+        "    if flag:\n"
+        "        y = 42\n"
+        "    return eval('y')\n"
+    )
+    fn_node = ast.parse(global_eval_src).body[0]
+    assert _scope_reads_outputs_after_line(fn_node, 4, {"y"}, start_line=3) is True
+
+    # 2. del eval in try body propagates into except and finally
+    try_del_src = (
+        "eval = lambda s: 0\n"
+        "x = 1\n"
+        "try:\n"
+        "    del eval\n"
+        "    raise ValueError()\n"
+        "except ValueError:\n"
+        "    res = eval('x')\n"
+    )
+    assert collect_downstream_read_names(
+        try_del_src, {"kind": "subroutine", "start": 2, "end": 2}, {"x"}
+    ) == {"x"}
+
+    finally_del_src = (
+        "eval = lambda s: 0\n"
+        "x = 1\n"
+        "try:\n"
+        "    del eval\n"
+        "finally:\n"
+        "    res = eval('x')\n"
+    )
+    assert collect_downstream_read_names(
+        finally_del_src, {"kind": "subroutine", "start": 2, "end": 2}, {"x"}
+    ) == {"x"}
+
+    # 3. del eval in loop body propagates into loop else
+    loop_del_src = (
+        "eval = lambda s: 0\n"
+        "x = 1\n"
+        "for _ in range(1):\n"
+        "    del eval\n"
+        "else:\n"
+        "    res = eval('x')\n"
+    )
+    assert collect_downstream_read_names(
+        loop_del_src, {"kind": "subroutine", "start": 2, "end": 2}, {"x"}
+    ) == {"x"}
+
+    # 4. Conditional redefinition of module function unions dynamic builtin refs
+    redef_fn_src = (
+        "eval = lambda s: 0\n"
+        "vars = lambda: {}\n"
+        "def reader():\n"
+        "    return eval('x')\n"
+        "if cond:\n"
+        "    def reader():\n"
+        "        return vars()\n"
+        "x = 1\n"
+        "del eval\n"
+        "res = reader()\n"
+    )
+    assert collect_downstream_read_names(
+        redef_fn_src, {"kind": "subroutine", "start": 8, "end": 8}, {"x"}
+    ) == {"x"}
+
+    # 5. Conditional decorator shadowing and conditional helper rebind in class body
+    cls_dec_src = (
+        "class C:\n"
+        "    if cond:\n"
+        "        def staticmethod(fn):\n"
+        "            return fn()\n"
+        "    @staticmethod\n"
+        "    def m():\n"
+        "        return C\n"
+    )
+    cls_dec_node = ast.parse(cls_dec_src).body[0]
+    assert isinstance(cls_dec_node, ast.ClassDef)
+    eager_dec, _, _ = _extract_class_body_split_free_reads(cls_dec_node)
+    assert "C" in eager_dec
+
+    cls_rebind_src = (
+        "class C:\n"
+        "    def helper():\n"
+        "        return C\n"
+        "    if cond:\n"
+        "        helper = lambda: 0\n"
+        "    val = helper()\n"
+    )
+    cls_rebind_node = ast.parse(cls_rebind_src).body[0]
+    assert isinstance(cls_rebind_node, ast.ClassDef)
+    eager_rebind, _, _ = _extract_class_body_split_free_reads(cls_rebind_node)
+    assert "C" in eager_rebind

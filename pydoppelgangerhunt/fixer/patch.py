@@ -209,6 +209,7 @@ def _safely_prepare_helper_and_imports(
     enclosing_class_defs: Optional[AbstractSet[str]] = None,
     enclosing_class_type_params: Optional[AbstractSet[str]] = None,
     extra_scopes: Sequence[Dict[str, Any]] = (),
+    positional_input_map: bool = False,
 ) -> Tuple[str, Optional[List[str]]]:
     """Canonicalizes helper relative imports and collects host imports, handling conflicts."""
     try:
@@ -227,6 +228,7 @@ def _safely_prepare_helper_and_imports(
             enclosing_class_defs=enclosing_class_defs,
             enclosing_class_type_params=enclosing_class_type_params,
             extra_scopes=extra_scopes,
+            positional_input_map=positional_input_map,
         )
         return canon_code, imports
     except ValueError as err:
@@ -1635,6 +1637,7 @@ def _prepare_host_module_imports(
         enclosing_class_defs=enclosing_defs.header_defs or None,
         enclosing_class_type_params=enclosing_defs.type_params or None,
         extra_scopes=(prep.validated.s1, prep.validated.s2),
+        positional_input_map=prep.validated.positional_input_map,
     )
     if maybe_imports is None:
         batch.skip_reasons["circular import or unresolvable import"] += 1

@@ -671,6 +671,7 @@ class _TryHandlersResult(NamedTuple):
     post_try_prov: _SuppressProvenance
     h_ever_all: Set[str]
     mid_prov: _SuppressProvenance
+    raw_h_del_all: Set[str]
 
 
 def _analyze_try_except_handlers(
@@ -704,11 +705,20 @@ def _analyze_try_except_handlers(
     trystar_surviving_acc: Optional[_BranchFlowState] = h_entry if is_trystar else None
     any_trystar_survives = False
     h_ever_all: Set[str] = set()
+    raw_h_del_all: Set[str] = set()
     cur_h_entry = h_entry
 
     def _eval_handler(
         h: ast.AST,
-    ) -> Tuple[Tuple[_BranchFlowState, _SuppressProvenance, _SuppressProvenance], bool]:
+    ) -> Tuple[
+        Tuple[
+            _BranchFlowState,
+            _BranchFlowState,
+            _SuppressProvenance,
+            _SuppressProvenance,
+        ],
+        bool,
+    ]:
         nonlocal cur_h_entry, final_prov, h_mid_prov, handler_scan_prov
         h_body = list(getattr(h, "body", []))
         h_type = getattr(h, "type", None)
@@ -737,6 +747,15 @@ def _analyze_try_except_handlers(
             h_name, ctx.active_nonlocals, ctx.fn_globals
         ):
             h_bound.add(h_name)
+        raw_h_del = (
+            _filter_scope_names(
+                _extract_block_combined_deletions(h_body),
+                ctx.active_nonlocals,
+                ctx.fn_globals,
+            )
+            - h_bound
+        )
+        raw_h_del_all.update(raw_h_del)
         h_prov = _advance_clause_entry_prov(
             handler_scan_prov,
             h_type,
@@ -778,16 +797,28 @@ def _analyze_try_except_handlers(
             hmay_in.update(h_bound)
             hmust_in.update(h_bound)
         h_state = _BranchFlowState(hd_out, hc_out, hmay_in, hmust_in)
-        return (h_state, h_out_prov, h_body_mid), h_res.terminated
+        mid_def = base_h.definite - raw_h_del - h_bound
+        h_mid_abrupt = _BranchFlowState(
+            definite=mid_def,
+            conditional=(base_h.definite | base_h.conditional | h_ever_clean) - mid_def,
+            may_del=base_h.may_del | raw_h_del | h_bound,
+            must_del=base_h.must_del - h_ever_clean,
+        )
+        return (h_state, h_mid_abrupt, h_out_prov, h_body_mid), h_res.terminated
 
     def _advance_prior(
         h: ast.AST,
-        outcome: Tuple[_BranchFlowState, _SuppressProvenance, _SuppressProvenance],
+        outcome: Tuple[
+            _BranchFlowState,
+            _BranchFlowState,
+            _SuppressProvenance,
+            _SuppressProvenance,
+        ],
         chain_trystar: bool,
         terminated: bool,
     ) -> None:
         nonlocal handler_scan_prov, trystar_acc, trystar_surviving_acc, any_trystar_survives
-        h_state, h_out_prov, h_body_mid = outcome
+        h_state, h_mid_abrupt, h_out_prov, h_body_mid = outcome
         h_type = getattr(h, "type", None)
         handler_scan_prov = _merge_prior_clause_guard_and_binds(
             handler_scan_prov,
@@ -798,9 +829,9 @@ def _analyze_try_except_handlers(
         if chain_trystar:
             # PEP 654: subsequent except* handlers execute even after a raising prior handler.
             trystar_acc = (
-                h_state
+                _join_branch_flow_states((h_state, h_mid_abrupt))
                 if trystar_acc is None
-                else _join_branch_flow_states((trystar_acc, h_state))
+                else _join_branch_flow_states((trystar_acc, h_state, h_mid_abrupt))
             )
             handler_scan_prov = handler_scan_prov.merge_branch_conservative(
                 h_body_mid
@@ -819,9 +850,9 @@ def _analyze_try_except_handlers(
         eval_handler=_eval_handler,
         advance_prior_handler=_advance_prior,
     )
-    for h_state, _, _ in cfg_res.handler_outcomes:
+    for h_state, _, _, _ in cfg_res.handler_outcomes:
         all_branches.append(h_state)
-    for h_state, h_out_prov, _ in cfg_res.surviving_outcomes:
+    for h_state, _, h_out_prov, _ in cfg_res.surviving_outcomes:
         surviving_provs.append(h_out_prov)
         if not is_trystar:
             surviving.append(h_state)
@@ -852,6 +883,7 @@ def _analyze_try_except_handlers(
         post_try_prov=post_try_prov,
         h_ever_all=h_ever_all,
         mid_prov=h_mid_prov,
+        raw_h_del_all=raw_h_del_all,
     )
 
 
@@ -1017,6 +1049,7 @@ def _compute_try_finally_abrupt_entry(
             ctx.active_nonlocals,
             ctx.fn_globals,
         )
+        | h_res.raw_h_del_all
         | set().union(*(s.may_del for s in h_res.all_branches))
     )
     safe_prefix_len = body_flow.safe_prefix_len
@@ -1154,7 +1187,7 @@ def _analyze_try_finally_clause(
     if need_abrupt_pass:
         if ctx.depth < 8:
             abrupt_live: Set[str] = set()
-            abrupt_may = set(abrupt_entry.may_del)
+            abrupt_may: Set[str] = set()
             abrupt_res = _run_finally(
                 set(abrupt_entry.definite),
                 set(abrupt_entry.conditional),
@@ -1165,7 +1198,7 @@ def _analyze_try_finally_clause(
             )
             if f_raw_dels:
                 live_in_del.update(abrupt_live - abrupt_entry.pre_try_def)
-                may_del.update(abrupt_may - abrupt_entry.may_del)
+                may_del.update(abrupt_may)
             if f_term and has_unescaped_jump and not ctx.loop_control_terminates:
                 f_term = f_term and abrupt_res.terminated
         else:
@@ -2082,7 +2115,6 @@ def _analyze_block_assignment_impl(
     has_prior_loop_jump = False
 
     for stmt in statements:
-        before_def = set(definite)
         if isinstance(stmt, (ast.Raise, ast.Return, ast.Break, ast.Continue)):
             local_prov = _update_suppress_provenance_from_stmt(
                 stmt,
@@ -2107,7 +2139,6 @@ def _analyze_block_assignment_impl(
                     loop_jumps.may_bound.update(definite | conditional)
                     loop_jumps.may_deleted.update(may_del)
                 term_flag = bool(loop_control_terminates)
-            may_del.difference_update(definite - before_def)
             return _BlockAssignmentResult(
                 definite, conditional - definite, term_flag, local_prov, mid_prov
             )
@@ -2130,7 +2161,6 @@ def _analyze_block_assignment_impl(
                 comp_res.mid_prov
             ).merge_branch_conservative(local_prov)
             if comp_res.terminated:
-                may_del.difference_update(definite - before_def)
                 return _BlockAssignmentResult(
                     definite,
                     conditional - definite,
@@ -2157,7 +2187,6 @@ def _analyze_block_assignment_impl(
             )
             mid_prov = mid_prov.merge_branch_conservative(local_prov)
 
-        may_del.difference_update(definite - before_def)
         cur_known_safe.difference_update(may_del)
         cur_known_safe.update(definite)
 

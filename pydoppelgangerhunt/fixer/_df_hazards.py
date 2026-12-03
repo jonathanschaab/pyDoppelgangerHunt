@@ -59,6 +59,7 @@ from pydoppelgangerhunt.fixer._df_visitors import (
     _is_ast_node_within_unit_bounds,
 )
 from pydoppelgangerhunt.fixer.source import _find_innermost_enclosing_node
+from pydoppelgangerhunt.unit_boundary import resolve_unit_kind
 
 logger = logging.getLogger(__name__)
 
@@ -140,7 +141,7 @@ def _resolve_downstream_scope_node(
                 or u_start_col <= node_col
             )
         )
-        is_callable_unit = unit.get("kind") in _CALLABLE_UNIT_KINDS
+        is_callable_unit = resolve_unit_kind(unit) in _CALLABLE_UNIT_KINDS
         if matches_whole_callable and not is_callable_unit:
             continue
         if not (
@@ -345,6 +346,27 @@ def _get_scope_try_and_with_blocks(
     return _get_or_compute_scope_cached(_SessionBucket.TRY_WITH, scope_node, _compute)
 
 
+def _seed_downstream_visitor_locals(
+    visitor: _DownstreamReadVisitor,
+    scope_node: ast.AST,
+    *,
+    is_module: bool,
+) -> None:
+    """Seeds outer_bound and function-scoped shadowed dynamic builtins for a downstream visitor."""
+    local_names = _extract_single_node_local_names(scope_node, include_self_name=False)
+    visitor.outer_bound.update(local_names)
+    if not is_module and isinstance(scope_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        strict_locals = _extract_single_node_local_names(
+            scope_node,
+            include_globals=False,
+            include_nonlocals=False,
+            include_self_name=False,
+        )
+        visitor._shadowed_dynamic_builtins.update(  # pylint: disable=protected-access
+            strict_locals & visitor._DYNAMIC_READ_FUNCS  # pylint: disable=protected-access
+        )
+
+
 def _execute_read_pass_with_dynamic(
     scope_node: ast.AST,
     visitor_cls: type,
@@ -368,9 +390,7 @@ def _execute_read_pass_with_dynamic(
         is_module_scope=is_module,
         u_start_col=u_start_col,
     )
-    visitor.outer_bound.update(
-        _extract_single_node_local_names(scope_node, include_self_name=False)
-    )
+    _seed_downstream_visitor_locals(visitor, scope_node, is_module=is_module)
     for stmt in _extract_scope_stmts(scope_node):
         visitor.visit(stmt)
     return set(visitor.loaded), bool(visitor.has_dynamic_read)
@@ -462,9 +482,7 @@ def _scope_reads_outputs_after_line(
             pass_mode=_VisitorPassMode.LOOP_CARRIED,
             is_module_scope=is_module,
         )
-        loop_visitor.outer_bound.update(
-            _extract_single_node_local_names(scope_node, include_self_name=False)
-        )
+        _seed_downstream_visitor_locals(loop_visitor, scope_node, is_module=is_module)
         for stmt in _extract_scope_stmts(scope_node):
             loop_visitor.visit(stmt)
         if not output_set.isdisjoint(loop_visitor.loaded):
