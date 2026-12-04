@@ -3706,3 +3706,81 @@ def test_multiline_indented_terminal_return_clamped_helper_insertion_and_future_
     ]
     plan.module_helpers = ["def _shared() -> int:\n    return 1\n"]
     assert _verify_file_plan_syntax(plan, replace_clones=True) is True
+
+
+def test_module_helper_insertion_follows_top_level_attribute_and_subscript_setup(
+    tmp_path: Path,
+) -> None:
+    """Verifies module helpers referencing eagerly mutated globals are inserted after top-level attribute/subscript setup."""
+    # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer import generate_refactoring_patch
+
+    attr_file = tmp_path / "attr_setup.py"
+    attr_file.write_text(
+        "class C:\n"
+        "    pass\n"
+        "C.DEFAULT = 42\n"
+        "def f(x=C.DEFAULT):\n"
+        "    return x + 1\n"
+        "def g(x=C.DEFAULT):\n"
+        "    return x + 1\n",
+        encoding="utf-8",
+    )
+    diff_attr = generate_refactoring_patch(
+        [(
+            1.0,
+            {"file": "attr_setup.py", "name": "f", "kind": "function", "start": 4, "end": 5},
+            {"file": "attr_setup.py", "name": "g", "kind": "function", "start": 6, "end": 7},
+        )],
+        repo_root=str(tmp_path),
+        replace_clones=True,
+    )
+    assert 0 <= diff_attr.find(" C.DEFAULT = 42") < diff_attr.find("+def _shared_")
+
+    sub_file = tmp_path / "sub_setup.py"
+    sub_file.write_text(
+        "CFG = {}\n"
+        "CFG['default'] = 42\n"
+        "def f(x=CFG['default']):\n"
+        "    return x + 1\n"
+        "def g(x=CFG['default']):\n"
+        "    return x + 1\n",
+        encoding="utf-8",
+    )
+    diff_sub = generate_refactoring_patch(
+        [(
+            1.0,
+            {"file": "sub_setup.py", "name": "f", "kind": "function", "start": 3, "end": 4},
+            {"file": "sub_setup.py", "name": "g", "kind": "function", "start": 5, "end": 6},
+        )],
+        repo_root=str(tmp_path),
+        replace_clones=True,
+    )
+    assert 0 <= diff_sub.find(" CFG['default'] = 42") < diff_sub.find("+def _shared_")
+
+    # Negative controls: builtin annotations and downstream calls never push module helpers past clones/callers
+    from pydoppelgangerhunt.fixer._patch_delegation import (
+        _find_safe_module_helper_insertion_index,
+    )
+
+    builtin_lines = [
+        "def f(x: int) -> int:\n",
+        "    y = x + 1\n",
+        "    return y * 2\n",
+        "def g(x: int) -> int:\n",
+        "    y = x + 1\n",
+        "    return y * 2\n",
+        'RESULT = f(int("5"))\n',
+    ]
+    helper_code = ["def _shared_f_g(x: int) -> int:\n    y = x + 1\n    return y * 2\n"]
+    assert _find_safe_module_helper_insertion_index(builtin_lines, helper_code, max_line=1) == 0
+
+    cls_lines = [
+        "class A:\n",
+        "    def f(self, x: int) -> int:\n",
+        "        return x + 1\n",
+        "    def g(self, x: int) -> int:\n",
+        "        return x + 1\n",
+        "    VAL = f(None, 1)\n",
+    ]
+    assert _find_safe_module_helper_insertion_index(cls_lines, helper_code, max_line=2) == 0

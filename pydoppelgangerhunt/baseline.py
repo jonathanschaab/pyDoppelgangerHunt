@@ -437,7 +437,7 @@ def load_baseline(baseline_path: str) -> BaselineFingerprints:
     if not path.exists():
         return BaselineFingerprints()
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(data, dict):
             return BaselineFingerprints()
         raw_fingerprints = data.get("fingerprints", [])
@@ -856,7 +856,14 @@ def _align_structural_fingerprint_hashes(
     fb_k = canonical_path_key(fb, strip_anchor=False)
     p_fa_k = canonical_path_key(p_fa, strip_anchor=False)
     p_fb_k = canonical_path_key(p_fb, strip_anchor=False)
-    if fa_k != fb_k and fa_k == p_fb_k and fb_k == p_fa_k:
+    exact_swapped = fa_k != fb_k and fa_k == p_fb_k and fb_k == p_fa_k
+    folded_swapped = (
+        not exact_swapped
+        and fa_k.lower() != fb_k.lower()
+        and fa_k.lower() == p_fb_k.lower()
+        and fb_k.lower() == p_fa_k.lower()
+    )
+    if exact_swapped or folded_swapped:
         p_ha, p_hb = p_hb, p_ha
     ha, hb = _fill_missing_hash_pair(ha, hb, p_ha, p_hb)
     return fa, fb, ha, hb
@@ -940,14 +947,28 @@ def _get_rec_fingerprint_value(
     """Retrieves cached fingerprint from record or recomputes repo-offset representation."""
     val = str(rec.get(key) or "")
     has_files = _rec_has_file_endpoints(rec)
-    if not val or (has_files and (base_offset or is_case_fold_platform())):
+    has_explicit_files = bool(rec.get("file_a") and rec.get("file_b"))
+    if not val or (
+        has_files and (base_offset or is_case_fold_platform() or has_explicit_files)
+    ):
         repo_data = _get_rec_repo_data(rec, base_offset, path_basis=path_basis)
         if key == "structural_fingerprint":
-            return repo_data[3]
+            if (repo_data[6] and repo_data[7]) or not val:
+                return repo_data[3]
+            return val
         if key == "namespaced_structural_fingerprint":
-            return repo_data[4]
+            if (repo_data[6] and repo_data[7]) or not val:
+                return repo_data[4]
+            return val
         if key in ("fingerprint", "fp"):
-            return repo_data[2]
+            if (
+                base_offset
+                or is_case_fold_platform()
+                or (rec.get("name_a") and rec.get("name_b"))
+                or not val
+            ):
+                return repo_data[2]
+            return val
         return repo_data[3]
     if is_case_fold_platform() and key == "namespaced_structural_fingerprint" and " <===> " in val:
         parts = val.split(" <===> ", 1)
@@ -1205,12 +1226,29 @@ def _match_exact_and_namespaced_passes(
 
         r_repo_fp = rec.get("fingerprint")
         r_repo_sfp = rec.get("structural_fingerprint")
+        has_explicit_files = bool(rec.get("file_a") and rec.get("file_b"))
         if _rec_has_file_endpoints(rec) and (
-            base_offset or is_case_fold_platform() or not r_repo_fp or not r_repo_sfp
+            base_offset
+            or is_case_fold_platform()
+            or has_explicit_files
+            or not r_repo_fp
+            or not r_repo_sfp
         ):
             repo_data = _get_rec_repo_data(rec, base_offset, path_basis=path_basis)
-            r_repo_fp = repo_data[2]
-            r_repo_sfp = repo_data[3]
+            if (
+                base_offset
+                or is_case_fold_platform()
+                or not r_repo_fp
+                or (rec.get("name_a") and rec.get("name_b"))
+            ):
+                r_repo_fp = repo_data[2]
+            if (
+                base_offset
+                or is_case_fold_platform()
+                or not r_repo_sfp
+                or (repo_data[6] and repo_data[7])
+            ):
+                r_repo_sfp = repo_data[3]
 
         if r_repo_fp == c_repo_fp:
             if c_ha and c_hb and r_repo_sfp == c_repo_sfp:
@@ -1286,7 +1324,11 @@ def _match_structural_and_boundary_passes(
         if consumed_ids is not None and id(rec) in consumed_ids:
             continue
         if rec.get("pure_structural_fingerprint") == c_pure_sfp:
-            if _rec_has_file_endpoints(rec) and (base_offset or is_case_fold_platform()):
+            if _rec_has_file_endpoints(rec) and (
+                base_offset
+                or is_case_fold_platform()
+                or bool(rec.get("file_a") and rec.get("file_b"))
+            ):
                 r_namespaces = _get_rec_repo_data(
                     rec, base_offset, path_basis=path_basis
                 )[5]
@@ -1711,7 +1753,7 @@ def prune_baseline(
         return PruneResult(0, 0, 0)
 
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (
         json.JSONDecodeError,
         OSError,
@@ -2146,6 +2188,22 @@ def _evaluate_single_prune_record(
                 resolver=ctx.resolver,
             )
         return item, False, False
+
+    if ctx.scan_offset and (r_repo_fa or r_repo_fb):
+        cf = ctx.resolver.case_fold if ctx.resolver is not None else is_case_fold_platform()
+        scope_endpoints = [
+            (
+                ctx.resolver.resolve(ep, basis="repo").repo_relative or ep
+                if ctx.resolver is not None and _is_absolute_path_str(ep)
+                else ep
+            )
+            for ep in (r_repo_fa, r_repo_fb)
+        ]
+        if any(
+            lexical_relative_to(ep, ctx.scan_offset, case_fold=cf) is None
+            for ep in scope_endpoints
+        ):
+            return item, False, False
 
     if _is_pruned_record_dirty(f_a, f_b, r_repo_fa, r_repo_fb, unstaged_modified_ranges):
         return item, False, True

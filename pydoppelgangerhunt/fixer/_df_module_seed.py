@@ -1398,6 +1398,7 @@ def _advance_enclosing_compound_stmt_seed(
         bind_before_header=is_match_node(stmt),
         extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
     )
+    loop_fixed: Optional[_SuppressProvenance] = None
     if is_loop and enclosing_clause_idx in (0, 1):
         loop_ctx = _ProvenanceWalkContext(
             in_branch=True,
@@ -1421,6 +1422,7 @@ def _advance_enclosing_compound_stmt_seed(
             loop_ctx,
             recheck_test=recheck_expr,
         )
+        loop_fixed = prov
         if for_post_iter is not None and enclosing_clause_idx == 1:
             prov = for_post_iter.merge_branch_conservative(prov)
 
@@ -1433,6 +1435,8 @@ def _advance_enclosing_compound_stmt_seed(
         strict_with_suppression=strict_with_suppression,
         _depth=_depth + 1,
     )
+    if loop_fixed is not None and enclosing_clause_idx == 0 and target_node is not None:
+        prov = prov.merge_branch_conservative(loop_fixed)
 
     for c_idx, sib_clause in enumerate(clauses):
         if c_idx == enclosing_clause_idx:

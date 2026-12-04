@@ -3987,3 +3987,147 @@ def test_structural_fingerprint_hash_alignment_across_case_and_reversed_order(
     with mock.patch.object(Path, "resolve", side_effect=PermissionError("Access is denied")):
         _, resolved_dir, _ = _normalize_root_directory("packages/subpkg", is_windows=(sys.platform == "win32"))
     assert resolved_dir.is_absolute()
+
+
+def test_subdir_prune_retention_cross_platform_baseline_and_empty_resolver_equivalence(
+    tmp_path: Path,
+) -> None:
+    """Verifies subdir prune retains out-of-scope records, Windows baselines match on POSIX, and empty paths are non-equivalent."""
+    # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt import baseline, canonical_path, config
+
+    # 1. Subdirectory prune_baseline retains live sibling records while pruning dead in-scope records
+    repo = tmp_path / "mono"
+    (repo / "pkg_a").mkdir(parents=True)
+    (repo / "pkg_b").mkdir(parents=True)
+    bl = repo / "baseline.json"
+    ua1 = {"file": "pkg_a/f1.py", "name": "f1", "structural_hash": "ha1"}
+    ua2 = {"file": "pkg_a/f2.py", "name": "f2", "structural_hash": "ha1"}
+    ua3 = {"file": "pkg_a/old1.py", "name": "old1", "structural_hash": "ha2"}
+    ua4 = {"file": "pkg_a/old2.py", "name": "old2", "structural_hash": "ha2"}
+    ub1 = {"file": "pkg_b/g1.py", "name": "g1", "structural_hash": "hb1"}
+    ub2 = {"file": "pkg_b/g2.py", "name": "g2", "structural_hash": "hb1"}
+    baseline.record_baseline(
+        [(1.0, ua1, ua2), (1.0, ua3, ua4), (1.0, ub1, ub2)],
+        str(bl),
+        str(repo),
+        0.9,
+        repo_root=str(repo),
+    )
+    res = baseline.prune_baseline(
+        str(bl),
+        [(1.0, ua1, ua2)],
+        unstaged_modified_ranges={},
+        repo_root=str(repo),
+        target=str(repo / "pkg_a"),
+    )
+    assert (res.pruned_count, res.retained_count) == (1, 2)
+
+    # 2. Windows-recorded mixed-case baseline suppresses matching mixed-case clones on POSIX CI,
+    #    while negative control with different casing still fails to suppress on case-sensitive POSIX
+    bl_win = tmp_path / "win_baseline.json"
+    u1 = {"file": "Pkg/Alpha.py", "name": "orig_a", "structural_hash": "h_same"}
+    u2 = {"file": "Pkg/Beta.py", "name": "orig_b", "structural_hash": "h_same"}
+    with mock.patch.object(canonical_path, "is_case_fold_platform", return_value=True), \
+         mock.patch.object(config, "is_case_fold_platform", return_value=True), \
+         mock.patch.object(baseline, "is_case_fold_platform", return_value=True):
+        baseline.record_baseline([(1.0, u1, u2)], str(bl_win), str(tmp_path), 0.9, repo_root=str(tmp_path))
+
+    with mock.patch.object(canonical_path, "is_case_fold_platform", return_value=False), \
+         mock.patch.object(config, "is_case_fold_platform", return_value=False), \
+         mock.patch.object(baseline, "is_case_fold_platform", return_value=False):
+        bf = baseline.load_baseline(str(bl_win))
+        _, s1 = baseline.filter_clones_by_baseline(
+            [(0.95, {"file": "Pkg/Alpha.py", "name": "orig_a", "structural_hash": "h_edit"}, u2)],
+            bf,
+        )
+        _, s2 = baseline.filter_clones_by_baseline(
+            [
+                (
+                    1.0,
+                    {"file": "Pkg/Alpha.py", "name": "ren_a", "structural_hash": "h_same"},
+                    {"file": "Pkg/Beta.py", "name": "ren_b", "structural_hash": "h_same"},
+                )
+            ],
+            bf,
+        )
+        _, s3 = baseline.filter_clones_by_baseline(
+            [
+                (
+                    1.0,
+                    {"file": "Pkg/Alpha2.py", "name": "orig_a", "structural_hash": "h_same"},
+                    {"file": "Pkg/Beta2.py", "name": "orig_b", "structural_hash": "h_same"},
+                )
+            ],
+            bf,
+        )
+        _, s_neg = baseline.filter_clones_by_baseline(
+            [
+                (
+                    1.0,
+                    {"file": "pkg/alpha.py", "name": "ren_a", "structural_hash": "h_same"},
+                    {"file": "pkg/beta.py", "name": "ren_b", "structural_hash": "h_same"},
+                )
+            ],
+            bf,
+        )
+    assert (s1, s2, s3) == (1, 1, 1)
+    assert s_neg == 0
+
+    # 3. CanonicalPathResolver.equivalent rejects whitespace, NUL, and "./" against roots
+    resolver = canonical_path.CanonicalPathResolver(
+        target_root="/repo/pkg", repo_root="/repo", case_fold=False, is_windows=False
+    )
+    assert resolver.equivalent("   ", "/repo") is False
+    assert resolver.equivalent("   ", "/repo/pkg") is False
+    assert resolver.equivalent("./", "/repo") is False
+    assert resolver.equivalent("\x00", "/repo") is False
+    assert resolver.equivalent("/repo/pkg/a.py", "a.py") is True
+
+    # 4. Legacy fingerprint-only records retain base_offset and absolute-path in-scope records are pruned
+    with mock.patch.object(canonical_path, "is_case_fold_platform", return_value=False), \
+         mock.patch.object(config, "is_case_fold_platform", return_value=False), \
+         mock.patch.object(baseline, "is_case_fold_platform", return_value=False):
+        fp_val = baseline._get_rec_fingerprint_value(  # pylint: disable=protected-access
+            {"fingerprint": "Pkg/A.py:f1 <===> Pkg/B.py:f2"},
+            "fingerprint",
+            base_offset="sub",
+            path_basis="target_relative",
+        )
+        assert fp_val == "sub/Pkg/A.py:f1 <===> sub/Pkg/B.py:f2"
+
+    abs_repo = tmp_path / "abs_prune_repo"
+    (abs_repo / "pkg_a").mkdir(parents=True)
+    (abs_repo / "pkg_b").mkdir(parents=True)
+    abs_bl = abs_repo / "baseline.json"
+    abs_bl.write_text(
+        json.dumps(
+            {
+                "version": "1.5.0",
+                "path_basis": "repo_relative",
+                "fingerprints": [
+                    {
+                        "file_a": (abs_repo / "pkg_a" / "dead1.py").as_posix(),
+                        "file_b": (abs_repo / "pkg_a" / "dead2.py").as_posix(),
+                        "name_a": "dead1",
+                        "name_b": "dead2",
+                        "structural_hash_a": "h_a1",
+                        "structural_hash_b": "h_a2",
+                    },
+                    {
+                        "file_a": (abs_repo / "pkg_b" / "live1.py").as_posix(),
+                        "file_b": (abs_repo / "pkg_b" / "live2.py").as_posix(),
+                        "name_a": "live1",
+                        "name_b": "live2",
+                        "structural_hash_a": "h_b1",
+                        "structural_hash_b": "h_b2",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    pruned_abs, kept_abs = baseline.prune_baseline(
+        str(abs_bl), [], target=str(abs_repo / "pkg_a"), repo_root=str(abs_repo)
+    )
+    assert (pruned_abs, kept_abs) == (1, 1)

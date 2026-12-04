@@ -178,7 +178,7 @@ def _classify_func_def_ctx_manager_kind(
             continue
         if isinstance(curr, (ast.Yield, ast.YieldFrom)) and in_try_or_with:
             return _FuncDefCtxKind.SUPPRESSOR
-        if isinstance(curr, ast.Return) and curr.value is not None:
+        if isinstance(curr, (ast.Return, ast.YieldFrom)) and curr.value is not None:
             if any(
                 _is_suppress_alias_target_expr(v_curr, fn_prov)
                 for v_curr in iter_shallow_scope_nodes((curr.value,))

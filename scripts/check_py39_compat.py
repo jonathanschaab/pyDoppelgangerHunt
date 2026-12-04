@@ -52,7 +52,16 @@ _PY310_PLUS_MODULE_ATTRS: Dict[str, FrozenSet[str]] = {
     "builtins": _PY310_PLUS_BUILTINS,
     "dataclasses": frozenset({"KW_ONLY"}),
     "asyncio": frozenset({"TaskGroup", "timeout", "timeout_at", "Runner", "Barrier"}),
-    "tokenize": frozenset({"FSTRING_START", "FSTRING_MIDDLE", "FSTRING_END"}),
+    "tokenize": frozenset(
+        {
+            "FSTRING_START",
+            "FSTRING_MIDDLE",
+            "FSTRING_END",
+            "TSTRING_START",
+            "TSTRING_MIDDLE",
+            "TSTRING_END",
+        }
+    ),
     "itertools": frozenset({"pairwise", "batched"}),
     "contextlib": frozenset({"chdir", "aclosing"}),
     "sys": frozenset({"stdlib_module_names"}),

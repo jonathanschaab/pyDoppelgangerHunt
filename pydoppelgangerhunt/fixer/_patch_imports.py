@@ -1675,7 +1675,7 @@ def _collect_host_missing_imports(
                     parsed_ann = safe_parse_ast(stripped_ann, mode="eval")
                     if isinstance(parsed_ann, ast.Expression):
                         _collect_typing_names_from_annotation(
-                            parsed_ann.body, user_ann_typing_names
+                            parsed_ann.body, user_ann_typing_names, parse_strings=False
                         )
 
     source_bound_names: Set[str] = (

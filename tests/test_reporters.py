@@ -2622,3 +2622,43 @@ def test_nbformat_file_source_suggestion_unicode_columns_and_html_resilience() -
     assert len(errors) == 1
     assert "N/A Match" in html_out
     assert "CF-001" in html_out
+
+
+def test_rejected_suggestion_forwards_repo_root_for_same_file_classification(tmp_path: Path) -> None:
+    """Verifies _format_rejected_suggestion forwards repo_root so relative/absolute same-file units are not mislabeled cross-file."""
+    # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.reporters import synthesize_refactoring_suggestion
+
+    mod = tmp_path / "mod.py"
+    mod.write_text(
+        "GLOBAL_A = 1\n"
+        "GLOBAL_B = 2\n"
+        "def f1(x):\n"
+        "    global GLOBAL_A\n"
+        "    GLOBAL_A += x\n"
+        "    return GLOBAL_A\n\n"
+        "def f2(x):\n"
+        "    global GLOBAL_B\n"
+        "    GLOBAL_B += x\n"
+        "    return GLOBAL_B\n",
+        encoding="utf-8",
+    )
+    u1 = {"file": "mod.py", "name": "f1", "start": 3, "end": 6, "kind": "function"}
+    u2 = {"file": str(mod), "name": "f2", "start": 8, "end": 11, "kind": "function"}
+    sug = synthesize_refactoring_suggestion(u1, u2, repo_root=str(tmp_path))
+    assert "[mismatched global access]" in sug
+    assert "[cross-file global access]" not in sug
+
+    # Negative control: genuinely distinct files report cross-file global access
+    mod2 = tmp_path / "other.py"
+    mod2.write_text(
+        "GLOBAL_A = 1\n"
+        "def f2(x):\n"
+        "    global GLOBAL_A\n"
+        "    GLOBAL_A += x\n"
+        "    return GLOBAL_A\n",
+        encoding="utf-8",
+    )
+    u2_other = {"file": str(mod2), "name": "f2", "start": 2, "end": 5, "kind": "function"}
+    sug_cross = synthesize_refactoring_suggestion(u1, u2_other, repo_root=str(tmp_path))
+    assert "[cross-file global access]" in sug_cross

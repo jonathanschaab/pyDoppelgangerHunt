@@ -1184,7 +1184,7 @@ def harvest_notebook_units(
     units: List[Dict[str, Any]] = []
     p = Path(file_path)
     try:
-        data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        data = json.loads(p.read_text(encoding="utf-8-sig", errors="replace"))
     except (
         json.JSONDecodeError,
         OSError,

@@ -817,6 +817,26 @@ def _extract_notebook_cell_lines(nb_data: Any, cell_idx: int) -> Optional[List[s
     return list(cell_lines) if cell_lines is not None else None
 
 
+def read_python_source_text(path: Union[str, os.PathLike[str]]) -> str:
+    """Reads a Python source file honoring UTF-8 BOM and PEP 263 coding cookies."""
+    with open(path, "rb") as fh:
+        raw_bytes = fh.read()
+    try:
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(raw_bytes).readline)
+        with io.TextIOWrapper(
+            io.BytesIO(raw_bytes), encoding=encoding, newline=None
+        ) as text_fh:
+            return text_fh.read()
+    except (SyntaxError, LookupError, UnicodeError, ValueError):
+        with io.TextIOWrapper(
+            io.BytesIO(raw_bytes),
+            encoding="utf-8-sig",
+            errors="replace",
+            newline=None,
+        ) as text_fh:
+            return text_fh.read()
+
+
 def read_notebook_cell_lines_cached(
     resolved_file: Path, cell_idx: int
 ) -> Optional[List[str]]:
@@ -844,7 +864,7 @@ def read_notebook_cell_lines_cached(
             return list(cell_lines) if cell_lines is not None else None
 
     try:
-        raw_nb_text = resolved_file.read_text(encoding="utf-8", errors="replace")
+        raw_nb_text = resolved_file.read_text(encoding="utf-8-sig", errors="replace")
         nb_data = json.loads(raw_nb_text)
     except (
         OSError,
@@ -1278,8 +1298,7 @@ def extract_unit_source_lines_with_state(
                 return [], SourceLinesOrigin.PLACEHOLDER
             all_lines = cell_lines
         else:
-            with open(resolved_file, "r", encoding="utf-8", errors="replace") as fh:
-                all_lines = fh.readlines()
+            all_lines = split_source_lines(read_python_source_text(resolved_file))
         start = max(1, s_d)
         end = min(len(all_lines), e_d)
         sliced_disk = all_lines[start - 1 : end]

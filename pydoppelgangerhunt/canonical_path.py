@@ -800,6 +800,8 @@ class CanonicalPathResolver:
         s_b = _coerce_fspath_str(path_b)
         if not s_a or not s_b:
             return False
+        if not normalize_lexical_posix(s_a) or not normalize_lexical_posix(s_b):
+            return False
 
         ca = self.resolve(path_a)
         cb = self.resolve(path_b)

@@ -28,7 +28,7 @@ from pydoppelgangerhunt.fixer._df_cfg import (
     _extract_pattern_bound_name,
     _extract_type_param_names,
 )
-from pydoppelgangerhunt.fixer._df_visitors import _OuterExprVisitor
+from pydoppelgangerhunt.fixer._df_visitors import _BUILTIN_NAMES, _OuterExprVisitor
 from pydoppelgangerhunt.fixer.binding import (
     _extract_child_indentation,
     _get_enclosing_receiver_kind,
@@ -1655,6 +1655,25 @@ def _collect_helper_eager_refs(
     return refs
 
 
+def _collect_stmt_eager_ref_matches(
+    stmt: ast.stmt,
+    eager_refs: Set[str],
+    expr_eligible_refs: Set[str],
+) -> Tuple[Set[str], Set[str]]:
+    """Returns (bound_matches, expr_matches) in eager_refs for a top-level statement."""
+    direct = _collect_scope_direct_bindings([stmt])
+    bound_matches = set(direct.locals) & eager_refs
+    expr_matches: Set[str] = set()
+    if expr_eligible_refs and not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        try:
+            visitor = _OuterExprVisitor()
+            visitor.visit(stmt)
+            expr_matches = (visitor.names & expr_eligible_refs) - bound_matches
+        except RecursionError:
+            pass
+    return bound_matches, expr_matches
+
+
 def _find_safe_module_helper_insertion_index(
     lines: List[str],
     module_helpers: Sequence[str],
@@ -1710,11 +1729,16 @@ def _find_safe_module_helper_insertion_index(
     )
     if not eager_refs:
         return base_idx
+    expr_eligible_refs = eager_refs - (
+        _BUILTIN_NAMES - set(_collect_scope_direct_bindings(mod_tree.body).locals)
+    )
     safe_idx = base_idx
     if max_line is None:
         for stmt in mod_tree.body:
-            direct = _collect_scope_direct_bindings([stmt])
-            if set(direct.locals) & eager_refs:
+            bound_matches, expr_matches = _collect_stmt_eager_ref_matches(
+                stmt, eager_refs, expr_eligible_refs
+            )
+            if bound_matches or expr_matches:
                 stmt_end = int(
                     getattr(stmt, "end_lineno", None) or getattr(stmt, "lineno", 0) or 0
                 )
@@ -1724,17 +1748,19 @@ def _find_safe_module_helper_insertion_index(
     latest_before: Dict[str, int] = {}
     earliest_any: Dict[str, int] = {}
     for stmt in mod_tree.body:
-        direct = _collect_scope_direct_bindings([stmt])
-        matched = set(direct.locals) & eager_refs
-        if not matched:
+        bound_matches, expr_matches = _collect_stmt_eager_ref_matches(
+            stmt, eager_refs, expr_eligible_refs
+        )
+        if not bound_matches and not expr_matches:
             continue
         stmt_end = int(
             getattr(stmt, "end_lineno", None) or getattr(stmt, "lineno", 0) or 0
         )
-        for ref in matched:
+        for ref in bound_matches:
             if ref not in earliest_any or stmt_end < earliest_any[ref]:
                 earliest_any[ref] = stmt_end
-            if stmt_end < max_line:
+        if stmt_end < max_line:
+            for ref in bound_matches | expr_matches:
                 if ref not in latest_before or stmt_end > latest_before[ref]:
                     latest_before[ref] = stmt_end
     for ref in eager_refs:

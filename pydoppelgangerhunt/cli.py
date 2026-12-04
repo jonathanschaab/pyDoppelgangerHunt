@@ -56,7 +56,11 @@ from pydoppelgangerhunt.git_diff import (
     get_git_modified_line_ranges,
     get_git_repo_root,
 )
-from pydoppelgangerhunt.matcher import compute_priority_score, scan_target
+from pydoppelgangerhunt.matcher import (
+    _find_calibration_mode_mismatch,
+    compute_priority_score,
+    scan_target,
+)
 from pydoppelgangerhunt.metrics import compute_repository_dry_stats
 from pydoppelgangerhunt.reporters import (
     COLOR_BOLD,
@@ -106,7 +110,7 @@ def build_arg_parser() -> argparse.ArgumentParser:  # pydoppelgangerhunt: ignore
     parser.add_argument("--window-size", type=int, default=None, help="Statement window size for sliding window scanner (default: 5)")
     parser.add_argument("--min-expr-complexity", type=int, default=None, help="Minimum operator complexity for complex expression detection (default: 4)")
     parser.add_argument("--config", type=str, default=None, help="Path to TOML configuration file (defaults to pyproject.toml)")
-    parser.add_argument("--format", choices=["text", "json", "sarif"], default="text", help="Output report format (default: text)")
+    parser.add_argument("--format", choices=["text", "json", "sarif"], default=None, help="Output report format (default: text)")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose diagnostic output")
     parser.add_argument("--output", "-o", type=str, default=None, help="Output file path to save report")
     parser.add_argument("--html", type=str, default=None, help="Path to write standalone interactive HTML report")
@@ -119,7 +123,7 @@ def build_arg_parser() -> argparse.ArgumentParser:  # pydoppelgangerhunt: ignore
         default=None,
         help="Type annotation merging strategy for shared helper parameter synthesis ('fallback_any' or 'union'; default: 'fallback_any')",
     )
-    parser.add_argument("--sort-by", choices=["similarity", "priority", "sloc"], default="similarity", help="Sort clones by similarity, priority, or sloc (default: similarity)")
+    parser.add_argument("--sort-by", choices=["similarity", "priority", "sloc"], default=None, help="Sort clones by similarity, priority, or sloc (default: similarity)")
     parser.add_argument("--priority", action="store_true", help="Shortcut to sort clones by Priority score (Similarity * SLOC * Complexity)")
     parser.add_argument("--top", type=int, default=None, help="Truncate report to top N clone pairs")
     parser.add_argument("--blame", action="store_true", help="Audit git commit history and warn on temporally divergent clones (>90 days)")
@@ -1616,7 +1620,13 @@ class _CliRunOptions(NamedTuple):
 def _validate_cli_numeric_args(
     parser: argparse.ArgumentParser, args: argparse.Namespace
 ) -> None:
-    """Validates numeric CLI flags up front, failing with parser.error (exit code 2)."""
+    """Validates numeric and mutually incompatible CLI flags up front (exit code 2)."""
+    if getattr(args, "diff_only", False) and (
+        getattr(args, "prune_baseline", False) or getattr(args, "record_baseline", None)
+    ):
+        parser.error(
+            "--diff-only cannot be combined with --prune-baseline or --record-baseline"
+        )
     if args.top is not None and args.top <= 0:
         parser.error("--top must be a positive integer (> 0)")
     for flag_name, attr_name, min_bound in (
@@ -1666,6 +1676,41 @@ def _parse_float_option(
     return parsed
 
 
+def _resolve_cli_choice_options(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+    tool_cfg: Dict[str, Any],
+) -> str:
+    """Resolves and validates format, sort_by, and linkage enum options from CLI/config."""
+    choice_specs: Tuple[Tuple[str, str, str, Tuple[str, ...], str], ...] = (
+        ("format", "output format", "text", ("text", "json", "sarif"), "'text', 'json', or 'sarif'"),
+        (
+            "sort_by",
+            "sort_by strategy",
+            "similarity",
+            ("similarity", "priority", "sloc"),
+            "'similarity', 'priority', or 'sloc'",
+        ),
+        (
+            "linkage",
+            "linkage strategy",
+            "single",
+            ("single", "complete", "quasi_complete", "average", "medoid", "centroid"),
+            "'single', 'complete', 'quasi_complete', 'average', or 'medoid'",
+        ),
+    )
+    resolved: Dict[str, str] = {}
+    for key, label, default, valid_choices, expected_desc in choice_specs:
+        cli_val = getattr(args, key, None)
+        raw = cli_val if cli_val is not None else tool_cfg.get(key, default)
+        if not isinstance(raw, str) or raw not in valid_choices:
+            parser.error(f"Unsupported {label} {raw!r}. Expected {expected_desc}.")
+        resolved[key] = raw
+    args.format = resolved["format"]
+    args.sort_by = resolved["sort_by"]
+    return resolved["linkage"]
+
+
 def _resolve_cli_run_options(
     parser: argparse.ArgumentParser,
     args: argparse.Namespace,
@@ -1709,14 +1754,7 @@ def _resolve_cli_run_options(
         "min_cluster_similarity",
         threshold,
     )
-    raw_linkage = args.linkage if args.linkage is not None else tool_cfg.get("linkage", "single")
-    valid_linkages = ("single", "complete", "quasi_complete", "average", "medoid", "centroid")
-    if not isinstance(raw_linkage, str) or raw_linkage not in valid_linkages:
-        parser.error(
-            f"Unsupported linkage strategy {raw_linkage!r}. "
-            "Expected 'single', 'complete', 'quasi_complete', 'average', or 'medoid'."
-        )
-    linkage = raw_linkage
+    linkage = _resolve_cli_choice_options(parser, args, tool_cfg)
     linkage_tolerance = _parse_float_option(
         parser,
         "linkage_tolerance",
@@ -1890,23 +1928,28 @@ def _main_impl(argv: Optional[Sequence[str]] = None) -> int:
     sort_by = "priority" if args.priority else args.sort_by
 
     if calib_dict and isinstance(calib_dict, dict) and args.format == "text":
-        calib_hash = calib_dict.get("config_hash") or getattr(
-            preloaded_baseline, "config_hash", None
+        active_calib_cfg = eff_cfg.to_calibration_config(args, scope=scan_offset)
+        mismatch_reason = _find_calibration_mode_mismatch(
+            calib_dict,
+            target_scope=active_calib_cfg.get("scope"),
+            **{k: v for k, v in active_calib_cfg.items() if k != "scope"},
         )
-        if calib_hash:
-            active_hash = compute_calibration_config_hash(
-                eff_cfg.to_calibration_config(args, scope=scan_offset)
+        if mismatch_reason is not None:
+            calib_hash = str(
+                calib_dict.get("config_hash")
+                or getattr(preloaded_baseline, "config_hash", None)
+                or ""
             )
-            if calib_hash != active_hash:
-                print(
-                    colorize(
-                        f"Warning: Active scan configuration does not match baseline calibration config "
-                        f"(baseline: {calib_hash[:8]}, active: {active_hash[:8]}). "
-                        f"Calibration shingle frequencies may not align with active scan settings.",
-                        COLOR_BOLD + COLOR_YELLOW,
-                        use_color,
-                    )
+            active_hash = compute_calibration_config_hash(active_calib_cfg)
+            print(
+                colorize(
+                    f"Warning: Active scan configuration does not match baseline calibration config "
+                    f"(baseline: {calib_hash[:8]}, active: {active_hash[:8]}). "
+                    f"Calibration shingle frequencies may not align with active scan settings.",
+                    COLOR_BOLD + COLOR_YELLOW,
+                    use_color,
                 )
+            )
 
     diff_files = _resolve_cli_diff_files(
         args,
@@ -1914,7 +1957,11 @@ def _main_impl(argv: Optional[Sequence[str]] = None) -> int:
         target_repo_root=opts.target_repo_root,
     )
     has_baseline_filter = bool(args.baseline or tool_cfg.get("baseline"))
-    scan_top_n = None if (has_baseline_filter or args.diff_only) else args.top
+    scan_top_n = (
+        None
+        if (has_baseline_filter or args.diff_only or args.record_baseline)
+        else args.top
+    )
     scan_res = scan_target(
         opts.target,
         repo_root=opts.git_worktree_root,
@@ -2026,7 +2073,8 @@ def _main_impl(argv: Optional[Sequence[str]] = None) -> int:
             opts.target,
             clones,
             excludes=eff_cfg.excludes,
-            include_notebooks=getattr(args, "notebooks", False),
+            include_notebooks=eff_cfg.include_notebooks,
+            audit_tests=eff_cfg.audit_tests,
         )
         if args.summary:
             _write_artifact_file(

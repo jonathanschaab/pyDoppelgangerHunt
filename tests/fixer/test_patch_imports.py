@@ -3821,3 +3821,31 @@ def test_typing_annotation_asymmetry_and_same_file_guarded_typing_import() -> No
         extra_scopes=(sf1, sf2),
     )
     assert "from typing import Union" in imps_f
+
+    # Quoted forward-ref typing annotation behind a one-sided guard still emits unconditional import for unquoted Any
+    src_quoted_any = (
+        "cond = False\n"
+        "if cond:\n"
+        "    from typing import Any\n"
+        "def f(x: \"Any\") -> int:\n"
+        "    return x + 1\n"
+        "def g(x: int) -> int:\n"
+        "    return x + 1\n"
+    )
+    uq1 = {"file": "q.py", "name": "f", "kind": "function", "start": 4, "end": 5, "source_text": src_quoted_any}
+    uq2 = {"file": "q.py", "name": "g", "kind": "function", "start": 6, "end": 7, "source_text": src_quoted_any}
+    sq1, sq2 = inspect_single_unit_scope(uq1), inspect_single_unit_scope(uq2)
+    scq = analyze_unit_variable_scope(uq1, uq2, scope1=sq1, scope2=sq2)
+    hq = synthesize_shared_helper_code(
+        uq1, uq2, source_text1=src_quoted_any, source_text2=src_quoted_any, scope1=sq1, scope2=sq2, scope=scq
+    )
+    imps_q = _collect_host_missing_imports(
+        _FilePatchPlan(Path("q.py"), "q.py", src_quoted_any),
+        hq,
+        scq,
+        source_texts=[(src_quoted_any, "q", False)],
+        host_mod="q",
+        extra_scopes=(sq1, sq2),
+    )
+    assert "(x: Any)" in hq
+    assert "from typing import Any" in imps_q

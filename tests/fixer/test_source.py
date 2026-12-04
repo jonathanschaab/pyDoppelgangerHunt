@@ -1949,3 +1949,63 @@ def test_dedent_form_feeds_pep701_fstrings_body_lines_and_import_newline() -> No
     # _insert_imports_into_module terminates a newline-less docstring header before inserting imports
     inserted = _insert_imports_into_module(['"""Doc"""'], ["from typing import Any"])
     assert "".join(inserted) == '"""Doc"""\nfrom typing import Any\n\n'
+
+
+def test_pep750_multiline_tstrings_and_safe_pragma_tail_attachment() -> None:
+    """Verifies PEP 750 multiline t-string dedent preservation and pragma safety on backslash/multiline-string tails."""
+    # pylint: disable=import-outside-toplevel
+    import sys
+    from pydoppelgangerhunt.fixer.source import dedent_source_text, replace_unit_in_source
+
+    # 1. Trailing backslash continuation does not receive a syntax-breaking inline pragma
+    src_bs = "res = [x * 2  # noqa: E501\n       for x in items] + \\\n      [1]\n"
+    out_bs = replace_unit_in_source(
+        src_bs, {"start": 1, "end": 2, "start_col": 6, "end_col": 22}, "_shared(items)"
+    )
+    compile(out_bs, "<bs.py>", "exec")
+    assert "\\  # noqa: E501" not in out_bs
+
+    # 2. Multiline string opening line does not absorb pragma into literal contents (including newline-less & bare CR)
+    from pydoppelgangerhunt.fixer.source import resolve_unit_replacement
+
+    src_ml = 'res = str([x * 2  # noqa: E501\n           for x in items]) + """hello\nworld"""\n'
+    out_ml = replace_unit_in_source(
+        src_ml, {"start": 1, "end": 2, "start_col": 10, "end_col": 26}, "_shared(items)"
+    )
+    assert '"""hello  # noqa: E501' not in out_ml
+
+    rep_no_nl = resolve_unit_replacement(
+        "x = old()  # noqa: E501\n", {"start": 1, "end": 1}, 'x = """open'
+    )
+    assert "# noqa: E501" not in rep_no_nl.final_rep
+    rep_bare_cr = resolve_unit_replacement(
+        "x = old()  # noqa: E501\r", {"start": 1, "end": 1}, 'x = """open\r'
+    )
+    assert "# noqa: E501" not in rep_bare_cr.final_rep
+    rep_col_open = resolve_unit_replacement(
+        "x = [old()  # noqa: E501\n     for y in z]\n",
+        {"start": 1, "end": 2, "start_col": 4, "end_col": 16},
+        '"""open',
+    )
+    assert "# noqa: E501" not in rep_col_open.final_rep
+
+    # Negative controls: ordinary tail and trailing backslash inside a # comment still preserve boundary pragma
+    src_ok = "res = [x * 2  # noqa: E501\n       for x in items] + [1]\n"
+    out_ok = replace_unit_in_source(
+        src_ok, {"start": 1, "end": 2, "start_col": 6, "end_col": 22}, "_shared(items)"
+    )
+    assert "# noqa: E501" in out_ok
+
+    src_comment_bs = "res = [x * 2  # noqa: E501\n       for x in items] + [1]  # win path C:\\\n"
+    out_comment_bs = replace_unit_in_source(
+        src_comment_bs, {"start": 1, "end": 2, "start_col": 6, "end_col": 22}, "_shared(items)"
+    )
+    assert "# noqa: E501" in out_comment_bs
+    compile(out_comment_bs, "<comment_bs.py>", "exec")
+
+    # 3. Python 3.14 PEP 750 multiline t-string continuation whitespace preserved on dedent
+    if sys.version_info >= (3, 14):
+        tstr_src = '    s = t"""hello\n        {x}\n        world"""\n    return s\n'
+        ded_t = dedent_source_text(tstr_src)
+        assert ded_t.splitlines()[1] == "        {x}"
+        assert ded_t.splitlines()[2] == '        world"""'

@@ -57,6 +57,7 @@ from pydoppelgangerhunt.source_lines import (
     normalize_unit_coordinates,
     parse_unit_coord,
     read_notebook_cell_lines_cached,
+    read_python_source_text,
     resolve_safe_unit_file_path,
     resolve_unit_line_bounds,
     split_source_lines,
@@ -309,8 +310,7 @@ def _load_unit_file_text(
             )
             return "".join(cell_lines) if cell_lines else None
         try:
-            with open(resolved_file, "r", encoding="utf-8", errors="replace") as fh:
-                return fh.read()
+            return read_python_source_text(resolved_file)
         except OSError:
             pass
 
@@ -338,13 +338,28 @@ def _extract_docstring_end_line(tree: ast.AST) -> int:
 _extract_module_docstring_end_line = _extract_docstring_end_line
 
 
-_FSTRING_START_TOK = getattr(tokenize, "FSTRING_START", None)
-_FSTRING_END_TOK = getattr(tokenize, "FSTRING_END", None)
+_INTERP_STR_START_TOKS = tuple(
+    t
+    for t in (
+        getattr(tokenize, "FSTRING_START", None),
+        getattr(tokenize, "TSTRING_START", None),
+    )
+    if t is not None
+)
+_INTERP_STR_END_TOKS = tuple(
+    t
+    for t in (
+        getattr(tokenize, "FSTRING_END", None),
+        getattr(tokenize, "TSTRING_END", None),
+    )
+    if t is not None
+)
 _MULTILINE_STR_TOKEN_TYPES = tuple(
     t
     for t in (
         tokenize.STRING,
         getattr(tokenize, "FSTRING_MIDDLE", None),
+        getattr(tokenize, "TSTRING_MIDDLE", None),
     )
     if t is not None
 )
@@ -353,7 +368,7 @@ _MULTILINE_STR_TOKEN_TYPES = tuple(
 def _find_multiline_string_continuation_lines(
     text: str, _retry_unindented: bool = True
 ) -> Set[int]:
-    """Returns 1-based line numbers that start inside a multiline string or f-string literal."""
+    """Returns 1-based line numbers that start inside a multiline string, f-string, or t-string literal."""
     cont_lines: Set[int] = set()
     if ("\n" not in text and "\r" not in text) or not (
         "'''" in text
@@ -366,11 +381,11 @@ def _find_multiline_string_continuation_lines(
     fstring_start_lines: List[Tuple[int, bool]] = []
     try:
         for tok in tokenize.generate_tokens(io.StringIO(text, newline=None).readline):
-            if _FSTRING_START_TOK is not None and tok.type == _FSTRING_START_TOK:
+            if _INTERP_STR_START_TOKS and tok.type in _INTERP_STR_START_TOKS:
                 fstring_start_lines.append(
                     (tok.start[0], tok.string.endswith(('"""', "'''")))
                 )
-            elif _FSTRING_END_TOK is not None and tok.type == _FSTRING_END_TOK:
+            elif _INTERP_STR_END_TOKS and tok.type in _INTERP_STR_END_TOKS:
                 if fstring_start_lines:
                     start_line, _is_triple = fstring_start_lines.pop()
                     if start_line < tok.end[0]:
@@ -1335,6 +1350,39 @@ def compute_unit_char_offsets(source_text: str, unit: Dict[str, Any]) -> Tuple[i
     return span.start_char, span.end_char
 
 
+def _line_ends_in_comment(full_text: str, line_num: int) -> bool:
+    """Returns True if line_num in full_text terminates in a tokenize.COMMENT token."""
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(full_text, newline=None).readline):
+            if tok.start[0] > line_num:
+                return False
+            if tok.type == tokenize.COMMENT and tok.start[0] == line_num:
+                return True
+    except (tokenize.TokenError, IndentationError):
+        return False
+    return False
+
+
+def _is_safe_pragma_tail_line(
+    target_line: str,
+    *,
+    full_text: Optional[str] = None,
+    next_line_num: Optional[int] = None,
+) -> bool:
+    """Returns True when appending a trailing comment to target_line will not corrupt syntax or literals."""
+    if target_line.rstrip("\r\n").endswith("\\"):
+        if (
+            full_text is None
+            or next_line_num is None
+            or not _line_ends_in_comment(full_text, next_line_num - 1)
+        ):
+            return False
+    if full_text is not None and next_line_num is not None:
+        if next_line_num in _find_multiline_string_continuation_lines(full_text):
+            return False
+    return True
+
+
 def resolve_unit_replacement(
     source_text: str,
     unit: Dict[str, Any],
@@ -1458,9 +1506,20 @@ def resolve_unit_replacement(
         nl = detect_line_ending(suffix_line, final_rep, source_text)
         if not suffix_stripped and (missing_pragmas or final_rep.endswith(("\r", "\n"))):
             # Clean line end: consume line suffix cleanly to prevent duplicate \n
+            rep_lines_col = split_source_lines(final_rep) if final_rep else []
+            can_attach_col = (
+                bool(pragma_suffix)
+                and bool(rep_lines_col)
+                and _is_safe_pragma_tail_line(
+                    rep_lines_col[-1],
+                    full_text=final_rep + ("\n" if final_rep.endswith("\n") else "\n\n"),
+                    next_line_num=len(rep_lines_col) + 1,
+                )
+            )
+            eff_pragma = pragma_suffix if can_attach_col else ""
             consumes_line_suffix = True
             has_nl = suffix_line.endswith(("\r", "\n")) or final_rep.endswith(("\r", "\n"))
-            final_rep = final_rep.rstrip("\r\n") + pragma_suffix + (nl if has_nl else "")
+            final_rep = final_rep.rstrip("\r\n") + eff_pragma + (nl if has_nl else "")
             end_char = (
                 line_char_offsets[end]
                 if end < len(line_char_offsets)
@@ -1471,7 +1530,9 @@ def resolve_unit_replacement(
                 if end < len(line_byte_offsets)
                 else line_byte_offsets[-1]
             )
-        elif missing_pragmas:
+        elif missing_pragmas and _is_safe_pragma_tail_line(
+            suffix_line, full_text=source_text, next_line_num=end + 1
+        ):
             # Non-comment code or existing trailing comments follow on the same line:
             # consume line suffix to end of line, preserving suffix_line content
             # and appending pragma to the line end.
@@ -1507,7 +1568,11 @@ def resolve_unit_replacement(
     if attached_pragmas and final_rep:
         pragma_suffix = "  " + "  ".join(attached_pragmas)
         rep_lines = split_source_lines(final_rep)
-        if rep_lines:
+        if rep_lines and _is_safe_pragma_tail_line(
+            rep_lines[-1],
+            full_text=final_rep + ("\n" if final_rep.endswith("\n") else "\n\n"),
+            next_line_num=len(rep_lines) + 1,
+        ):
             last_rep = rep_lines[-1]
             nl = detect_line_ending(last_rep, source_text)
             has_nl = last_rep.endswith(("\r", "\n"))

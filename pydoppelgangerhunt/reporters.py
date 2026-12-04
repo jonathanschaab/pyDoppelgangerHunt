@@ -566,6 +566,7 @@ def _format_rejected_suggestion(
         synthesis_failure_reason=synthesis_failure_reason,
         kinds_aligned=kinds_aligned,
         u2_allows_placeholder=u2_allows_placeholder,
+        repo_root=repo_root,
     )
     reason_suffix = f" [{', '.join(rejection.reasons)}]" if rejection.reasons else ""
     if rejection.has_safety_hazard:

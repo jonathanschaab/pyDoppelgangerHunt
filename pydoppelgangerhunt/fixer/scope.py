@@ -1513,7 +1513,7 @@ def _compute_unit_inputs_and_receivers(
         if r in rank_receiver_set
         and (
             r in ("self", "this")
-            or (rec_param and r == rec_param and rec_kind == "instance")
+            or (rec_param and r == rec_param and rec_kind in ("instance", None))
             or any(a.startswith(f"{r}.") for a in all_attrs)
         )
     )
@@ -1540,6 +1540,7 @@ def _compute_unit_inputs_and_receivers(
             if r in rank_receiver_set
             and (
                 r in ("self", "cls", "this", "klass")
+                or (rec_param and r == rec_param and rec_kind in ("instance", "class", None))
                 or any(a.startswith(f"{r}.") for a in all_attrs)
             )
         )

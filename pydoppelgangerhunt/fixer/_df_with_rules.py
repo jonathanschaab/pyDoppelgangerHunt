@@ -248,7 +248,7 @@ def _name_matches_non_suppressing_set(
     extra_non_suppressing_ctx_managers: AbstractSet[str],
 ) -> bool:
     """Returns True when fn_id is not a suppressor/rebound factory and belongs to allowed_names or extra symbols."""
-    if fn_id in prov.suppressors or fn_id in prov.suspicious_aliases:
+    if fn_id in prov.suppressors or fn_id in prov.exit_patch_targets:
         return False
     if _matches_extra_non_suppressing_symbol(
         fn_id, (), prov, extra_non_suppressing_ctx_managers
@@ -256,6 +256,8 @@ def _name_matches_non_suppressing_set(
         return not _has_rebound_imported_factory(
             fn_id, prov, include_untargeted=False
         )
+    if fn_id in prov.suspicious_aliases:
+        return False
     if _has_rebound_imported_factory(fn_id, prov):
         return False
     return fn_id in allowed_names

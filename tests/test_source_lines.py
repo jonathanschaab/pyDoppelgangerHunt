@@ -3576,3 +3576,76 @@ def test_load_baseline_aligns_null_hashes_from_structural_fingerprint_before_pur
     remaining, suppressed = filter_clones_by_baseline([c_other, c_old], loaded)
     assert suppressed == 1
     assert [(u1["file"], u2["file"]) for _, u1, u2 in remaining] == [("other_z/z.py", "other_a/a.py")]
+
+
+def test_utf8_bom_and_pep263_encoding_parity_across_readers(tmp_path: Path) -> None:
+    """Verifies UTF-8 BOM and PEP 263 coding cookies decode consistently across parser, source, metrics, SARIF, notebooks, and baselines."""
+    # pylint: disable=import-outside-toplevel
+    import pydoppelgangerhunt as pdh
+
+    bom_expr = tmp_path / "bom_expr.py"
+    bom_expr.write_bytes(b"\xef\xbb\xbfx = (a + b) * (c + d) - (e + f)\n")
+    eu = pdh.harvest_file_units(
+        bom_expr, tmp_path, complex_expressions=True, min_expr_complexity=3, min_tokens=5
+    )[0]
+    reg = pdh.format_sarif_report([(1.0, eu, eu)], str(tmp_path), 0.9, repo_root=str(tmp_path))[
+        "runs"
+    ][0]["results"][0]["locations"][0]["physicalLocation"]["region"]
+    assert (reg["startColumn"], reg["endColumn"]) == (5, 32)
+
+    bom_comment = tmp_path / "bom_comment.py"
+    bom_comment.write_bytes(b"\xef\xbb\xbf# header comment\n")
+    assert pdh.compute_repository_dry_stats(bom_comment, [])["sloc"] == 0
+
+    nb = tmp_path / "bom.ipynb"
+    nb_payload = json.dumps(
+        {
+            "cells": [
+                {
+                    "cell_type": "code",
+                    "source": [
+                        "def f(x):\n",
+                        "    a = x + 1\n",
+                        "    b = a * 2\n",
+                        "    return b\n",
+                    ],
+                }
+            ],
+            "nbformat": 4,
+        }
+    ).encode("utf-8")
+    nb.write_bytes(b"\xef\xbb\xbf" + nb_payload)
+    assert len(pdh.harvest_notebook_units(str(nb), str(tmp_path), min_lines=4, min_tokens=10)) >= 1
+
+    bl = tmp_path / "bl.json"
+    bl_payload = json.dumps(
+        {
+            "version": "1.5.0",
+            "fingerprints": [
+                {
+                    "file_a": "a.py",
+                    "file_b": "b.py",
+                    "name_a": "f",
+                    "name_b": "g",
+                    "fingerprint": "a.py:f <===> b.py:g",
+                }
+            ],
+        }
+    ).encode("utf-8")
+    bl.write_bytes(b"\xef\xbb\xbf" + bl_payload)
+    assert len(pdh.load_baseline(str(bl)).records) == 1
+
+    lat = tmp_path / "lat1.py"
+    lat.write_bytes(
+        '# -*- coding: latin-1 -*-\ndef f(x):\n    s = "caf\xe9"\n    a = x + 1\n    return s, a\n'.encode(
+            "latin-1"
+        )
+    )
+    u_lat = pdh.harvest_file_units(lat, tmp_path, min_lines=4, min_tokens=10)[0]
+    extracted = "".join(pdh.extract_unit_source_code(u_lat, repo_root=str(tmp_path)))
+    assert "caf\xe9" in extracted and "\ufffd" not in extracted
+
+    undef_enc = tmp_path / "undef_enc.py"
+    undef_enc.write_bytes(b"# -*- coding: undefined -*-\nx = 1\n")
+    assert "x = 1" in pdh.source_lines.read_python_source_text(undef_enc)
+    assert pdh.compute_repository_dry_stats(undef_enc, [])["sloc"] == 1

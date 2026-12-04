@@ -437,7 +437,11 @@ def _extract_single_node_local_names(
     return names - global_names
 
 
-def _extract_strict_fn_local_names(scope_node: ast.AST) -> Set[str]:
+def _extract_strict_fn_local_names(
+    scope_node: ast.AST,
+    *,
+    include_type_params: bool = True,
+) -> Set[str]:
     """Extracts strict function-local bindings excluding globals, nonlocals, and self-name."""
     return _extract_single_node_local_names(
         scope_node,
@@ -446,6 +450,7 @@ def _extract_strict_fn_local_names(scope_node: ast.AST) -> Set[str]:
         include_self_name=False,
         include_bare_annotations=True,
         ignore_stdlib_builtin_imports=False,
+        include_type_params=include_type_params,
     )
 
 

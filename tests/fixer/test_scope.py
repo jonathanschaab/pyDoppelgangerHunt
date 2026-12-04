@@ -2979,3 +2979,129 @@ def test_future_annotations_and_class_comprehension_outer_iter_walrus(tmp_path: 
         {"file": "c2.py", "kind": "subroutine", "start": 4, "end": 6, "source_text": cls_comp_no_walrus}
     )
     assert "conditional_live_in" not in sc_no_walrus["closure_hazard_reasons"]
+
+
+def test_custom_receiver_access_mangled_annotations_and_pep695_lexical_declarations() -> None:
+    """Verifies custom non-attribute receivers, mangled annotations/type_params, and PEP 695 global vs nonlocal rules."""
+    # pylint: disable=import-outside-toplevel,protected-access
+    import sys
+    from pydoppelgangerhunt.fixer._df_span_index import _walk_invalid_lexical_scope_declarations
+    from pydoppelgangerhunt.fixer.binding import _populate_unit_receiver_metadata
+    from pydoppelgangerhunt.fixer.synthesis import synthesize_shared_helper_code
+
+    # 1. Custom receiver loaded without attribute access stays in has_receiver_access and helper signature
+    src_rec = (
+        "me = 'GLOBAL'\n"
+        "class A:\n"
+        "    def f(me, x):\n"
+        "        return repr(me) + str(x)\n"
+        "class B:\n"
+        "    def g(obj, x):\n"
+        "        return repr(obj) + str(x)\n"
+    )
+    u1 = {"file": "m.py", "name": "A.f", "kind": "method", "start": 3, "end": 4, "source_text": src_rec}
+    u2 = {"file": "m.py", "name": "B.g", "kind": "method", "start": 6, "end": 7, "source_text": src_rec}
+    u1_pop = dict(u1)
+    _populate_unit_receiver_metadata(u1_pop, source_text=src_rec)
+    sc1 = inspect_single_unit_scope(u1_pop)
+    assert sc1["has_receiver_access"] is True
+    helper = synthesize_shared_helper_code(u1, u2)
+    assert "def _shared_f_g(me:" in helper
+
+    # 2. Class-private mangled identifiers in runtime annotations and PEP 695 bounds set has_mangled_names
+    src_mangled = (
+        "class C:\n"
+        "    pass\n"
+        "class Foo:\n"
+        "    def a(self, x: C.__T):\n"
+        "        y = x\n"
+        "        return y\n"
+    )
+    sc_m = inspect_single_unit_scope(
+        {"file": "m.py", "name": "Foo.a", "kind": "method", "start": 4, "end": 6, "source_text": src_mangled}
+    )
+    assert sc_m["has_mangled_names"] is True
+
+    # Negative control: non-mangled annotation does not trigger has_mangled_names
+    src_clean = (
+        "class Foo:\n"
+        "    def a(self, x: int):\n"
+        "        y = x\n"
+        "        return y\n"
+    )
+    sc_clean = inspect_single_unit_scope(
+        {"file": "m.py", "name": "Foo.a", "kind": "method", "start": 2, "end": 4, "source_text": src_clean}
+    )
+    assert sc_clean["has_mangled_names"] is False
+
+    # 3. PEP 695: global T in def f[T] is valid; nonlocal T targeting type params is invalid across nested scopes
+    if sys.version_info >= (3, 12):
+        from pydoppelgangerhunt.fixer._df_span_index import (
+            _has_invalid_lexical_scope_declarations,
+        )
+
+        src_tp_mangled = (
+            "from __future__ import annotations\n"
+            "class C:\n"
+            "    pass\n"
+            "class Foo:\n"
+            "    def a[T: C.__B](self, x: T) -> T:\n"
+            "        y = x\n"
+            "        return y\n"
+        )
+        sc_tpm = inspect_single_unit_scope(
+            {"file": "m.py", "name": "Foo.a", "kind": "method", "start": 5, "end": 7, "source_text": src_tp_mangled}
+        )
+        assert sc_tpm["has_mangled_names"] is True
+
+        src_valid = (
+            "T = 0\n"
+            "def f[T](a):\n"
+            "    global T\n"
+            "    T = a\n"
+            "    x = a + 1\n"
+            "    y = x * 2\n"
+            "    return y\n"
+        )
+        sc_valid = inspect_single_unit_scope(
+            {"file": "a.py", "start": 5, "end": 6, "kind": "compound_block", "file_source": src_valid}
+        )
+        assert "invalid_lexical_declaration" not in sc_valid["closure_hazard_reasons"]
+
+        src_invalid = "def outer():\n    T = 1\n    class C[T]:\n        nonlocal T\n        T = 2\n"
+        assert _walk_invalid_lexical_scope_declarations(
+            [(ast.parse(src_invalid), frozenset(), frozenset(), True)]
+        ) is True
+
+        src_nested_inv = (
+            "def outer():\n"
+            "    T = 1\n"
+            "    def f[T](a):\n"
+            "        def inner():\n"
+            "            nonlocal T\n"
+            "            T = 2\n"
+        )
+        mod_inv = ast.parse(src_nested_inv)
+        outer_fn = mod_inv.body[0]
+        assert isinstance(outer_fn, ast.FunctionDef)
+        f_fn = outer_fn.body[1]
+        assert isinstance(f_fn, ast.FunctionDef)
+        inner_fn = f_fn.body[0]
+        assert isinstance(inner_fn, ast.FunctionDef)
+        assert _walk_invalid_lexical_scope_declarations(
+            [(mod_inv, frozenset(), frozenset(), True)]
+        ) is True
+        assert _has_invalid_lexical_scope_declarations(
+            inner_fn.body,
+            enclosing_chain=[(1, 6, outer_fn), (3, 6, f_fn), (4, 6, inner_fn)],
+            mod_tree=None,
+        ) is True
+
+        # Negative controls: real parameter or local binding shadows type param T and allows nonlocal T
+        for src_shadow in (
+            "def outer():\n    T = 1\n    def f[T](T):\n        def inner():\n            nonlocal T\n            T = 2\n",
+            "def outer():\n    T = 1\n    def f[T](a):\n        T = 9\n        def inner():\n            nonlocal T\n            T = 2\n",
+        ):
+            assert _walk_invalid_lexical_scope_declarations(
+                [(ast.parse(src_shadow), frozenset(), frozenset(), True)]
+            ) is False

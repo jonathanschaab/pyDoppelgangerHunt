@@ -4105,3 +4105,111 @@ def test_toml_fallback_multiline_and_cli_config_and_output_hardening(
     found_names = {p.name for p in found}
     assert "t.py" in found_names
     assert "m.py" not in found_names
+
+
+def test_cli_baseline_guardrails_config_format_sort_audit_tests_and_diff_calibration(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verifies --diff-only baseline incompatibility, --top record preservation, config format/sort_by, audit_tests SLOC, and diff calibration warning."""
+    # pylint: disable=import-outside-toplevel
+    import json
+    import subprocess
+    import pydoppelgangerhunt as pdh
+    from pydoppelgangerhunt import cli, metrics
+
+    # 1. --diff-only rejects --prune-baseline / --record-baseline; --top does not truncate --record-baseline
+    repo = tmp_path / "git_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@t.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+    fn_tpl = "def fn_{n}(x, y):\n    a = x + y\n    b = a * 2\n    c = b - 3\n    return c\n"
+    for name in ("a", "b", "c"):
+        (repo / f"mod_{name}.py").write_text(fn_tpl.format(n=name), encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    bl = repo / "baseline.json"
+    with pytest.raises(SystemExit) as exc_rec:
+        cli.main([str(repo), "--diff-only", "--record-baseline", str(bl)])
+    assert exc_rec.value.code == 2
+    assert not bl.exists()
+
+    assert cli.main([str(repo), "--min-lines", "4", "--min-tokens", "10", "--top", "1", "--record-baseline", str(bl)]) == 0
+    assert json.loads(bl.read_text(encoding="utf-8"))["clone_count"] == 3
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit) as exc_prune:
+        cli.main([str(repo), "--diff-only", "--baseline", str(bl), "--prune-baseline"])
+    assert exc_prune.value.code == 2
+    assert json.loads(bl.read_text(encoding="utf-8"))["clone_count"] == 3
+
+    # 2. --diff-only --baseline emits no spurious calibration mismatch warning on default baseline
+    capsys.readouterr()
+    assert cli.main([str(repo), "--min-lines", "4", "--min-tokens", "10", "--diff-only", "--baseline", str(bl)]) == 0
+    diff_out = capsys.readouterr().out
+    assert "Warning: Active scan configuration does not match baseline calibration config" not in diff_out
+
+    # Negative control: genuine --min-lines mismatch still warns
+    assert cli.main([str(repo), "--min-lines", "12", "--min-tokens", "10", "--diff-only", "--baseline", str(bl)]) == 0
+    mismatch_out = capsys.readouterr().out
+    assert "Warning: Active scan configuration does not match baseline calibration config" in mismatch_out
+
+    # 3. pyproject.toml format & sort_by honored by CLI, invalid values exit 2, and missing Namespace attrs default cleanly
+    cfg_repo = tmp_path / "cfg_repo"
+    cfg_repo.mkdir()
+    (cfg_repo / "dup.py").write_text(
+        fn_tpl.format(n="one") + "\n" + fn_tpl.format(n="two"),
+        encoding="utf-8",
+    )
+    (cfg_repo / "pyproject.toml").write_text(
+        '[tool.pydoppelgangerhunt]\nformat = "text"\nsort_by = "priority"\n',
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert cli.main([str(cfg_repo), "--min-lines", "4", "--min-tokens", "10", "--no-color"]) == 1
+    prio_out = capsys.readouterr().out
+    assert "[Priority " in prio_out
+
+    (cfg_repo / "pyproject.toml").write_text(
+        '[tool.pydoppelgangerhunt]\nformat = "json"\n',
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert cli.main([str(cfg_repo), "--min-lines", "4", "--min-tokens", "10"]) == 1
+    parsed_json = json.loads(capsys.readouterr().out)
+    assert parsed_json["tool"] == "pyDoppelgangerHunt"
+
+    for bad_toml in ('format = "yaml"\n', 'sort_by = "bogus"\n'):
+        (cfg_repo / "pyproject.toml").write_text(
+            f"[tool.pydoppelgangerhunt]\n{bad_toml}",
+            encoding="utf-8",
+        )
+        with pytest.raises(SystemExit) as exc_cfg:
+            cli.main([str(cfg_repo)])
+        assert exc_cfg.value.code == 2
+
+    import argparse
+    mock_ns = argparse.Namespace(linkage=None)
+    assert (
+        cli._resolve_cli_choice_options(  # pylint: disable=protected-access
+            cli.build_arg_parser(), mock_ns, {"format": "json", "sort_by": "priority"}
+        )
+        == "single"
+    )
+    assert (getattr(mock_ns, "format"), getattr(mock_ns, "sort_by")) == ("json", "priority")
+
+    # 4. compute_repository_dry_stats honors audit_tests=True (negative control: False omits tests/)
+    tests_repo = tmp_path / "tests_only"
+    (tests_repo / "tests").mkdir(parents=True)
+    (tests_repo / "tests" / "test_dup.py").write_text(
+        "def test_one():\n    a = 1 + 2\n    b = a * 3\n    c = b - 4\n    assert c == 5\n\n"
+        "def test_two():\n    a = 1 + 2\n    b = a * 3\n    c = b - 4\n    assert c == 5\n",
+        encoding="utf-8",
+    )
+    clones = pdh.scan_target(tests_repo, min_lines=4, min_tokens=10, threshold=0.90, audit_tests=True)
+    assert len(clones) == 1
+    stats_inc = metrics.compute_repository_dry_stats(tests_repo, clones, audit_tests=True)
+    stats_exc = metrics.compute_repository_dry_stats(tests_repo, clones, audit_tests=False)
+    assert stats_inc["sloc"] == 10 and stats_inc["duplication_pct"] == 100.0
+    assert stats_exc["sloc"] == 0

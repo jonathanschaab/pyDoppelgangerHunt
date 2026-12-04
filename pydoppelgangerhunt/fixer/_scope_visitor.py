@@ -414,8 +414,30 @@ class _ScopeVisitor(ast.NodeVisitor):
             if self.is_closure:
                 for hdr_expr in header_exprs:
                     self.visit(hdr_expr)
-            elif header_exprs and not self.has_mangled_names and self.class_depth == 0:
-                for hdr_expr in header_exprs:
+            mangled_scan_exprs: List[ast.expr] = (
+                [] if self.is_closure else list(header_exprs)
+            )
+            for tp in getattr(node, "type_params", ()):
+                bound = getattr(tp, "bound", None)
+                if isinstance(bound, ast.expr):
+                    mangled_scan_exprs.append(bound)
+                default_val = getattr(tp, "default_value", None)
+                if isinstance(default_val, ast.expr):
+                    mangled_scan_exprs.append(default_val)
+            if not self.future_annotations:
+                for arg in (
+                    list(getattr(node.args, "posonlyargs", ()))
+                    + list(node.args.args)
+                    + list(node.args.kwonlyargs)
+                    + ([node.args.vararg] if node.args.vararg else [])
+                    + ([node.args.kwarg] if node.args.kwarg else [])
+                ):
+                    if arg.annotation is not None:
+                        mangled_scan_exprs.append(arg.annotation)
+                if node.returns is not None:
+                    mangled_scan_exprs.append(node.returns)
+            if mangled_scan_exprs and not self.has_mangled_names and self.class_depth == 0:
+                for hdr_expr in mangled_scan_exprs:
                     for sub in ast.walk(hdr_expr):
                         if isinstance(sub, ast.Name):
                             self._check_mangled_ident(sub.id)

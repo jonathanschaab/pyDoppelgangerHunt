@@ -236,19 +236,16 @@ def _is_same_file_path(
             return False
         if p1_full.is_file() and p2_full.is_file():
             return p1_full.resolve() == p2_full.resolve()
-        c1 = canonical_path_key(
-            _collapse_absolute_lexical_posix(
-                os.path.normpath(str(p1_full)).replace("\\", "/")
-            ),
-            strip_anchor=False,
-        )
-        c2 = canonical_path_key(
-            _collapse_absolute_lexical_posix(
-                os.path.normpath(str(p2_full)).replace("\\", "/")
-            ),
-            strip_anchor=False,
-        )
-        return c1 == c2
+        def _lexical_key(p_obj: Path) -> str:
+            raw_p = str(p_obj).replace("\\", "/")
+            collapsed = (
+                _collapse_absolute_lexical_posix(raw_p)
+                if _is_absolute_lexical_posix(raw_p)
+                else os.path.normpath(str(p_obj)).replace("\\", "/")
+            )
+            return canonical_path_key(collapsed, strip_anchor=False)
+
+        return _lexical_key(p1_full) == _lexical_key(p2_full)
     except (OSError, RuntimeError, ValueError):
         return False
 
@@ -463,14 +460,21 @@ def _populate_unit_receiver_metadata(
     """Populates receiver_kind, enclosing_class, and is_static on a unit from AST if absent."""
     unit_kind = resolve_unit_kind(unit)
     is_expr_unit = unit_kind in ("comprehension", "complex_expr")
+    has_blank_rk = False
     if unit.get("receiver_kind") is not None:
         norm_existing_rk = _normalize_receiver_kind(unit.get("receiver_kind"))
         if norm_existing_rk is not None:
             unit["receiver_kind"] = norm_existing_rk
             if norm_existing_rk == "static":
                 unit["is_static"] = True
+        else:
+            has_blank_rk = True
     if (
-        ("receiver_kind" in unit and (unit.get("receiver_kind") is not None or not is_expr_unit))
+        (
+            "receiver_kind" in unit
+            and not has_blank_rk
+            and (unit.get("receiver_kind") is not None or not is_expr_unit)
+        )
         and unit.get("enclosing_class") is not None
         and unit.get("enclosing_class_start") is not None
         and ("receiver_param" in unit and (unit.get("receiver_param") is not None or not is_expr_unit))
@@ -526,7 +530,11 @@ def _populate_unit_receiver_metadata(
         ):
             is_lambda_closure = True
     is_method = False if is_lambda_closure else _is_method_of_class(fn_meta, cls_meta)
-    if "receiver_kind" not in unit or (is_expr_unit and unit.get("receiver_kind") is None):
+    if (
+        "receiver_kind" not in unit
+        or has_blank_rk
+        or (is_expr_unit and unit.get("receiver_kind") is None)
+    ):
         if is_method:
             rec_k = _get_enclosing_receiver_kind(fn_meta)
             unit["receiver_kind"] = rec_k

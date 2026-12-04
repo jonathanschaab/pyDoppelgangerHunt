@@ -5974,3 +5974,119 @@ def test_instance_call_disambiguation_suffix_deletion_type_params_and_transient_
         _EMPTY_SUPPRESS_PROVENANCE, None, (), nested_def_body, _scan_cross_scope=True
     )
     assert "cm" in clause_with_scan.prov.cross_scope_mutated
+
+
+def test_rebound_factory_branch_merge_loop_closure_yield_from_and_suspicious_stem_allowlist() -> None:
+    """Verifies rebound stdlib factories across branches, loop-enclosed closures, PEP 380 yield from, and allowlisted suspicious stems."""
+    # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer import clear_dataflow_cache, inspect_single_unit_scope
+
+    # 1. Rebound stdlib factory fails closed across branch merges in both strict and pedantic modes
+    src_rebound = (
+        "import contextlib\n"
+        "def patcher():\n"
+        "    contextlib.nullcontext = contextlib.suppress\n"
+        "def run(cond, compute):\n"
+        "    if cond:\n"
+        "        from contextlib import nullcontext as cm\n"
+        "    else:\n"
+        "        from threading import Lock as cm\n"
+        "    with cm(ValueError):\n"
+        "        v = compute()\n"
+        "    cb = lambda: v\n"
+        "    out = cb()\n"
+        "    return out\n"
+    )
+    for mode in ("strict", "pedantic"):
+        clear_dataflow_cache()
+        sc = inspect_single_unit_scope(
+            {"file": "m.py", "kind": "subroutine", "start": 11, "end": 12, "source_text": src_rebound},
+            closure_strictness=mode,
+        )
+        assert sc["is_control_flow_safe"] is False
+
+    # 2. Loop-enclosed deferred callable preserves back-edge suppressor provenance in strict and pedantic
+    src_loop = (
+        "from contextlib import nullcontext, suppress\n"
+        "def outer():\n"
+        "    fns = []\n"
+        "    for i in range(2):\n"
+        "        if i == 1:\n"
+        "            cm = suppress\n"
+        "            break\n"
+        "        cm = nullcontext\n"
+        "        def inner(compute):\n"
+        "            with cm(ValueError):\n"
+        "                v = compute()\n"
+        "            cb = lambda: v\n"
+        "            out = cb()\n"
+        "            return out\n"
+        "        fns.append(inner)\n"
+        "    return fns[0]\n"
+    )
+    for mode in ("strict", "pedantic"):
+        clear_dataflow_cache()
+        sc = inspect_single_unit_scope(
+            {"file": "m.py", "kind": "subroutine", "start": 12, "end": 13, "source_text": src_loop},
+            closure_strictness=mode,
+        )
+        assert sc["is_control_flow_safe"] is False
+
+    # 3. PEP 380 @contextmanager yield-from delegation stays unsafe in strict and allowlisted pedantic
+    src_yf = (
+        "from contextlib import contextmanager\n"
+        "def helper():\n"
+        "    try:\n"
+        "        yield\n"
+        "    except ValueError:\n"
+        "        pass\n"
+        "@contextmanager\n"
+        "def wrapper():\n"
+        "    yield from helper()\n"
+        "def run(compute):\n"
+        "    with wrapper():\n"
+        "        v = compute()\n"
+        "    cb = lambda: v\n"
+        "    out = cb()\n"
+        "    return out\n"
+    )
+    clear_dataflow_cache()
+    sc_yf_s = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "subroutine", "start": 13, "end": 14, "source_text": src_yf},
+        closure_strictness="strict",
+    )
+    sc_yf_p = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "subroutine", "start": 13, "end": 14, "source_text": src_yf},
+        closure_strictness="pedantic",
+        non_suppressing_ctx_managers=["wrapper"],
+    )
+    assert sc_yf_s["is_control_flow_safe"] is False
+    assert sc_yf_p["is_control_flow_safe"] is False
+
+    # 4. Explicit non_suppressing_ctx_managers accepts from-imported symbols containing suspicious stems,
+    #    while negative control rejects rebound pkg.SafeTx
+    src_allow = (
+        "from pkg import SafeTx\n"
+        "def run(compute):\n"
+        "    with SafeTx():\n"
+        "        v = compute()\n"
+        "    cb = lambda: v\n"
+        "    out = cb()\n"
+        "    return out\n"
+    )
+    clear_dataflow_cache()
+    sc_allow = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "subroutine", "start": 5, "end": 6, "source_text": src_allow},
+        closure_strictness="pedantic",
+        non_suppressing_ctx_managers=["pkg.SafeTx"],
+    )
+    assert sc_allow["is_control_flow_safe"] is True
+
+    src_allow_rebound = "import pkg\npkg.SafeTx = object\n" + src_allow
+    clear_dataflow_cache()
+    sc_allow_rebound = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "subroutine", "start": 7, "end": 8, "source_text": src_allow_rebound},
+        closure_strictness="pedantic",
+        non_suppressing_ctx_managers=["pkg.SafeTx"],
+    )
+    assert sc_allow_rebound["is_control_flow_safe"] is False

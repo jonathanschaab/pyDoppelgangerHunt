@@ -486,6 +486,16 @@ class _SuppressProvenance:
             is_non_suppressor = False
             is_non_suppressor_instance = False
             is_pure_non_mutating_instance = False
+        if (
+            not is_suppressor
+            and imported_qualname is not None
+            and (is_non_suppressor or is_non_suppressor_instance)
+            and _is_rebound_qualname(imported_qualname, self)
+        ):
+            is_suspicious_alias = True
+            is_non_suppressor = False
+            is_non_suppressor_instance = False
+            is_pure_non_mutating_instance = False
         is_shadowable_builtin = name in _SHADOWABLE_BUILTIN_CTX_NAMES
         has_pos_binding = bool(
             allow_positive
@@ -1034,6 +1044,30 @@ def _has_rebound_parent_package(
     return False
 
 
+def _is_rebound_qualname(
+    qual: str,
+    prov: _SuppressProvenance,
+    *,
+    include_untargeted: bool = True,
+) -> bool:
+    """Returns True when a dotted qualname or any parent package attribute was rebound."""
+    if "." not in qual:
+        return False
+    imp_mod, imp_attr = qual.rsplit(".", 1)
+    eff_untargeted = include_untargeted and qual not in (
+        "builtins.open",
+        "__builtins__.open",
+    )
+    mod_targets = (
+        {qual} if not imp_mod.strip(".") else prov.module_aliases_for(imp_mod)
+    )
+    return prov.is_factory_rebound(
+        mod_targets,
+        imp_attr,
+        include_untargeted=eff_untargeted,
+    ) or _has_rebound_parent_package(imp_mod, prov)
+
+
 def _has_rebound_imported_factory(
     ident: str,
     prov: _SuppressProvenance,
@@ -1041,20 +1075,8 @@ def _has_rebound_imported_factory(
     include_untargeted: bool = True,
 ) -> bool:
     """Returns True when ident aliases an imported symbol whose factory attribute was rebound."""
-    for alias, qual in prov.imported_symbols:
-        if alias == ident and "." in qual:
-            imp_mod, imp_attr = qual.rsplit(".", 1)
-            eff_untargeted = include_untargeted and qual not in (
-                "builtins.open",
-                "__builtins__.open",
-            )
-            mod_targets = (
-                {qual} if not imp_mod.strip(".") else prov.module_aliases_for(imp_mod)
-            )
-            if prov.is_factory_rebound(
-                mod_targets,
-                imp_attr,
-                include_untargeted=eff_untargeted,
-            ) or _has_rebound_parent_package(imp_mod, prov):
-                return True
-    return False
+    return any(
+        alias == ident
+        and _is_rebound_qualname(qual, prov, include_untargeted=include_untargeted)
+        for alias, qual in prov.imported_symbols
+    )

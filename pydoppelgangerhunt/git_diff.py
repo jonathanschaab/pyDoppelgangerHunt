@@ -365,7 +365,7 @@ def _load_notebook_raw_text_for_mapping(
     for cand in candidates:
         try:
             if cand.is_file():
-                return cand.read_text(encoding="utf-8", errors="replace")
+                return cand.read_text(encoding="utf-8-sig", errors="replace")
         except (OSError, ValueError):
             continue
     return None

@@ -13,6 +13,7 @@ from pydoppelgangerhunt.source_lines import (
     coerce_unit_file_str,
     extract_notebook_code_cell_text,
     parse_notebook_cell_anchor,
+    read_python_source_text,
     resolve_unit_line_bounds,
     split_source_lines,
     unit_file_str,
@@ -24,6 +25,7 @@ def compute_repository_dry_stats(
     clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
     excludes: Optional[List[str]] = None,
     include_notebooks: bool = False,
+    audit_tests: bool = False,
 ) -> Dict[str, Any]:
     """Calculates repository-wide DRY metrics: SLOC, DLOC, Duplication %, and DRY Grade."""
     total_sloc = 0
@@ -39,14 +41,17 @@ def compute_repository_dry_stats(
         base_dir = target_path.parent
     raw_base_dir = target_raw if target_raw.is_dir() else target_raw.parent
     file_list = find_python_files(
-        target_raw, excludes=excludes, include_notebooks=include_notebooks
+        target_raw,
+        excludes=excludes,
+        include_notebooks=include_notebooks,
+        audit_tests=audit_tests,
     )
 
     for p in file_list:
         try:
             if p.suffix.lower() == ".ipynb":
                 try:
-                    nb_data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                    nb_data = json.loads(p.read_text(encoding="utf-8-sig", errors="replace"))
                     count = 0
                     cells = nb_data.get("cells", []) if isinstance(nb_data, dict) else None
                     if isinstance(cells, list):
@@ -68,8 +73,11 @@ def compute_repository_dry_stats(
                 ):
                     count = 0
             else:
-                with open(p, "r", encoding="utf-8", errors="replace") as fh:
-                    count = sum(1 for line in fh if line.strip() and not line.strip().startswith("#"))
+                count = sum(
+                    1
+                    for line in split_source_lines(read_python_source_text(p))
+                    if line.strip() and not line.strip().startswith("#")
+                )
             total_sloc += count
             try:
                 rel = p.resolve().relative_to(base_dir)

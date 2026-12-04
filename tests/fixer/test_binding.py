@@ -1561,3 +1561,55 @@ def test_lambda_closure_metadata_virtual_same_file_and_single_line_async_scope()
     )
     assert has_y2 is False
     assert has_a2 is False
+
+
+def test_blank_receiver_kind_backfill_and_posix_absolute_lexical_collapse() -> None:
+    """Verifies blank receiver_kind backfills from AST (keeping explicit None opt-out) and POSIX collapses drive/UNC roots safely."""
+    # pylint: disable=import-outside-toplevel,protected-access
+    import os
+    from pathlib import PurePosixPath
+    import posixpath
+    from unittest import mock
+    from pydoppelgangerhunt import canonical_path, config
+    from pydoppelgangerhunt.fixer import binding
+    from pydoppelgangerhunt.fixer.synthesis import synthesize_shared_helper_code
+
+    src = (
+        "class Calc:\n"
+        "    @classmethod\n"
+        "    def f1(cls, x):\n"
+        "        y = x + 1\n"
+        "        return cls.scale * y\n"
+        "    @classmethod\n"
+        "    def f2(cls, x):\n"
+        "        y = x + 1\n"
+        "        return cls.scale * y\n"
+    )
+    u1 = {"file": "calc.py", "name": "Calc.f1", "kind": "method", "start": 2, "end": 5, "receiver_kind": "", "source_text": src}
+    u2 = {"file": "calc.py", "name": "Calc.f2", "kind": "method", "start": 6, "end": 9, "receiver_kind": "", "source_text": src}
+    u1_pop = dict(u1)
+    binding._populate_unit_receiver_metadata(u1_pop, source_text=src)
+    assert u1_pop["receiver_kind"] == "class" and u1_pop["receiver_param"] == "cls"
+    helper = synthesize_shared_helper_code(dict(u1), dict(u2), source_text1=src, source_text2=src, method_binding="method")
+    assert "@classmethod" in helper
+
+    # Negative control: explicit receiver_kind=None opts out for non-expression methods
+    u_none = {"file": "calc.py", "name": "Calc.f1", "kind": "method", "start": 2, "end": 5, "receiver_kind": None, "source_text": src}
+    binding._populate_unit_receiver_metadata(u_none, source_text=src)
+    assert u_none["receiver_kind"] is None and u_none["receiver_param"] is None
+
+    # POSIX path collapse preserves Windows drive letters and UNC shares under '..'
+    class _FakePosixPath(PurePosixPath):
+        def is_file(self) -> bool:
+            return False
+
+        def is_symlink(self) -> bool:
+            return False
+
+    with mock.patch.object(binding, "Path", _FakePosixPath), \
+         mock.patch.object(os.path, "normpath", posixpath.normpath), \
+         mock.patch.object(canonical_path, "is_case_fold_platform", return_value=False), \
+         mock.patch.object(config, "is_case_fold_platform", return_value=False):
+        assert binding._is_same_file_path("C:/../b.py", "C:/b.py", repo_root="/repo") is True
+        assert binding._is_same_file_path("C:/../b.py", "D:/../b.py", repo_root="/repo") is False
+        assert binding._is_same_file_path("//server/share/../b.py", "//server/share/b.py", repo_root="/repo") is True

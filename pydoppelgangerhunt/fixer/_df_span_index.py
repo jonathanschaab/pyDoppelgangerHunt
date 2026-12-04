@@ -1081,18 +1081,20 @@ def _walk_invalid_lexical_scope_declarations(
                 curr, d_nl | d_g
             ):
                 return True
+            tp_names = _extract_node_type_param_names(curr)
+            if tp_names & d_nl:
+                return True
             if isinstance(curr, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                params = _extract_arg_names(
-                    curr.args
-                ) | _extract_node_type_param_names(curr)
-                if params & (d_nl | d_g):
+                if _extract_arg_names(curr.args) & (d_nl | d_g):
                     return True
-                own_locals = frozenset(_extract_strict_fn_local_names(curr))
-                next_bound = (cur_bound - d_g) | own_locals
-                next_blocked = (cur_blocked - own_locals) | d_g
+                own_locals = frozenset(
+                    _extract_strict_fn_local_names(curr, include_type_params=False)
+                )
+                next_bound = (cur_bound - d_g - tp_names) | own_locals
+                next_blocked = ((cur_blocked | tp_names) - own_locals) | d_g
             else:
-                next_bound = cur_bound
-                next_blocked = cur_blocked
+                next_bound = cur_bound - tp_names
+                next_blocked = cur_blocked | tp_names
             for ch in curr.body:
                 stack.append((ch, next_bound, next_blocked, cur_rooted))
             continue
@@ -1190,19 +1192,21 @@ def _has_invalid_lexical_scope_declarations(
         d_g = _extract_direct_nonlocals(enc_fn, is_global=True)
         if d_nl & d_g:
             return True
+        tp_names = _extract_node_type_param_names(enc_fn)
+        if tp_names & d_nl:
+            return True
         if isinstance(enc_fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            params = _extract_arg_names(
-                enc_fn.args
-            ) | _extract_node_type_param_names(enc_fn)
-            if params & (d_nl | d_g):
+            if _extract_arg_names(enc_fn.args) & (d_nl | d_g):
                 return True
         if d_nl & blocked_globals:
             return True
         if is_module_rooted and (d_nl - bound_in_fns):
             return True
-        own_locals = frozenset(_extract_strict_fn_local_names(enc_fn))
-        bound_in_fns = (bound_in_fns - d_g) | own_locals
-        blocked_globals = (blocked_globals - own_locals) | d_g
+        own_locals = frozenset(
+            _extract_strict_fn_local_names(enc_fn, include_type_params=False)
+        )
+        bound_in_fns = (bound_in_fns - d_g - tp_names) | own_locals
+        blocked_globals = ((blocked_globals | tp_names) - own_locals) | d_g
 
     unit_mod = ast.Module(
         body=[s for s in candidate_stmts if isinstance(s, ast.stmt)],
