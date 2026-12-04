@@ -2662,3 +2662,79 @@ def test_calibration_mismatch_bool_df_same_file_overlap_and_exemption_prefix(
         threshold=0.5,
     )
     assert len(kept_dir_mismatch) == 1
+
+
+def test_merge_clears_stale_coordinate_aliases_and_subclone_column_bounds() -> None:
+    """Verifies merge_adjacent_clones clears stale coord aliases and suppress_subclones preserves wider/unbounded cols."""
+    # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer.source import is_valid_unit_coordinates, validate_unit_schema
+    from pydoppelgangerhunt.matcher import merge_adjacent_clones, suppress_subclones
+
+    u1a = {
+        "file": "a.py",
+        "name": "f:w1",
+        "start": 10,
+        "end": 12,
+        "lineno": 10,
+        "end_lineno": 12,
+        "col_offset": 4,
+        "end_col_offset": 20,
+        "shingles": {("a",)},
+        "token_count": 5,
+    }
+    u1b = {
+        "file": "a.py",
+        "name": "f:w2",
+        "start": 12,
+        "end": 14,
+        "col_offset": 4,
+        "end_col_offset": 30,
+        "shingles": {("b",)},
+        "token_count": 5,
+    }
+    u2a = {
+        "file": "b.py",
+        "name": "g:w1",
+        "start": 20,
+        "end": 22,
+        "lineno": 20,
+        "end_lineno": 22,
+        "col_offset": 4,
+        "end_col_offset": 20,
+        "shingles": {("a",)},
+        "token_count": 5,
+    }
+    u2b = {
+        "file": "b.py",
+        "name": "g:w2",
+        "start": 22,
+        "end": 24,
+        "col_offset": 4,
+        "end_col_offset": 30,
+        "shingles": {("b",)},
+        "token_count": 5,
+    }
+    merged = merge_adjacent_clones([(1.0, u1a, u2a), (1.0, u1b, u2b)], line_tolerance=2)
+    assert len(merged) == 1
+    for merged_u in (merged[0][1], merged[0][2]):
+        assert "end_col_offset" not in merged_u
+        assert "lineno" not in merged_u
+        assert "end_lineno" not in merged_u
+        assert is_valid_unit_coordinates(merged_u) is True
+        validate_unit_schema(merged_u)
+
+    # Child with unbounded end_col or start_col=None (< parent start_col) must not be suppressed
+    parent1 = {"file": "a.py", "start": 5, "end": 5, "start_col": 10, "end_col": 30, "token_count": 10}
+    parent2 = {"file": "b.py", "start": 5, "end": 5, "start_col": 10, "end_col": 30, "token_count": 10}
+    unbounded_c1 = {"file": "a.py", "start": 5, "end": 5, "start_col": 12, "token_count": 5}
+    unbounded_c2 = {"file": "b.py", "start": 5, "end": 5, "start_col": 12, "token_count": 5}
+    assert len(suppress_subclones([(1.0, parent1, parent2), (0.9, unbounded_c1, unbounded_c2)])) == 2
+
+    earlier_c1 = {"file": "a.py", "start": 5, "end": 5, "end_col": 25, "token_count": 5}
+    earlier_c2 = {"file": "b.py", "start": 5, "end": 5, "end_col": 25, "token_count": 5}
+    assert len(suppress_subclones([(1.0, parent1, parent2), (0.9, earlier_c1, earlier_c2)])) == 2
+
+    # Positive control: strictly contained column bounds are suppressed
+    inner_c1 = {"file": "a.py", "start": 5, "end": 5, "start_col": 12, "end_col": 25, "token_count": 5}
+    inner_c2 = {"file": "b.py", "start": 5, "end": 5, "start_col": 12, "end_col": 25, "token_count": 5}
+    assert len(suppress_subclones([(1.0, parent1, parent2), (0.9, inner_c1, inner_c2)])) == 1

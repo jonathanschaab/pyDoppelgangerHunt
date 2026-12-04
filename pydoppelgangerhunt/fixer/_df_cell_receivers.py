@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from typing import (
     AbstractSet,
+    Any,
     Dict,
     List,
     Mapping,
@@ -856,6 +857,27 @@ class _ClassAttrClosureEntry(NamedTuple):
     referenced_names: frozenset[str] = frozenset()
 
 
+def _extract_resolved_carrier_closures(
+    exprs: Sequence[ast.AST],
+    sib_map: Mapping[str, Tuple[AbstractSet[str], AbstractSet[str]]],
+    *,
+    scope_ctx: Optional[Any] = None,
+) -> Tuple[Set[str], Set[str], Set[str]]:
+    """Extracts carrier (reads, muts, direct_refs) for exprs and expands references via sib_map."""
+    c_calls: Set[str] = set()
+    c_reads, c_muts, c_loads = _extract_carrier_value_closure_and_load_info(
+        exprs, scope_ctx, called_names_out=c_calls
+    )
+    eff_r = set(c_reads)
+    eff_m = set(c_muts)
+    c_refs = c_loads | c_calls
+    for ref in c_refs | c_reads:
+        if ref in sib_map:
+            eff_r.update(sib_map[ref][0])
+            eff_m.update(sib_map[ref][1])
+    return eff_r, eff_m, c_refs
+
+
 def _collect_class_attr_closure_entries(
     cls_node: ast.ClassDef,
     info_sibling_closures: Sequence[Tuple[Optional[str], frozenset[str], frozenset[str]]],
@@ -874,15 +896,9 @@ def _collect_class_attr_closure_entries(
     def _append_attr_entry(
         c_targets: Sequence[str], c_values: Sequence[ast.AST]
     ) -> None:
-        c_calls: Set[str] = set()
-        c_reads, c_muts, c_loads = _extract_carrier_value_closure_and_load_info(
-            c_values, called_names_out=c_calls
+        c_reads, c_muts, c_refs = _extract_resolved_carrier_closures(
+            c_values, info_by_name
         )
-        c_refs = c_loads | c_calls
-        for ref in c_refs:
-            if ref in info_by_name:
-                c_reads.update(info_by_name[ref][0])
-                c_muts.update(info_by_name[ref][1])
         l_load: Set[str] = set()
         l_store: Set[str] = set()
         l_bare = False
@@ -1006,16 +1022,41 @@ def _collect_method_receiver_sibling_closures(
     )
     if not loaded_attrs and not stored_attrs and not bare_escape:
         return ()
-    cls_node = _find_enclosing_method_class_node(fn_node, enc_child)
-    if cls_node is None:
+    cls_chain = _find_enclosing_method_class_chain(fn_node, enc_child)
+    if not cls_chain:
         return ()
+    cls_node = cls_chain[0]
+    sib_by_name: Dict[str, Tuple[Set[str], Set[str]]] = {}
+    for s_name, s_reads, s_muts in info_sibling_closures:
+        if s_name is not None:
+            r_set, m_set = sib_by_name.setdefault(s_name, (set(), set()))
+            r_set.update(s_reads)
+            m_set.update(s_muts)
+
+    def _expand_reads_via_siblings(r_acc: Set[str], m_acc: Set[str]) -> None:
+        pending = list(r_acc)
+        seen: Set[str] = set()
+        while pending:
+            ref = pending.pop()
+            if ref in seen or ref not in sib_by_name:
+                continue
+            seen.add(ref)
+            sib_r, sib_m = sib_by_name[ref]
+            for nr in sib_r:
+                if nr not in r_acc:
+                    r_acc.add(nr)
+                    pending.append(nr)
+            m_acc.update(sib_m)
+
     reads: Set[str] = set(receiver_external_closures[0])
     muts: Set[str] = set(receiver_external_closures[1])
     if cls_node.bases or cls_node.keywords or cls_node.decorator_list:
+        cls_chain_names = {c.name for c in cls_chain}
         for s_name, s_reads, s_muts in info_sibling_closures:
-            if s_name == cls_node.name:
+            if s_name in cls_chain_names:
                 reads.update(s_reads)
                 muts.update(s_muts)
+        _expand_reads_via_siblings(reads, muts)
         if not reads and not muts:
             return ()
         return ((rec_param, frozenset(reads), frozenset(muts)),)
@@ -1096,6 +1137,7 @@ def _collect_method_receiver_sibling_closures(
     for entry in active_attrs:
         reads.update(entry.reads)
         muts.update(entry.muts)
+    _expand_reads_via_siblings(reads, muts)
     if not reads and not muts:
         return ()
     return ((rec_param, frozenset(reads), frozenset(muts)),)

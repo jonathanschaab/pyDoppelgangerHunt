@@ -17,7 +17,10 @@ from pydoppelgangerhunt.fixer._df_cache import (
 )
 from pydoppelgangerhunt.fixer._df_closures import _get_tree_scope_intervals
 from pydoppelgangerhunt.fixer._df_visitors import _is_ast_node_within_unit_bounds
-from pydoppelgangerhunt.fixer.scope import analyze_unit_variable_scope
+from pydoppelgangerhunt.fixer.scope import (
+    _normalize_receiver_kind,
+    analyze_unit_variable_scope,
+)
 from pydoppelgangerhunt.fixer.source import (
     _find_innermost_enclosing_node,
     _load_unit_file_text,
@@ -446,10 +449,16 @@ def _populate_unit_receiver_metadata(
     """Populates receiver_kind, enclosing_class, and is_static on a unit from AST if absent."""
     unit_kind = resolve_unit_kind(unit)
     is_expr_unit = unit_kind in ("comprehension", "complex_expr")
+    if unit.get("receiver_kind") is not None:
+        norm_existing_rk = _normalize_receiver_kind(unit.get("receiver_kind"))
+        if norm_existing_rk is not None:
+            unit["receiver_kind"] = norm_existing_rk
+            if norm_existing_rk == "static":
+                unit["is_static"] = True
     if (
         ("receiver_kind" in unit and (unit.get("receiver_kind") is not None or not is_expr_unit))
-        and "enclosing_class" in unit
-        and "enclosing_class_start" in unit
+        and unit.get("enclosing_class") is not None
+        and unit.get("enclosing_class_start") is not None
         and ("receiver_param" in unit and (unit.get("receiver_param") is not None or not is_expr_unit))
         and "is_async" in unit
         and "enclosing_is_async" in unit
@@ -476,9 +485,9 @@ def _populate_unit_receiver_metadata(
     fn_meta = find_enclosing_function(source, lookup_unit, tree=tree)
     cls_meta = find_enclosing_class(source, lookup_unit, tree=tree)
     if cls_meta:
-        if "enclosing_class" not in unit:
+        if unit.get("enclosing_class") is None:
             unit["enclosing_class"] = cls_meta["name"]
-        if "enclosing_class_start" not in unit:
+        if unit.get("enclosing_class_start") is None:
             unit["enclosing_class_start"] = cls_meta["start"]
     is_lambda_closure = False
     if unit_kind == "closure" and fn_meta is not None:
@@ -511,14 +520,9 @@ def _populate_unit_receiver_metadata(
                 unit["is_static"] = True
         else:
             unit["receiver_kind"] = None
+    norm_rk = _normalize_receiver_kind(unit.get("receiver_kind"))
     if "receiver_param" not in unit or (is_expr_unit and unit.get("receiver_param") is None):
-        if is_method and unit.get("receiver_kind") in (
-            "instance",
-            "class",
-            "method",
-            "self",
-            "cls",
-        ):
+        if is_method and norm_rk in ("instance", "class"):
             unit["receiver_param"] = fn_meta.get("receiver_param") if fn_meta else None
         else:
             unit["receiver_param"] = None

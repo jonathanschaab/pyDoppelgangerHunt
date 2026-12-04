@@ -77,6 +77,7 @@ from pydoppelgangerhunt.fixer.scope import (
     SCOPE_SCHEMA_VERSION,
     _determine_binding_kind,
     _normalize_receiver_attrs,
+    _normalize_receiver_kind,
     _rank_param_kind,
     _unfold_receiver_attribute,
     analyze_unit_variable_scope,
@@ -359,7 +360,7 @@ def _prune_unreferenced_lhs_scope(
     if rhs_node is None:
         return set()
     rec_param = unit.get("receiver_param")
-    rec_kind = unit.get("receiver_kind")
+    rec_kind = _normalize_receiver_kind(unit.get("receiver_kind"))
     inst_receivers = {"self", "this"}
     class_receivers = {"cls", "klass"}
     if rec_param:
@@ -1412,19 +1413,21 @@ def _infer_unit_receiver_kind(
     is_static: bool,
 ) -> str:
     """Infers the effective receiver kind ('instance', 'class', 'static', or 'none') for a unit."""
-    if unit.get("receiver_kind"):
-        return str(unit["receiver_kind"])
+    norm_unit_rk = _normalize_receiver_kind(unit.get("receiver_kind"))
+    if norm_unit_rk is not None:
+        return norm_unit_rk
     if "receiver_kind" in unit and unit.get("receiver_kind") is None:
         return "none"
-    if receiver_kind:
-        return receiver_kind
+    norm_rk = _normalize_receiver_kind(receiver_kind)
+    if norm_rk is not None:
+        return norm_rk
     if unit.get("kind") in ("closure", "class", "comprehension", "data_table", "complex_expr"):
         return "none"
     if unit.get("is_static"):
         return "static"
-    binding_kind = unit_scope.get("binding_kind")
+    binding_kind = _normalize_receiver_kind(unit_scope.get("binding_kind"))
     if binding_kind in ("static", "class", "instance"):
-        return str(binding_kind)
+        return binding_kind
     if is_static:
         return "static"
     if unit.get("enclosing_class"):
@@ -1493,26 +1496,34 @@ def _resolve_synthesis_binding(
     ):
         return None
 
+    norm_req_rk = _normalize_receiver_kind(receiver_kind)
     is_static_clone = bool(
-        is_static or receiver_kind == "static" or (k1 == "static" and k2 == "static")
+        is_static or norm_req_rk == "static" or (k1 == "static" and k2 == "static")
     )
     is_class_receiver = bool(
-        receiver_kind == "class" or (k1 == "class" and k2 == "class")
+        norm_req_rk == "class" or (k1 == "class" and k2 == "class")
     )
     has_super = bool(scope1.get("has_super") or scope2.get("has_super"))
     has_mangled = bool(scope1.get("has_mangled_names") or scope2.get("has_mangled_names"))
-    has_rec1 = (
-        ("receiver_param" not in u1)
-        or bool(u1.get("receiver_param"))
-        or k1 == "static"
-        or is_static_clone
-    )
-    has_rec2 = (
-        ("receiver_param" not in u2)
-        or bool(u2.get("receiver_param"))
-        or k2 == "static"
-        or is_static_clone
-    )
+
+    def _unit_has_receiver_slot(
+        unit_dict: Dict[str, Any],
+        unit_scope: Dict[str, Any],
+        unit_k: str,
+    ) -> bool:
+        if unit_k == "static" or is_static_clone:
+            return True
+        if "receiver_param" in unit_dict:
+            return bool(unit_dict.get("receiver_param"))
+        if scopes.is_sub:
+            return True
+        p_details = unit_scope.get("param_details") or ()
+        if not p_details:
+            return True
+        return any(p.get("kind", "pos") == "pos" for p in p_details)
+
+    has_rec1 = _unit_has_receiver_slot(u1, scope1, k1)
+    has_rec2 = _unit_has_receiver_slot(u2, scope2, k2)
     is_in_method = _is_pair_in_method(
         u1,
         u2,

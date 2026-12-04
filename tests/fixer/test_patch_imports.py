@@ -3718,3 +3718,106 @@ def test_pruned_receiver_typing_collision_source_hoist_priority_class_unbinding_
         source_text2=vararg_src,
     )
     assert h_vararg.startswith("def _shared_m1_m2(*args: Any, **kw: Any)")
+
+
+def test_typing_annotation_asymmetry_and_same_file_guarded_typing_import() -> None:
+    """Verifies asymmetric typing-annotation hoisting, runtime body conflict rejection, and same-file guarded typing preservation."""
+    # pylint: disable=import-outside-toplevel,protected-access
+    from pydoppelgangerhunt.fixer._patch_delegation import _FilePatchPlan
+    from pydoppelgangerhunt.fixer._patch_imports import _collect_host_missing_imports
+    from pydoppelgangerhunt.fixer.scope import analyze_unit_variable_scope, inspect_single_unit_scope
+    from pydoppelgangerhunt.fixer.synthesis import synthesize_shared_helper_code
+
+    # 1. Typed clone using List[int] paired with untyped clone hoists List cleanly
+    src_a = "from typing import List\n\ndef process_a(items: List[int]) -> int:\n    return len(items) + 1\n"
+    src_b = "def process_b(items):\n    return len(items) + 1\n"
+    u1 = {"file": "pkg/a.py", "name": "process_a", "kind": "function", "start": 3, "end": 4, "source_text": src_a}
+    u2 = {"file": "pkg/b.py", "name": "process_b", "kind": "function", "start": 1, "end": 2, "source_text": src_b}
+    s1, s2 = inspect_single_unit_scope(u1), inspect_single_unit_scope(u2)
+    sc = analyze_unit_variable_scope(u1, u2, scope1=s1, scope2=s2)
+    h = synthesize_shared_helper_code(u1, u2, source_text1=src_a, source_text2=src_b, scope1=s1, scope2=s2, scope=sc)
+    imps = _collect_host_missing_imports(
+        _FilePatchPlan(Path("pkg/_common.py"), "pkg/_common.py", "", is_new_file=True),
+        h,
+        sc,
+        source_texts=[(src_a, "pkg.a", False), (src_b, "pkg.b", False)],
+        host_mod="pkg._common",
+        extra_scopes=(s1, s2),
+    )
+    assert imps == ["from typing import List"]
+
+    # Negative control: runtime body reference to List without import in second module remains a conflict
+    src_body_a = "from typing import List\n\ndef f1(items: List[int]):\n    return List\n"
+    src_body_b = "def f2(items):\n    return List\n"
+    with pytest.raises(ValueError, match="conflicting imported symbol 'List'"):
+        _collect_host_missing_imports(
+            _FilePatchPlan(Path("pkg/_common.py"), "pkg/_common.py", "", is_new_file=True),
+            "def _shared(items: List[int]):\n    return List\n",
+            {},
+            source_texts=[(src_body_a, "pkg.a", False), (src_body_b, "pkg.b", False)],
+            host_mod="pkg._common",
+        )
+
+    # 2. Same-file version-guarded typing import is not overwritten by unconditional `from typing import Self`
+    src_guarded = (
+        "import sys\n"
+        "if sys.version_info >= (3, 11):\n"
+        "    from typing import Self\n"
+        "else:\n"
+        "    from typing_extensions import Self\n\n"
+        "class C:\n"
+        "    def m1(self) -> Self:\n"
+        "        return self\n"
+        "    def m2(self) -> Self:\n"
+        "        return self\n"
+    )
+    ug1 = {"file": "m.py", "name": "C.m1", "kind": "method", "start": 8, "end": 9, "source_text": src_guarded}
+    ug2 = {"file": "m.py", "name": "C.m2", "kind": "method", "start": 10, "end": 11, "source_text": src_guarded}
+    sg1, sg2 = inspect_single_unit_scope(ug1), inspect_single_unit_scope(ug2)
+    scg = analyze_unit_variable_scope(ug1, ug2, scope1=sg1, scope2=sg2)
+    hg = synthesize_shared_helper_code(
+        ug1, ug2, source_text1=src_guarded, source_text2=src_guarded, scope1=sg1, scope2=sg2, scope=scg
+    )
+    imps_g = _collect_host_missing_imports(
+        _FilePatchPlan(Path("m.py"), "m.py", src_guarded),
+        hg,
+        scg,
+        source_texts=[(src_guarded, "m", False)],
+        host_mod="m",
+        extra_scopes=(sg1, sg2),
+    )
+    assert "from typing import Self" not in imps_g
+
+    # Newly synthesized typing symbol behind a one-sided feature guard still emits an unconditional import
+    src_one_sided = (
+        "FEATURE = False\n"
+        "if FEATURE:\n"
+        "    from typing import Union\n\n"
+        "def f1(x: int) -> int:\n"
+        "    return x + 1\n\n"
+        "def f2(x: float) -> float:\n"
+        "    return x + 1\n"
+    )
+    uf1 = {"file": "f.py", "name": "f1", "kind": "function", "start": 5, "end": 6, "source_text": src_one_sided}
+    uf2 = {"file": "f.py", "name": "f2", "kind": "function", "start": 8, "end": 9, "source_text": src_one_sided}
+    sf1, sf2 = inspect_single_unit_scope(uf1), inspect_single_unit_scope(uf2)
+    scf = analyze_unit_variable_scope(uf1, uf2, scope1=sf1, scope2=sf2)
+    hf = synthesize_shared_helper_code(
+        uf1,
+        uf2,
+        type_merge_strategy="union",
+        source_text1=src_one_sided,
+        source_text2=src_one_sided,
+        scope1=sf1,
+        scope2=sf2,
+        scope=scf,
+    )
+    imps_f = _collect_host_missing_imports(
+        _FilePatchPlan(Path("f.py"), "f.py", src_one_sided),
+        hf,
+        scf,
+        source_texts=[(src_one_sided, "f", False)],
+        host_mod="f",
+        extra_scopes=(sf1, sf2),
+    )
+    assert "from typing import Union" in imps_f

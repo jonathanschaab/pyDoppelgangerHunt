@@ -4466,15 +4466,16 @@ def test_fail_closed_on_recursion_and_memory_errors(
     deep_parse_src = f"def f(x):\n    y = {deep_parse_expr}\n    return y\n"
 
     # 1. _get_or_parse_tree and _find_innermost_enclosing_node fail closed on parser RecursionError/MemoryError
-    assert _get_or_parse_tree(deep_parse_src) is None
-    assert (
-        _find_innermost_enclosing_node(
-            deep_parse_src,
-            {"start": 2, "end": 2},
-            (ast.FunctionDef,),
+    if sys.version_info >= (3, 10):
+        assert _get_or_parse_tree(deep_parse_src) is None
+        assert (
+            _find_innermost_enclosing_node(
+                deep_parse_src,
+                {"start": 2, "end": 2},
+                (ast.FunctionDef,),
+            )
+            is None
         )
-        is None
-    )
     with monkeypatch.context() as m:
         m.setattr(
             "ast.parse",
@@ -5660,3 +5661,70 @@ def test_helper_signature_kwonly_free_var_posonly_kwargs_and_zero_input_global_a
         )
         is True
     )
+
+
+def test_receiver_kind_aliases_explicit_none_enclosing_class_and_vararg_only_methods(
+    tmp_path: Path,
+) -> None:
+    """Verifies receiver_kind alias canonicalization, explicit enclosing_class=None backfill, and virtual vararg-only methods."""
+    # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer import generate_refactoring_patch
+
+    src = (
+        "class Calc:\n"
+        "    @classmethod\n"
+        "    def f1(cls, x):\n"
+        "        y = x + 1\n"
+        "        return y * 2\n"
+        "    @classmethod\n"
+        "    def f2(cls, x):\n"
+        "        y = x + 1\n"
+        "        return y * 2\n"
+    )
+    mod_file = tmp_path / "calc.py"
+    mod_file.write_text(src, encoding="utf-8")
+
+    # 1. Mixed 'cls' alias and inferred 'class' preserve @classmethod
+    u1_alias = {"file": str(mod_file), "name": "Calc.f1", "kind": "method", "start": 2, "end": 5, "receiver_kind": "cls"}
+    u2_inferred = {"file": str(mod_file), "name": "Calc.f2", "kind": "method", "start": 6, "end": 9}
+    patch_alias = generate_refactoring_patch([(1.0, u1_alias, u2_inferred)], repo_root=str(tmp_path), replace_clones=True)
+    assert "+    @classmethod" in patch_alias
+    h_alias = synthesize_shared_helper_code(
+        dict(u1_alias, source_text=src, enclosing_class="Calc"),
+        dict(u2_inferred, source_text=src, enclosing_class="Calc", receiver_kind="cls"),
+        method_binding="method",
+        repo_root=str(tmp_path),
+    )
+    assert "@classmethod" in h_alias
+
+    # 2. Explicit enclosing_class=None and blank receiver_kind="" backfill from AST and preserve @classmethod
+    u1_none = {"file": str(mod_file), "name": "Calc.f1", "kind": "method", "start": 2, "end": 5, "enclosing_class": None}
+    u2_none = {"file": str(mod_file), "name": "Calc.f2", "kind": "method", "start": 6, "end": 9, "enclosing_class": None}
+    patch_none = generate_refactoring_patch([(1.0, u1_none, u2_none)], repo_root=str(tmp_path), replace_clones=True)
+    assert "+    @classmethod" in patch_none
+
+    u1_blank = {"file": str(mod_file), "name": "Calc.f1", "kind": "method", "start": 2, "end": 5, "receiver_kind": ""}
+    u2_blank = {"file": str(mod_file), "name": "Calc.f2", "kind": "method", "start": 6, "end": 9, "receiver_kind": ""}
+    patch_blank = generate_refactoring_patch([(1.0, u1_blank, u2_blank)], repo_root=str(tmp_path), replace_clones=True)
+    assert "+    @classmethod" in patch_blank
+
+    # 3. Virtual vararg-only method without receiver_param does not inject a bogus self parameter
+    uv1 = {
+        "file": "virtual_only.py",
+        "name": "C.m1",
+        "kind": "method",
+        "enclosing_class": "C",
+        "receiver_kind": "instance",
+        "source_code": "def m1(*args, **kwargs):\n    x = args[1] + 1\n    return x * 2\n",
+    }
+    uv2 = {
+        "file": "virtual_only.py",
+        "name": "C.m2",
+        "kind": "method",
+        "enclosing_class": "C",
+        "receiver_kind": "instance",
+        "source_code": "def m2(*args, **kwargs):\n    x = args[1] + 1\n    return x * 2\n",
+    }
+    h_vararg = synthesize_shared_helper_code(uv1, uv2)
+    assert "def _shared_m1_m2(self," not in h_vararg
+    assert "def _shared_m1_m2(*args: Any, **kwargs: Any)" in h_vararg

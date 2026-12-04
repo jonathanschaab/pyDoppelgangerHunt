@@ -2392,6 +2392,10 @@ def test_clause_header_source_matching_verifies_header_test_pattern_and_guard(
     expect_stale: bool,
 ) -> None:
     """Verifies clause-header snippet matching rejects stale elif conditions, except types, else/finally mismatches, and match-case patterns/guards."""
+    import sys  # pylint: disable=import-outside-toplevel
+
+    if "match item:" in mod_src and sys.version_info < (3, 10):
+        pytest.skip("match/case requires Python 3.10+")
     lines = mod_src.splitlines()
     start_line = next(
         idx for idx, ln in enumerate(lines, start=1) if ln == marker

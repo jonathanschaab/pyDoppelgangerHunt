@@ -67,6 +67,7 @@ from pydoppelgangerhunt.fixer._df_prov_exprs import (
     _advance_clause_entry_prov,
     _advance_match_prior_clause_prov,
     _advance_prov_through_for_header,
+    _advance_prov_through_match_subject,
     _advance_prov_through_opt_expr,
     _apply_match_subject_taint,
     _merge_prior_clause_guard_and_binds,
@@ -85,7 +86,10 @@ from pydoppelgangerhunt.fixer._df_provenance_walk import (
     _update_prov_and_term_from_stmts,
     _update_suppress_provenance_from_stmt,
 )
-from pydoppelgangerhunt.fixer._df_span_index import _find_enclosing_function_chain
+from pydoppelgangerhunt.fixer._df_span_index import (
+    _extract_direct_nonlocals,
+    _find_enclosing_function_chain,
+)
 from pydoppelgangerhunt.fixer._df_visitors import (
     _MAX_AST_RECURSION_DEPTH,
     _collect_func_params as _extract_arg_names,
@@ -1040,6 +1044,14 @@ def _build_module_suppress_seed(
         | acc.all_cs_sup
         | acc.all_cs_susp
     )
+    for d in deltas:
+        relevant_seed_names.update(
+            d.fwd_add_nonsup
+            | d.fwd_add_nonsup_inst
+            | d.fwd_add_pure_inst
+            | {alias for alias, _ in d.fwd_add_mods}
+            | {alias for alias, _ in d.fwd_add_wc}
+        )
     pruned_deltas = tuple(
         d._replace(
             fwd_add_imps=frozenset(
@@ -1249,6 +1261,19 @@ def _advance_prov_through_scope_header(
 # `_df_cfg._locate_enclosing_clause_idx`, and `_df_cfg._is_try_sibling_reachable_after`.
 # Any new Python compound statement must be lowered in `_df_cfg._lower_compound_clauses`
 # first rather than introducing bespoke clause-unpacking branches here.
+def _clear_class_type_param_names(
+    prov: _SuppressProvenance,
+    cls_node: ast.ClassDef,
+    *,
+    skip_globals: AbstractSet[str] = frozenset(),
+) -> _SuppressProvenance:
+    """Clears PEP 695 class type-parameter names from prov unless bypassed by global declarations."""
+    for tp_name in _extract_node_type_param_names(cls_node):
+        if tp_name not in skip_globals:
+            prov = prov.clear_name(tp_name, clear_cross_scope=True)
+    return prov
+
+
 def _advance_enclosing_compound_stmt_seed(
     stmt: ast.AST,
     prov: _SuppressProvenance,
@@ -1264,8 +1289,8 @@ def _advance_enclosing_compound_stmt_seed(
         return _conservatively_update_prov_at_depth_limit((stmt,), prov)
     if isinstance(stmt, ast.ClassDef) and target_node is not None:
         # Per PEP 227, ClassDef bodies do not form a lexical scope for nested
-        # methods/classes/callables; only header, global/nonlocal, and cross-scope
-        # mutations propagate across the class boundary.
+        # methods/classes/callables; only header, PEP 695 type parameters,
+        # global/nonlocal, and cross-scope mutations propagate across the boundary.
         cls_ctx = _ProvenanceWalkContext(
             in_branch=True,
             strict_with_suppression=strict_with_suppression,
@@ -1274,8 +1299,11 @@ def _advance_enclosing_compound_stmt_seed(
         )
         cls_prov = _apply_class_def_external_effects(stmt, prov, cls_ctx)
         if _class_def_may_suppress_in_exit(stmt, cls_prov):
-            return cls_prov.with_suppressor(stmt.name, allow_positive=False)
-        return cls_prov.clear_name(stmt.name)
+            cls_prov = cls_prov.with_suppressor(stmt.name, allow_positive=False)
+        else:
+            cls_prov = cls_prov.clear_name(stmt.name)
+        target_globals = _extract_direct_nonlocals(target_node, is_global=True)
+        return _clear_class_type_param_names(cls_prov, stmt, skip_globals=target_globals)
     is_loop = isinstance(stmt, (ast.While, ast.For, ast.AsyncFor))
     for_post_iter: Optional[_SuppressProvenance] = None
     match_subject_prov: Optional[_SuppressProvenance] = None
@@ -1285,6 +1313,8 @@ def _advance_enclosing_compound_stmt_seed(
             prov,
             extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
         )
+        cls_globals = _extract_direct_nonlocals(stmt, is_global=True)
+        prov = _clear_class_type_param_names(prov, stmt, skip_globals=cls_globals)
     elif isinstance(stmt, (ast.If, ast.While)):
         prov = _advance_prov_through_opt_expr(
             stmt.test,
@@ -1307,14 +1337,12 @@ def _advance_enclosing_compound_stmt_seed(
             strict_with_suppression=strict_with_suppression,
         )
     elif is_match_node(stmt):
-        pre_subj_prov = prov
-        prov = _advance_prov_through_opt_expr(
-            getattr(stmt, "subject", None),
+        prov, match_subject_prov = _advance_prov_through_match_subject(
+            stmt,
             prov,
             allow_positive=True,
             extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
         )
-        match_subject_prov = pre_subj_prov.merge_branch_conservative(prov)
 
     clauses = _lower_compound_clauses(stmt)
     enclosing_clause_idx = _locate_enclosing_clause_idx(
@@ -1699,6 +1727,7 @@ def _seed_scope_suppress_aliases_uncached(
             anc = mod_parent_map.get(anc)
         return False
 
+    fn_direct_globals = _extract_direct_nonlocals(fn_node, is_global=True)
     for idx_enc, enc in enumerate(enclosing_nodes):
         parent_is_cls = _node_parent_is_class(
             enc,
@@ -1706,7 +1735,8 @@ def _seed_scope_suppress_aliases_uncached(
         )
         if isinstance(enc, ast.ClassDef):
             # Per PEP 227, enclosing class attributes/methods do not bind lexical
-            # names inside nested methods or inner classes.
+            # names inside nested methods or inner classes, while PEP 695 type
+            # parameters remain lexically visible inside the class body.
             cls_ctx = _ProvenanceWalkContext(
                 in_branch=True,
                 strict_with_suppression=strict_with_suppression,
@@ -1717,6 +1747,9 @@ def _seed_scope_suppress_aliases_uncached(
                 prov = prov.with_suppressor(enc.name, allow_positive=False)
             else:
                 prov = prov.clear_name(enc.name)
+            prov = _clear_class_type_param_names(
+                prov, enc, skip_globals=fn_direct_globals
+            )
             continue
         prov = _advance_prov_through_scope_header(
             enc,

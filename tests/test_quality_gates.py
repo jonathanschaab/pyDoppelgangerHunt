@@ -645,6 +645,7 @@ def test_check_py39_compat_pep701_nested_fstring_and_multiline_string_holes(
         "x = f\"{'''a\nb'''}\"\n",
         'x = f"{1 + \\\n2}"\n',
         'x = f"""{1 + \\\n2}"""\n',
+        'x = f"""{1 +\n\\\n2}"""\n',
         'x = f"{1\\\n:>5}"\n',
         'x = f"{f\'{1:\\t<5}\'}"\n',
     ]
@@ -668,6 +669,7 @@ def test_check_py39_compat_pep701_nested_fstring_and_multiline_string_holes(
         'x = f"{1:a\\\\b}"\n',
         'x = rf"{1:\\<5}"\n',
         'x = f"""{1 +\n2}"""\n',
+        'x = f"""{1 +\n\n2}"""\n',
     ]
     for idx, src in enumerate(valid_cases, start=1):
         sample.write_text(src, encoding="utf-8")

@@ -2527,3 +2527,52 @@ def test_loop_exhaustion_after_try_finally_and_must_killed_live_in_deleted() -> 
     live_cls: set[str] = set()
     _analyze_block_assignment(ast.parse(cls_nonlocal_src).body, live_in_deleted=live_cls)
     assert "x" not in live_cls
+
+
+def test_class_body_inner_termination_does_not_clear_outer_definite_bindings() -> None:
+    """Verifies class-body termination inside an outer block does not wipe outer definite bindings via aliasing."""
+    # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer._df_block_flow import _analyze_block_assignment
+
+    # Nested class body raising does not alias outer definite set when outer block is terminating
+    nested_src = (
+        "def run():\n"
+        "    a = 1\n"
+        "    class Outer:\n"
+        "        class Inner:\n"
+        "            raise RuntimeError()\n"
+        "    return a\n"
+    )
+    fn_nested = ast.parse(nested_src).body[0]
+    assert isinstance(fn_nested, ast.FunctionDef)
+    def_n, cond_n = _analyze_block_assignment(fn_nested.body)
+    assert {"a", "Outer"} <= def_n and not cond_n
+
+    # Direct raise inside class body preserves outer bindings while marking enclosing flow terminated
+    direct_src = (
+        "def run():\n"
+        "    a = 1\n"
+        "    class C:\n"
+        "        nonlocal x\n"
+        "        x = 2\n"
+        "        raise ValueError()\n"
+        "    return a\n"
+    )
+    fn_direct = ast.parse(direct_src).body[0]
+    assert isinstance(fn_direct, ast.FunctionDef)
+    def_d, cond_d = _analyze_block_assignment(fn_direct.body)
+    assert {"a", "x"} <= def_d and not cond_d
+
+    # Negative control: non-terminating conditional class body still marks conditional bindings properly
+    cond_src = (
+        "def run(flag):\n"
+        "    a = 1\n"
+        "    if flag:\n"
+        "        class C:\n"
+        "            pass\n"
+        "    return a\n"
+    )
+    fn_cond = ast.parse(cond_src).body[0]
+    assert isinstance(fn_cond, ast.FunctionDef)
+    def_c, cond_c = _analyze_block_assignment(fn_cond.body)
+    assert "a" in def_c and "C" in cond_c and "C" not in def_c

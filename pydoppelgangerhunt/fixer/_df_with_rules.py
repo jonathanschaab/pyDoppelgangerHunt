@@ -461,6 +461,8 @@ def _is_proven_non_suppressing_target_expr(
     if _is_builtin_or_io_open_target(expr, prov):
         return True
     if isinstance(expr, ast.Name):
+        if expr.id in prov.non_suppressor_instances:
+            return False
         return _name_matches_non_suppressing_set(
             expr.id, prov.non_suppressors, prov, extra_non_suppressing_ctx_managers
         )
@@ -509,6 +511,8 @@ def _is_builtin_or_io_open_target(
     """Returns True when expr resolves to unshadowed builtin open, builtins.open, or io.open."""
     if isinstance(expr, ast.Name):
         fn_id = expr.id
+        if fn_id in prov.non_suppressor_instances:
+            return False
         if fn_id == "open" and _is_unshadowed_builtin_symbol(
             "open", frozenset({"open"}), prov, include_untargeted=False
         ):
@@ -1401,6 +1405,8 @@ def _resolve_tracked_factory_qualname(
     """Returns canonical '<module>.<attr>' qualname if expr resolves to a tracked stdlib/suppress factory."""
     if isinstance(expr, ast.Name):
         fn_id = expr.id
+        if fn_id in prov.non_suppressor_instances:
+            return None
         for alias, qual in prov.imported_symbols:
             if alias == fn_id and qual:
                 return qual
@@ -1529,7 +1535,10 @@ def _unpack_fallback_rhs_is_suspicious(
             stack.extend((sub.left, sub.right))
         elif isinstance(sub, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
             stack.append(sub.elt)
+        elif isinstance(sub, ast.DictComp):
+            stack.extend((sub.key, sub.value))
         elif isinstance(sub, ast.Dict):
+            stack.extend(k for k in sub.keys if k is not None)
             stack.extend(sub.values)
         elif isinstance(sub, ast.IfExp):
             stack.extend((sub.body, sub.orelse))

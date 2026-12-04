@@ -1054,6 +1054,16 @@ def _push_compound_children(
                     state.pre_unbound.discard(curr.name)
                 if in_lp:
                     state.loop_mutated.add(curr.name)
+                if unconditional_post_del:
+                    stack.append(
+                        _StackFrame(
+                            ast.Name(id=curr.name, ctx=ast.Del()),
+                            True,
+                            in_lp,
+                            act_nl,
+                            force_after_span=True,
+                        )
+                    )
             else:
                 _record_deletion_at_pos(
                     curr.name,

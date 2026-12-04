@@ -98,6 +98,22 @@ def _normalize_receiver_attrs(
     """Normalizes a collection of receiver attribute strings to canonical '<rec>.*' form."""
     return {_normalize_receiver_attr_name(a, receiver_param) for a in attrs}
 
+
+def _normalize_receiver_kind(raw: Any) -> Optional[str]:
+    """Canonicalizes receiver_kind aliases ('self'/'method' -> 'instance', 'cls' -> 'class')."""
+    if raw is None:
+        return None
+    val = str(raw).strip().lower()
+    if val in ("instance", "method", "self"):
+        return "instance"
+    if val in ("class", "cls"):
+        return "class"
+    if val == "static":
+        return "static"
+    if val == "none":
+        return "none"
+    return val or None
+
 def _extract_arg_names(args: ast.arguments) -> Set[str]:
     """Extracts all parameter names from an ast.arguments node."""
     return set(_extract_arg_names_tuple(args))
@@ -134,8 +150,10 @@ class _ScopeVisitor(ast.NodeVisitor):
         is_subroutine: bool = False,
         receiver_names: Optional[Sequence[str]] = None,
         is_closure: bool = False,
+        future_annotations: bool = False,
     ) -> None:
         self.loads: List[str] = []
+        self.future_annotations: bool = bool(future_annotations)
         self.stores: List[str] = []
         self.read_before_write: List[str] = []
         self.params: List[str] = []
@@ -433,9 +451,9 @@ class _ScopeVisitor(ast.NodeVisitor):
                     + ([node.args.kwarg] if node.args.kwarg else [])
                 ):
                     self._check_mangled_ident(arg.arg)
-                    if arg.annotation is not None:
+                    if arg.annotation is not None and not self.future_annotations:
                         self.visit(arg.annotation)
-                if node.returns is not None:
+                if node.returns is not None and not self.future_annotations:
                     self.visit(node.returns)
                 self._check_mangled_ident(node.name)
                 self._record_store_name(node.name)
@@ -746,6 +764,7 @@ class _ScopeVisitor(ast.NodeVisitor):
             self._scope_stack
             and self._scope_stack[-1].is_class
             and node.annotation is not None
+            and not self.future_annotations
         ):
             self.visit(node.annotation)
         if node.value is not None:

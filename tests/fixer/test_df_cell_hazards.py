@@ -2494,29 +2494,30 @@ def test_ast_compat_match_and_trystar_predicates() -> None:
     )
     from pydoppelgangerhunt.fixer._df_hazards import _stmt_definitely_terminates
 
-    match_src = (
-        "class Box:\n"
-        "    def __init__(self, x):\n"
-        "        self.x = x\n"
-        "def inspect_val(v):\n"
-        "    match v:\n"
-        "        case Box(x=a) if a > 0:\n"
-        "            return a\n"
-        "        case {'k': b, **rest}:\n"
-        "            return (b, rest)\n"
-        "        case [first, *tail]:\n"
-        "            return (first, tail)\n"
-    )
-    m_tree = ast.parse(match_src)
-    match_stmt = m_tree.body[1].body[0]  # type: ignore[attr-defined]
-    cases = match_stmt.cases
-    assert any(_extract_immediate_bool_test_exprs(c) for c in cases)
-    assert any(is_match_class_node(n) for n in ast.walk(cases[0].pattern))
-    bound: set[str] = set()
-    for c in cases:
-        for sub in ast.walk(c.pattern):
-            bound.update(_extract_non_assign_bound_names(sub))
-    assert {"a", "b", "rest", "first", "tail"} <= bound
+    if sys.version_info >= (3, 10):
+        match_src = (
+            "class Box:\n"
+            "    def __init__(self, x):\n"
+            "        self.x = x\n"
+            "def inspect_val(v):\n"
+            "    match v:\n"
+            "        case Box(x=a) if a > 0:\n"
+            "            return a\n"
+            "        case {'k': b, **rest}:\n"
+            "            return (b, rest)\n"
+            "        case [first, *tail]:\n"
+            "            return (first, tail)\n"
+        )
+        m_tree = ast.parse(match_src)
+        match_stmt = m_tree.body[1].body[0]  # type: ignore[attr-defined]
+        cases = match_stmt.cases
+        assert any(_extract_immediate_bool_test_exprs(c) for c in cases)
+        assert any(is_match_class_node(n) for n in ast.walk(cases[0].pattern))
+        bound: set[str] = set()
+        for c in cases:
+            for sub in ast.walk(c.pattern):
+                bound.update(_extract_non_assign_bound_names(sub))
+        assert {"a", "b", "rest", "first", "tail"} <= bound
 
     if sys.version_info >= (3, 11):
         ts_src = (

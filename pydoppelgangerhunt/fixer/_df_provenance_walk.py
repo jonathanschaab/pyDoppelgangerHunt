@@ -64,6 +64,7 @@ from pydoppelgangerhunt.fixer._df_prov_exprs import (
     _advance_match_prior_clause_prov,
     _advance_prov_through_exprs,
     _advance_prov_through_for_header,
+    _advance_prov_through_match_subject,
     _advance_prov_through_opt_expr,
     _advance_prov_through_target_leaves,
     _apply_match_subject_taint,
@@ -464,9 +465,13 @@ def _compute_nested_scope_local_prov(
     if _depth > _MAX_AST_RECURSION_DEPTH:
         return outer_prov
     seed_prov = outer_prov
-    if isinstance(curr_scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        for local_name in own_locals | _extract_node_type_param_names(curr_scope):
-            seed_prov = seed_prov.clear_name(local_name)
+    clear_names = (
+        own_locals | _extract_node_type_param_names(curr_scope)
+        if isinstance(curr_scope, (ast.FunctionDef, ast.AsyncFunctionDef))
+        else _extract_node_type_param_names(curr_scope)
+    )
+    for local_name in clear_names:
+        seed_prov = seed_prov.clear_name(local_name)
     body_res = _update_prov_and_term_from_stmts(
         curr_scope.body,
         seed_prov,
@@ -615,6 +620,7 @@ def _update_clause_branch_provenance_with_term(
     bind_before_header: bool = False,
     strict_with_suppression: bool = False,
     extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
+    _scan_cross_scope: bool = True,
     _depth: int = 0,
 ) -> _ProvWalkResult:
     """Updates provenance and termination status for an except handler or match case branch."""
@@ -631,6 +637,7 @@ def _update_clause_branch_provenance_with_term(
         in_branch=in_branch,
         strict_with_suppression=strict_with_suppression,
         extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+        _scan_cross_scope=_scan_cross_scope,
         _depth=_depth + 1,
     )
     return _ProvWalkResult(
@@ -1406,18 +1413,16 @@ def _update_match_stmt_provenance(
 ) -> _ProvWalkResult:
     """Updates provenance and termination across a Python 3.10+ Match statement."""
     subj = getattr(stmt, "subject", None)
-    pre_subj_prov = prov
-    prov = _advance_prov_through_opt_expr(
-        subj,
+    prov, subject_prov = _advance_prov_through_match_subject(
+        stmt,
         prov,
         allow_positive=not ctx.in_branch,
         extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
     )
-    subject_prov = pre_subj_prov.merge_branch_conservative(prov)
     clauses = _lower_compound_clauses(stmt)
     if not clauses:
-        return _ProvWalkResult(prov, prov, False)
-    mid_prov = prov
+        return _ProvWalkResult(prov, subject_prov, False)
+    mid_prov = subject_prov
 
     def _eval_case(
         clause: _CompoundClause,
@@ -1435,6 +1440,7 @@ def _update_match_stmt_provenance(
             bind_before_header=True,
             strict_with_suppression=ctx.strict_with_suppression,
             extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
+            _scan_cross_scope=ctx.scan_cross_scope,
             _depth=ctx.depth + 1,
         )
         mid_prov = mid_prov.merge_branch_conservative(c_res.mid_prov)

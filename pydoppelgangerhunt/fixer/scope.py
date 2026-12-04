@@ -132,6 +132,7 @@ from pydoppelgangerhunt.fixer._scope_visitor import (  # pylint: disable=unused-
     _is_mangled_name,
     _normalize_receiver_attr_name,
     _normalize_receiver_attrs,
+    _normalize_receiver_kind,
     _unfold_receiver_attribute,
 )
 from pydoppelgangerhunt.fixer.source import (
@@ -400,6 +401,8 @@ def _find_enclosing_pre_bound_names(
             ):
                 if _is_before_unit(c_start, c_col) and not is_class_scope:
                     target_bound.update(_extract_comprehension_walrus_names(curr))
+                elif is_class_scope and curr.generators:
+                    stack.append((curr.generators[0].iter, is_branched))
                 continue
             alias_name = _extract_type_alias_name(curr)
             if alias_name is not None:
@@ -1444,6 +1447,7 @@ def _compute_unit_inputs_and_receivers(
     is_subroutine: bool = False,
 ) -> _UnitInputsAndReceivers:
     """Computes ordered helper inputs, free variables, and instance/class receiver bindings."""
+    rec_kind = _normalize_receiver_kind(rec_kind)
     is_class_rec = rec_kind == "class"
     unshadowed_builtins = BUILTIN_NAMES - set(shadowed_builtins)
     unshadowed_nested_globals = set(visitor.nested_globals) - set(enclosing_fn_locals)
@@ -1672,6 +1676,21 @@ def _resolve_unit_is_subroutine(
     )
 
 
+def _tree_has_future_annotations(tree: Optional[ast.AST]) -> bool:
+    """Returns True when a module AST enables postponed evaluation of annotations via __future__."""
+    if not isinstance(tree, ast.Module):
+        return False
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.ImportFrom)
+            and stmt.level == 0
+            and stmt.module == "__future__"
+            and any(alias.name == "annotations" for alias in stmt.names)
+        ):
+            return True
+    return False
+
+
 def _run_unit_visitor_and_initial_hazards(
     unit: Dict[str, Any],
     prep: Any,
@@ -1683,7 +1702,7 @@ def _run_unit_visitor_and_initial_hazards(
 ) -> _UnitVisitorSetup:
     """Runs _ScopeVisitor on the parsed unit AST and collects baseline control-flow hazards."""
     rec_param = unit.get("receiver_param")
-    rec_kind = unit.get("receiver_kind")
+    rec_kind = _normalize_receiver_kind(unit.get("receiver_kind"))
     has_explicit_no_receiver = bool(
         rec_kind in ("static", "none")
         or unit.get("is_static")
@@ -1695,12 +1714,20 @@ def _run_unit_visitor_and_initial_hazards(
         (class_receivers if rec_kind == "class" else inst_receivers).add(rec_param)
     all_receivers = inst_receivers | class_receivers
 
+    mod_tree_for_future = file_tree
+    if mod_tree_for_future is None:
+        full_src = get_full_source()
+        if full_src and "__future__" in full_src:
+            mod_tree_for_future = _get_or_parse_tree(full_src)
+    has_future_ann = _tree_has_future_annotations(mod_tree_for_future)
+
     visitor = _ScopeVisitor(
         loop_offset=parsed.loop_offset,
         source_lines=split_source_lines(parsed.cand_text),
         is_subroutine=is_subroutine,
         receiver_names=tuple(all_receivers),
         is_closure=not is_subroutine and resolve_unit_kind(unit) == "closure",
+        future_annotations=has_future_ann,
     )
     visitor.visit(parsed.tree)
 
@@ -2366,8 +2393,8 @@ def _combine_unit_scope_dicts(
         or (
             "cls"
             if (
-                u1.get("receiver_kind") == "class"
-                or (u2 and u2.get("receiver_kind") == "class")
+                _normalize_receiver_kind(u1.get("receiver_kind")) == "class"
+                or (u2 and _normalize_receiver_kind(u2.get("receiver_kind")) == "class")
             )
             else None
         )

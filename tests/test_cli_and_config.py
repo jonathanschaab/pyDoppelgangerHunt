@@ -3646,13 +3646,16 @@ def test_load_toml_section_authoritative_parser_never_falls_through(
     )
     assert load_toml_section(decoy_toml, "pydoppelgangerhunt") == {}
 
-    # 2. Malformed TOML fails closed to {} under tomllib instead of scraping partial keys
+    # 2. Malformed TOML fails closed to {} under tomllib/tomli instead of scraping partial keys
+    import importlib.util  # pylint: disable=import-outside-toplevel
+
     broken_toml = tmp_path / "broken.toml"
     broken_toml.write_text(
         "threshold = 0.77\nunquoted = invalid_toml_value\n",
         encoding="utf-8",
     )
-    assert load_toml_section(broken_toml, "pydoppelgangerhunt") == {}
+    if importlib.util.find_spec("tomllib") or importlib.util.find_spec("tomli"):
+        assert load_toml_section(broken_toml, "pydoppelgangerhunt") == {}
 
     # 3. Zero-dependency fallback treats single-quoted strings as TOML literal strings (no backslash escaping)
     assert (

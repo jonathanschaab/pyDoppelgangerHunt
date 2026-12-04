@@ -297,13 +297,14 @@ def _update_merged_unit_columns(
         donor_val = parse_unit_coord(donor_unit, key, default=None)
         if is_expanded:
             target_unit[key] = donor_val
-            if donor_val is None:
-                for alias in aliases:
-                    target_unit.pop(alias, None)
+            for alias in aliases:
+                target_unit.pop(alias, None)
         elif d_pos == t_pos:
             curr_val = parse_unit_coord(target_unit, key, default=None)
             if curr_val is not None and donor_val is not None:
                 target_unit[key] = agg(curr_val, donor_val)
+                for alias in aliases:
+                    target_unit.pop(alias, None)
             elif curr_val is not None:
                 # donor_val is None (unbounded): widen target boundary to unbounded
                 target_unit[key] = None
@@ -329,12 +330,13 @@ def _check_column_bounds_relationship(
     p_ec = parse_unit_coord(p_unit, "end_col", default=None)
     c_ec = parse_unit_coord(c_unit, "end_col", default=None)
 
-    if c_start == p_start and p_sc is not None and c_sc is not None:
-        if c_sc < p_sc:
+    if c_start == p_start and p_sc is not None:
+        eff_c_sc = 0 if c_sc is None else c_sc
+        if eff_c_sc < p_sc:
             return False, False
 
-    if c_end == p_end and p_ec is not None and c_ec is not None:
-        if c_ec > p_ec:
+    if c_end == p_end and p_ec is not None:
+        if c_ec is None or c_ec > p_ec:
             return False, False
 
     strictly_smaller = (
@@ -498,6 +500,8 @@ def _merge_unit_into(
     )
     target_unit["start"] = min(target_start, donor_start)
     target_unit["end"] = max(target_end, donor_end)
+    target_unit.pop("lineno", None)
+    target_unit.pop("end_lineno", None)
     target_unit["lines"] = target_unit["end"] - target_unit["start"] + 1
     target_unit["shingles"] = set(target_unit.get("shingles") or set()).union(
         donor_unit.get("shingles") or set()

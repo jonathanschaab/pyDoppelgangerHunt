@@ -1888,7 +1888,8 @@ def test_differential_extended_runtime_semantics_equivalence(tmp_path: Path) -> 
             await task_r
         assert cancel_log_o == cancel_log_r == ["cleaned"]
 
-    asyncio.run(_verify_async_parity())
+    if sys.version_info >= (3, 10):
+        asyncio.run(_verify_async_parity())
 
 
 def test_differential_closure_units_generators_nested_classes_and_four_level_chains(

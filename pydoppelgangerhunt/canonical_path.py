@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import posixpath
 import sys
 from typing import AbstractSet, Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple, Union, cast
@@ -65,7 +65,7 @@ def parse_notebook_cell_anchor(
     if fname_lower.endswith(".ipynb") and frag_lower.startswith("cell"):
         prefix = "cell_" if frag_lower.startswith("cell_") else "cell"
         suffix = frag_lower[len(prefix) :]
-        if suffix.isdigit():
+        if suffix.isascii() and suffix.isdigit() and len(suffix) <= 18:
             try:
                 cell_num = int(suffix)
                 if cell_num > 0:
@@ -352,7 +352,10 @@ def _normalize_root_directory(
             norm_clean = posixpath.dirname(norm_clean)
             if len(norm_clean) == 2 and norm_clean[1] == ":":
                 norm_clean += "/"
-        path_obj = Path(norm_clean)
+        try:
+            path_obj = Path(norm_clean)
+        except NotImplementedError:
+            path_obj = cast(Path, PurePosixPath(norm_clean))
         return path_obj, path_obj, normalize_lexical_posix(norm_clean)
 
     path_obj = Path(root)
@@ -360,6 +363,19 @@ def _normalize_root_directory(
         resolved_obj = path_obj.resolve()
     except (ValueError, OSError, RuntimeError):
         resolved_obj = path_obj
+    if not resolved_obj.is_absolute():
+        try:
+            abs_obj: Optional[Path] = Path(os.path.abspath(str(path_obj)))
+        except (ValueError, OSError, RuntimeError):
+            abs_obj = None
+        if abs_obj is not None:
+            resolved_obj = abs_obj
+            try:
+                cand = abs_obj.resolve()
+                if cand.is_absolute():
+                    resolved_obj = cand
+            except (ValueError, OSError, RuntimeError):
+                pass
 
     if resolved_obj.is_file() or (
         not resolved_obj.is_dir() and path_obj.suffix.lower() in (".py", ".ipynb")

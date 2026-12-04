@@ -4573,3 +4573,211 @@ def test_column_aware_enclosing_scope_pre_unpack_build_and_pep695_class_body_haz
                 }
             )
             assert "severed_closure_cell" in sc_tp["control_flow_hazards"], tp_src
+
+
+def test_class_body_strict_unit_locals_and_comprehension_or_iife_carriers() -> None:
+    """Verifies class-body strict function-local shadowing plus comprehension lambda and IIFE carrier propagation."""
+    from pydoppelgangerhunt.fixer import clear_dataflow_cache, inspect_single_unit_scope
+
+    # 1. PEP 227 class-body subroutine with stdlib builtin import or bare annotation shadows nested method read
+    for src, start_ln, end_ln, expect_haz in (
+        ("int = lambda s: 999\nclass Outer:\n    from builtins import int\n    def m(self):\n        return int('1')\n", 3, 5, True),
+        ("class Outer:\n    x: int\n    def m(self):\n        return x\nx = 999\n", 2, 4, True),
+        ("class Outer:\n    y: int\n    def m(self):\n        return 1\n", 2, 4, False),
+    ):
+        clear_dataflow_cache()
+        sc = inspect_single_unit_scope(
+            {"file": "cls.py", "kind": "subroutine", "start": start_ln, "end": end_ln, "source_text": src}
+        )
+        assert ("severed_closure_cell" in sc["control_flow_hazards"]) is expect_haz, src
+
+    # 2. Comprehension lambdas and immediately-invoked lambdas propagate carrier closure edges
+    carrier_cases = (
+        (
+            "def outer():\n    scale = 2\n    box = []\n"
+            "    fns = [lambda: box.append(lambda: scale) for _ in range(1)]\n"
+            "    fns[0]()\n    scale = 3\n    res = box[0]()\n    return res\n",
+            6,
+            7,
+            True,
+        ),
+        (
+            "def outer():\n    scale = 2\n    box = []\n    def cb():\n        return scale\n"
+            "    [(slot := (lambda: box.append(f))) for f in [cb]]\n"
+            "    slot()\n    scale = 3\n    res = box[0]()\n    return res\n",
+            8,
+            9,
+            True,
+        ),
+        (
+            "def outer():\n    scale = 2\n    box = []\n    def cb():\n        return scale\n"
+            "    (lambda x: box.append(x))(cb)\n    scale = 3\n    res = box[0]()\n    return res\n",
+            7,
+            8,
+            True,
+        ),
+        (
+            "def outer():\n    scale = 2\n    box = []\n    def cb():\n        return 99\n"
+            "    (lambda x: box.append(x))(cb)\n    scale = 3\n    res = box[0]()\n    return res\n",
+            7,
+            8,
+            False,
+        ),
+    )
+    for src, s_ln, e_ln, expect_haz in carrier_cases:
+        clear_dataflow_cache()
+        sc = inspect_single_unit_scope(
+            {"file": "car.py", "kind": "subroutine", "start": s_ln, "end": e_ln, "source_text": src}
+        )
+        assert ("severed_closure_cell" in sc["control_flow_hazards"]) is expect_haz, src
+
+
+def test_except_handler_unbinding_and_receiver_or_nested_class_closure_propagation() -> None:
+    """Verifies PEP 3110 handler unbinding for enclosed callables, transitive sibling refs, and nested class chains."""
+    from pydoppelgangerhunt.fixer import clear_dataflow_cache, inspect_single_unit_scope
+
+    # 1. Nested callable inside except-as observes PEP 3110 unbinding after handler exit
+    src_exc_sub = (
+        "def outer(flag):\n    try:\n        raise ValueError('boom')\n"
+        "    except ValueError as e:\n        def inner():\n            if flag:\n"
+        "                msg = str(e)\n            else:\n                msg = ''\n"
+        "            return msg\n    return inner()\n"
+    )
+    clear_dataflow_cache()
+    sc_exc = inspect_single_unit_scope(
+        {"file": "e.py", "kind": "subroutine", "start": 6, "end": 9, "source_text": src_exc_sub}
+    )
+    assert sc_exc["is_control_flow_safe"] is False
+
+    # Negative control: synchronous subroutine directly inside except-as sees bound e
+    src_exc_direct = (
+        "def outer(flag):\n    try:\n        raise ValueError('boom')\n"
+        "    except ValueError as e:\n        if flag:\n            msg = str(e)\n"
+        "        else:\n            msg = ''\n        return msg\n"
+    )
+    clear_dataflow_cache()
+    sc_direct = inspect_single_unit_scope(
+        {"file": "e2.py", "kind": "subroutine", "start": 5, "end": 8, "source_text": src_exc_direct}
+    )
+    assert sc_direct["is_control_flow_safe"] is True
+
+    # 2. Receiver methods, call-arg lambdas, and nested derived classes propagate sibling nonlocal mutations
+    sib_cases = (
+        (
+            "def outer():\n    scale = 2\n    def bump():\n        nonlocal scale\n        scale += 10\n"
+            "    class Box:\n        def trigger(self):\n            bump()\n"
+            "        def run(self, bump=None):\n            a = scale\n            self.trigger()\n"
+            "            b = scale\n            return a, b\n    return Box().run()\n",
+            10,
+            12,
+            True,
+        ),
+        (
+            "def outer():\n    scale = 2\n    def bump():\n        nonlocal scale\n        scale += 10\n"
+            "    def worker(cb, bump=None):\n        a = scale\n        cb()\n        b = scale\n"
+            "        return a, b\n    return worker(lambda: bump())\n",
+            7,
+            9,
+            True,
+        ),
+        (
+            "def outer():\n    scale = 2\n    class Outer:\n        class Base:\n"
+            "            def bump(self):\n                nonlocal scale\n                scale += 10\n"
+            "        class Child(Base):\n            def run(self):\n                a = scale\n"
+            "                self.bump()\n                b = scale\n                return a, b\n"
+            "    return Outer.Child().run()\n",
+            10,
+            12,
+            True,
+        ),
+    )
+    for src, s_ln, e_ln, expect_haz in sib_cases:
+        clear_dataflow_cache()
+        sc = inspect_single_unit_scope(
+            {"file": "sib.py", "kind": "subroutine", "start": s_ln, "end": e_ln, "source_text": src}
+        )
+        assert ("severed_closure_cell" in sc["control_flow_hazards"]) is expect_haz, src
+
+    # 3. Conditionally evaluated expression inputs unprebound at module or class-in-function scope
+    mod_src = "items = []\nif items:\n    scale = 2\nres = [item * scale for item in items]\n"
+    mod_t = ast.parse(mod_src)
+    comp = mod_t.body[2].value  # type: ignore[attr-defined]
+    clear_dataflow_cache()
+    sc_mod = inspect_single_unit_scope(
+        {
+            "file": "m.py",
+            "kind": "comprehension",
+            "start": comp.lineno,
+            "end": comp.end_lineno,
+            "start_col": comp.col_offset,
+            "end_col": comp.end_col_offset,
+            "source_text": mod_src,
+            "source_code": "[item * scale for item in items]",
+        },
+        tree=mod_t,
+        allow_disk_read=False,
+    )
+    assert sc_mod["is_control_flow_safe"] is False
+
+    cls_src = "def outer(flag):\n    class Config:\n        if flag:\n            x = 10\n        res = (x + 1 + 2) if flag else 0\n    return Config.res\n"
+    cls_t = ast.parse(cls_src)
+    ex = cls_t.body[0].body[0].body[1].value  # type: ignore[attr-defined]
+    clear_dataflow_cache()
+    sc_cls = inspect_single_unit_scope(
+        {
+            "file": "c.py",
+            "kind": "complex_expr",
+            "start": ex.lineno,
+            "end": ex.end_lineno,
+            "start_col": ex.col_offset,
+            "end_col": ex.end_col_offset,
+            "source_text": cls_src,
+            "source_code": "(x + 1 + 2) if flag else 0",
+        },
+        tree=cls_t,
+        allow_disk_read=False,
+    )
+    assert sc_cls["is_control_flow_safe"] is False
+
+    # Negative control: definitely pre-bound module variable stays safe
+    safe_mod_src = "items = [1, 2]\nscale = 2\nres = [item * scale for item in items]\n"
+    safe_t = ast.parse(safe_mod_src)
+    safe_comp = safe_t.body[2].value  # type: ignore[attr-defined]
+    clear_dataflow_cache()
+    sc_safe = inspect_single_unit_scope(
+        {
+            "file": "ok.py",
+            "kind": "comprehension",
+            "start": safe_comp.lineno,
+            "end": safe_comp.end_lineno,
+            "start_col": safe_comp.col_offset,
+            "end_col": safe_comp.end_col_offset,
+            "source_text": safe_mod_src,
+            "source_code": "[item * scale for item in items]",
+        },
+        tree=safe_t,
+        allow_disk_read=False,
+    )
+    assert sc_safe["is_control_flow_safe"] is True
+
+    # Negative control: class-body definitely pre-bound attribute stays safe despite later module assignment
+    safe_cls_src = "class C:\n    flag = True\n    scale = 2\n    res = scale if flag else 0\n\nscale = 99\n"
+    safe_cls_t = ast.parse(safe_cls_src)
+    safe_ex = safe_cls_t.body[0].body[2].value  # type: ignore[attr-defined]
+    clear_dataflow_cache()
+    sc_safe_cls = inspect_single_unit_scope(
+        {
+            "file": "ok_cls.py",
+            "kind": "complex_expr",
+            "start": safe_ex.lineno,
+            "end": safe_ex.end_lineno,
+            "start_col": safe_ex.col_offset,
+            "end_col": safe_ex.end_col_offset,
+            "source_text": safe_cls_src,
+            "source_code": "scale if flag else 0",
+            "source_lines_is_sliced": False,
+        },
+        tree=safe_cls_t,
+        allow_disk_read=False,
+    )
+    assert sc_safe_cls["is_control_flow_safe"] is True

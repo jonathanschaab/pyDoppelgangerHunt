@@ -176,6 +176,7 @@ def _eval_comp_body_pass(
     *,
     extra_non_suppressing_ctx_managers: AbstractSet[str],
     _comp_depth: int,
+    g0_iter_prov: Optional[_SuppressProvenance] = None,
 ) -> _SuppressProvenance:
     """Evaluates one conservative iteration of comprehension clauses after generators[0].iter."""
     cur = prov
@@ -183,7 +184,7 @@ def _eval_comp_body_pass(
     comp_targets: Set[str] = set()
     for idx, gen in enumerate(comp.generators):
         if idx > 0:
-            cur = _update_suppress_provenance_from_expr_walrus(
+            cur, gen_mid = _update_suppress_provenance_from_expr_walrus_with_mid(
                 (gen.iter,),
                 cur,
                 allow_positive=False,
@@ -194,7 +195,14 @@ def _eval_comp_body_pass(
                 gen.is_async or not _is_pure_literal_iter_expr(gen.iter)
             ):
                 cur = cur.apply_cross_scope_invalidation()
-        iter_prov = cur
+                gen_mid = gen_mid.merge_branch_conservative(cur)
+            iter_prov = gen_mid.merge_branch_conservative(cur)
+        else:
+            iter_prov = (
+                cur
+                if g0_iter_prov is None
+                else g0_iter_prov.merge_branch_conservative(cur)
+            )
         tgt_exprs = tuple(_iter_comp_target_eval_exprs(gen.target))
         if tgt_exprs:
             cur = _update_suppress_provenance_from_expr_walrus(
@@ -235,15 +243,15 @@ def _eval_comp_body_pass(
     return _restore_comp_local_names(out, prov, comp_targets)
 
 
-def _update_suppress_provenance_from_expr_walrus(
+def _update_suppress_provenance_from_expr_walrus_with_mid(
     expr_roots: Iterable[ast.AST],
     prov: _SuppressProvenance,
     *,
     allow_positive: bool = True,
     extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
     _comp_depth: int = 0,
-) -> _SuppressProvenance:
-    """Updates provenance from walrus bindings and cross-scope calls/suspensions in evaluation order."""
+) -> Tuple[_SuppressProvenance, _SuppressProvenance]:
+    """Returns (post_prov, mid_prov) capturing both final and intermediate states across expression evaluation."""
     # Phase codes:
     # 0 = visit node
     # 1 = bind NamedExpr target
@@ -254,6 +262,7 @@ def _update_suppress_provenance_from_expr_walrus(
         (root, allow_positive, 0) for root in reversed(tuple(expr_roots))
     ]
     call_func_provs: Dict[int, _SuppressProvenance] = {}
+    mid_prov = prov
     while w_stack:
         w_curr, cur_allow_pos, phase = w_stack.pop()
         if phase == 2:
@@ -265,10 +274,12 @@ def _update_suppress_provenance_from_expr_walrus(
                 w_curr, callee_prov
             ):
                 prov = prov.apply_cross_scope_invalidation()
+                mid_prov = mid_prov.merge_branch_conservative(prov)
             continue
         if phase == 4:
             if prov.cross_scope_mutated:
                 prov = prov.apply_cross_scope_invalidation()
+                mid_prov = mid_prov.merge_branch_conservative(prov)
             continue
         if phase == 1:
             if isinstance(w_curr, ast.NamedExpr) and isinstance(
@@ -291,14 +302,16 @@ def _update_suppress_provenance_from_expr_walrus(
                     if cur_allow_pos
                     else prov.merge_branch_conservative(bound_prov)
                 )
+                mid_prov = mid_prov.merge_branch_conservative(prov)
             continue
         if isinstance(w_curr, _COMPREHENSION_TYPES):
             is_genexp = isinstance(w_curr, ast.GeneratorExp)
             if _comp_body_has_named_expr(w_curr):
                 if _comp_depth < 6:
+                    g0_iter_mid: Optional[_SuppressProvenance] = None
                     if w_curr.generators:
                         g0 = w_curr.generators[0]
-                        prov = _update_suppress_provenance_from_expr_walrus(
+                        prov, g0_iter_mid = _update_suppress_provenance_from_expr_walrus_with_mid(
                             (g0.iter,),
                             prov,
                             allow_positive=cur_allow_pos,
@@ -309,6 +322,8 @@ def _update_suppress_provenance_from_expr_walrus(
                             g0.is_async or not _is_pure_literal_iter_expr(g0.iter)
                         ):
                             prov = prov.apply_cross_scope_invalidation()
+                            g0_iter_mid = g0_iter_mid.merge_branch_conservative(prov)
+                        mid_prov = mid_prov.merge_branch_conservative(g0_iter_mid)
                     comp_entry = prov
                     converged = False
                     for _ in range(8):
@@ -317,6 +332,7 @@ def _update_suppress_provenance_from_expr_walrus(
                             comp_entry,
                             extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
                             _comp_depth=_comp_depth,
+                            g0_iter_prov=g0_iter_mid,
                         )
                         back_edge = comp_entry.merge_branch_conservative(iter_prov)
                         if back_edge == comp_entry:
@@ -333,6 +349,7 @@ def _update_suppress_provenance_from_expr_walrus(
                         if t_name not in comp_entry.suppressors:
                             comp_entry = comp_entry.with_suspicious_alias(t_name)
                 prov = comp_entry
+                mid_prov = mid_prov.merge_branch_conservative(prov)
                 continue
             if isinstance(w_curr, ast.DictComp):
                 w_stack.append((w_curr.value, False, 0))
@@ -409,7 +426,25 @@ def _update_suppress_provenance_from_expr_walrus(
         for ch in reversed(tuple(ast.iter_child_nodes(w_curr))):
             if not isinstance(ch, ast.stmt):
                 w_stack.append((ch, cur_allow_pos, 0))
-    return prov
+    return prov, mid_prov
+
+
+def _update_suppress_provenance_from_expr_walrus(
+    expr_roots: Iterable[ast.AST],
+    prov: _SuppressProvenance,
+    *,
+    allow_positive: bool = True,
+    extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
+    _comp_depth: int = 0,
+) -> _SuppressProvenance:
+    """Updates provenance from walrus bindings and cross-scope calls/suspensions in evaluation order."""
+    return _update_suppress_provenance_from_expr_walrus_with_mid(
+        expr_roots,
+        prov,
+        allow_positive=allow_positive,
+        extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+        _comp_depth=_comp_depth,
+    )[0]
 
 
 def _bind_expr_target_provenance(
@@ -435,7 +470,9 @@ def _bind_expr_target_provenance(
     )
     if _is_direct_suppressor_expr(value_expr, prov):
         return out_prov.with_suppressor(
-            name, allow_positive=allow_positive, imported_qualname=target_qual
+            name,
+            allow_positive=allow_positive,
+            imported_qualname=(None if isinstance(value_expr, ast.Call) else target_qual),
         )
     if value_expr is not None:
         matched_wc = (
@@ -460,10 +497,21 @@ def _bind_expr_target_provenance(
             and value_expr.id not in prov.suppressors
         ):
             is_pure_inst = _is_pure_non_mutating_ctx_expr(value_expr, prov)
+            inst_qual = target_qual or wc_qual
+            if (
+                inst_qual is None
+                and allow_positive
+                and isinstance(value_expr, ast.Name)
+                and value_expr.id in prov.non_suppressor_instances
+            ):
+                for alias, qual in prov.imported_symbols:
+                    if alias == value_expr.id and qual:
+                        inst_qual = qual
+                        break
             return out_prov.with_non_suppressor_instance(
                 name,
                 allow_positive=allow_positive,
-                imported_qualname=target_qual or wc_qual,
+                imported_qualname=inst_qual,
                 wildcard_pattern=matched_wc,
                 is_pure_non_mutating=is_pure_inst,
             )
@@ -507,13 +555,13 @@ def _snapshot_rhs_expr_provs(
     """Evaluates value_expr left-to-right, snapshotting per-element and call-callee provenance."""
     snapshots: Dict[int, _SuppressProvenance] = {}
     if _depth > 32:
-        post = _advance_prov_through_exprs(
+        post, mid = _update_suppress_provenance_from_expr_walrus_with_mid(
             (value_expr,),
             prov,
             allow_positive=allow_positive,
             extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
         )
-        snapshots[id(value_expr)] = post
+        snapshots[id(value_expr)] = mid
         return post, snapshots
     if isinstance(value_expr, ast.NamedExpr):
         val_post, val_snaps = _snapshot_rhs_expr_provs(
@@ -544,17 +592,16 @@ def _snapshot_rhs_expr_provs(
         snapshots[id(value_expr)] = val_head_prov
         return post, snapshots
     if isinstance(value_expr, ast.Call):
-        func_prov = _advance_prov_through_exprs(
+        func_prov, func_mid = _update_suppress_provenance_from_expr_walrus_with_mid(
             (value_expr.func,),
             prov,
             allow_positive=allow_positive,
             extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
         )
-        snapshots[id(value_expr)] = func_prov
         arg_exprs = tuple(value_expr.args) + tuple(
             kw.value for kw in value_expr.keywords if kw.value is not None
         )
-        post = _advance_prov_through_exprs(
+        post, arg_mid = _update_suppress_provenance_from_expr_walrus_with_mid(
             arg_exprs,
             func_prov,
             allow_positive=allow_positive,
@@ -564,6 +611,16 @@ def _snapshot_rhs_expr_provs(
             value_expr, func_prov
         ):
             post = post.apply_cross_scope_invalidation()
+        if isinstance(
+            value_expr.func, (ast.Name, ast.Attribute)
+        ) and _is_proven_non_suppressing_call(
+            value_expr,
+            func_prov,
+            extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+        ):
+            snapshots[id(value_expr)] = func_prov
+        else:
+            snapshots[id(value_expr)] = func_mid.merge_branch_conservative(arg_mid)
         return post, snapshots
     if isinstance(value_expr, (ast.Tuple, ast.List)):
         cur_prov = prov
@@ -584,13 +641,13 @@ def _snapshot_rhs_expr_provs(
             merged_prov = merged_prov.merge_branch_conservative(cur_prov)
         snapshots[id(value_expr)] = merged_prov
         return cur_prov, snapshots
-    post = _advance_prov_through_exprs(
+    post, mid = _update_suppress_provenance_from_expr_walrus_with_mid(
         (value_expr,),
         prov,
         allow_positive=allow_positive,
         extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
     )
-    snapshots[id(value_expr)] = post
+    snapshots[id(value_expr)] = mid
     return post, snapshots
 
 
@@ -750,6 +807,26 @@ def _advance_prov_through_opt_expr(
     )
 
 
+def _advance_prov_through_match_subject(
+    stmt: ast.AST,
+    prov: _SuppressProvenance,
+    *,
+    allow_positive: bool,
+    extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
+) -> Tuple[_SuppressProvenance, _SuppressProvenance]:
+    """Evaluates a Match statement subject, returning (post_prov, conservative_subject_prov)."""
+    subj = getattr(stmt, "subject", None)
+    if not isinstance(subj, ast.AST):
+        return prov, prov
+    post_prov, subj_mid = _update_suppress_provenance_from_expr_walrus_with_mid(
+        (subj,),
+        prov,
+        allow_positive=allow_positive,
+        extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
+    )
+    return post_prov, subj_mid.merge_branch_conservative(post_prov)
+
+
 def _is_literal_non_mutating_iter(expr: ast.AST) -> bool:
     """Returns True when iterating expr cannot invoke user __iter__/__next__ callbacks."""
     if isinstance(expr, ast.Constant):
@@ -801,8 +878,8 @@ def _advance_prov_through_for_header(
     extra_non_suppressing_ctx_managers: AbstractSet[str] = frozenset(),
 ) -> Tuple[_SuppressProvenance, _SuppressProvenance]:
     """Returns (post_iter_prov, post_target_prov) after evaluating a For/AsyncFor header."""
-    post_iter = _advance_prov_through_opt_expr(
-        stmt.iter,
+    post_iter, mid_iter = _update_suppress_provenance_from_expr_walrus_with_mid(
+        (stmt.iter,),
         prov,
         allow_positive=allow_positive,
         extra_non_suppressing_ctx_managers=extra_non_suppressing_ctx_managers,
@@ -811,7 +888,7 @@ def _advance_prov_through_for_header(
         isinstance(stmt, ast.AsyncFor) or not _is_literal_non_mutating_iter(stmt.iter)
     ):
         post_iter = post_iter.apply_cross_scope_invalidation()
-    iter_eval_prov = prov.merge_branch_conservative(post_iter)
+    iter_eval_prov = mid_iter.merge_branch_conservative(post_iter)
     leaf_mode = _classify_iter_target_leaf_mode(stmt.iter, stmt.target, iter_eval_prov)
     post_target = _advance_prov_through_target_leaves(
         (stmt.target,),

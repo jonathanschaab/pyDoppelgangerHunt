@@ -1888,8 +1888,8 @@ def _analyze_simple_non_terminating_stmt(
                 eff_nonlocals = cls_nonlocals - ctx.fn_globals
                 cls_res = _analyze_block_assignment_impl(
                     stmt.body,
-                    definite=definite,
-                    conditional=conditional,
+                    definite=set(definite),
+                    conditional=set(conditional),
                     may_deleted=may_del,
                     must_deleted=must_del,
                     live_in_deleted=live_in_del,

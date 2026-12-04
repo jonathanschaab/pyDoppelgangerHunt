@@ -1642,12 +1642,14 @@ def _collect_host_missing_imports(
     sym_visitor = _run_helper_symbol_visitor(helper_tree)
     if sym_visitor is None:
         free_names: Set[str] = set()
+        body_free_names: Set[str] = set()
         header_only_free_names: Set[str] = set()
         module_defined_in_helper: Set[str] = set()
         helper_local_imported_names: Set[str] = set()
     else:
         free_names = sym_visitor.free_names
-        header_only_free_names = sym_visitor.header_free_names - sym_visitor.body_free_names
+        body_free_names = sym_visitor.body_free_names
+        header_only_free_names = sym_visitor.header_free_names - body_free_names
         module_defined_in_helper = sym_visitor.module_defined_names
         helper_local_imported_names = sym_visitor.local_imported_names
     is_same_file_host = (
@@ -1655,6 +1657,26 @@ def _collect_host_missing_imports(
         and len(source_texts) == 1
         and _unpack_source_item(source_texts[0])[0] == host_plan.orig_text
     )
+    user_ann_typing_names: Set[str] = set()
+    if is_same_file_host:
+        for sc in all_user_scopes:
+            if not isinstance(sc, dict):
+                continue
+            ann_strs: List[str] = [
+                p["type"]
+                for p in (sc.get("param_details") or ())
+                if isinstance(p, dict) and isinstance(p.get("type"), str)
+            ]
+            if isinstance(sc.get("return_type"), str):
+                ann_strs.append(sc["return_type"])
+            for ann_str in ann_strs:
+                stripped_ann = ann_str.strip()
+                if stripped_ann:
+                    parsed_ann = safe_parse_ast(stripped_ann, mode="eval")
+                    if isinstance(parsed_ann, ast.Expression):
+                        _collect_typing_names_from_annotation(
+                            parsed_ann.body, user_ann_typing_names
+                        )
 
     source_bound_names: Set[str] = (
         set(local_import_stmts.keys()) | helper_local_imported_names
@@ -1664,7 +1686,9 @@ def _collect_host_missing_imports(
         source_bound_names.update(s_defs)
 
     class_scoped_ignored = class_tp_defs | (class_header_defs & header_only_free_names)
-    synthesized_typing_set = (_SYNTHESIZED_TYPING_SYMBOLS & set(needed_typing)) - non_typing_symbols
+    typing_annotation_symbols = (
+        set(needed_typing) & (header_only_free_names | _SYNTHESIZED_TYPING_SYMBOLS)
+    ) - non_typing_symbols
     ignored_names = (
         (_BUILTIN_NAMES - source_bound_names)
         | (module_defined_in_helper - free_names)
@@ -1673,6 +1697,7 @@ def _collect_host_missing_imports(
     )
     symbol_to_stmt: Dict[str, str] = dict(local_import_stmts)
     source_hoisted_symbols: Set[str] = set()
+    same_file_guarded_symbols: Set[str] = set()
 
     symbols_to_check = set(free_names) | (helper_local_imported_names & source_bound_names)
     for loaded_name in sorted(symbols_to_check):
@@ -1696,20 +1721,26 @@ def _collect_host_missing_imports(
             host_imported=host_imported,
             host_defs=host_defs,
             host_mod=host_mod,
-            allow_unresolved_typing=loaded_name in synthesized_typing_set,
+            allow_unresolved_typing=loaded_name in typing_annotation_symbols,
         )
         if agreed_stmt is not None:
             symbol_to_stmt[loaded_name] = agreed_stmt
-            if (
+            is_same_file_guarded_only = is_same_file_host and any(
+                loaded_name in s_info[0].guarded_names
+                and loaded_name not in s_info[0].unconditional_names
+                for s_info in source_info
+            )
+            if is_same_file_guarded_only:
+                if (
+                    loaded_name not in _SYNTHESIZED_TYPING_SYMBOLS
+                    or needs_future
+                    or loaded_name in user_ann_typing_names
+                    or loaded_name in body_free_names
+                ):
+                    same_file_guarded_symbols.add(loaded_name)
+            elif (
                 loaded_name not in helper_local_imported_names
                 or loaded_name in free_names
-            ) and not (
-                is_same_file_host
-                and any(
-                    loaded_name in s_info[0].guarded_names
-                    and loaded_name not in s_info[0].unconditional_names
-                    for s_info in source_info
-                )
             ):
                 source_hoisted_symbols.add(loaded_name)
 
@@ -1731,6 +1762,7 @@ def _collect_host_missing_imports(
         if s not in host_imported
         and s not in non_typing_symbols
         and s not in source_hoisted_symbols
+        and s not in same_file_guarded_symbols
     ]
     if missing_typing:
         missing.append(f"from typing import {', '.join(sorted(missing_typing))}")

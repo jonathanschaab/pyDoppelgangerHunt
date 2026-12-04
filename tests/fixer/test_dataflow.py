@@ -5590,3 +5590,122 @@ def test_class_while_del_nested_class_init_and_decorated_scope_live_ins() -> Non
         {"file": "m.py", "kind": "subroutine", "start": 3, "end": 4, "source_text": undec_src}
     )
     assert "f" not in sc_undec["inputs"]
+
+
+@pytest.mark.parametrize(
+    ("src", "unit_line", "expect_read"),
+    [
+        pytest.param(
+            "def f():\n    x = 1\n    def g(a=x):\n        return a\n",
+            2,
+            True,
+            id="nested_def_default_reads_x",
+        ),
+        pytest.param(
+            "def f():\n    x = 1\n    @x\n    def g():\n        return 0\n",
+            2,
+            True,
+            id="nested_def_decorator_reads_x",
+        ),
+        pytest.param(
+            "def f():\n    x = 1\n    cb = lambda a=x: a\n",
+            2,
+            True,
+            id="lambda_default_reads_x",
+        ),
+        pytest.param(
+            "def f():\n    x = 1\n    def g(x=0):\n        return x\n",
+            2,
+            False,
+            id="control_param_shadowing_without_default_read",
+        ),
+    ],
+)
+def test_downstream_reads_nested_def_and_lambda_header_expressions(
+    src: str, unit_line: int, expect_read: bool
+) -> None:
+    """Verifies downstream read traversal visits nested function/lambda header expressions before entering bodies."""
+    clear_dataflow_cache()
+    reads = collect_downstream_read_names(src, {"start": unit_line, "end": unit_line}, {"x"})
+    assert reads is not None
+    assert ("x" in reads) is expect_read
+
+
+@pytest.mark.parametrize(
+    ("src", "unit_line", "expect_read"),
+    [
+        pytest.param(
+            "x = 1\n_ = [eval for eval in [1]]\nres = eval('x')\n",
+            1,
+            True,
+            id="comprehension_target_does_not_shadow_module_eval",
+        ),
+        pytest.param(
+            "x = 1\nassert (eval := lambda s: s)\nres = eval('x')\n",
+            1,
+            True,
+            id="assert_walrus_shadow_isolated_from_following_eval",
+        ),
+        pytest.param(
+            "x = 1\ny: (eval := lambda s: s)\nres = eval('x')\n",
+            1,
+            True,
+            id="annassign_annotation_walrus_shadow_isolated",
+        ),
+        pytest.param(
+            "eval = lambda s: s\nx = 1\nclass C:\n    global eval\n    del eval\nres = eval('x')\n",
+            2,
+            True,
+            id="class_body_global_del_unshadows_eval",
+        ),
+        pytest.param(
+            "eval = lambda s: s\nx = 1\nres = eval('x')\n",
+            2,
+            False,
+            id="control_active_module_shadow_suppresses_eval_read",
+        ),
+    ],
+)
+def test_downstream_reads_dynamic_builtin_shadow_isolation_and_class_global_del(
+    src: str, unit_line: int, expect_read: bool
+) -> None:
+    """Verifies module-level dynamic-builtin shadow tracking isolates comprehensions/assert/annassign and honors class global del."""
+    clear_dataflow_cache()
+    reads = collect_downstream_read_names(src, {"start": unit_line, "end": unit_line}, {"x"})
+    assert reads is not None
+    assert ("x" in reads) is expect_read
+
+
+def test_class_body_loop_break_after_del_exposes_outer_downstream_read() -> None:
+    """Verifies a class-body loop that deletes a class attr and breaks exposes the outer binding to post-loop reads."""
+    clear_dataflow_cache()
+    src_break = (
+        "def outer(items):\n"
+        "    x = 10\n"
+        "    class C:\n"
+        "        x = 1\n"
+        "        for i in items:\n"
+        "            del x\n"
+        "            if i:\n"
+        "                break\n"
+        "            x = 2\n"
+        "        y = x\n"
+        "    return C.y\n"
+    )
+    reads_break = collect_downstream_read_names(src_break, {"start": 2, "end": 2}, {"x"})
+    assert reads_break == {"x"}
+
+    # Negative control: without break, x is always restored before loop exit so outer x is shadowed
+    src_no_break = (
+        "def outer(items):\n"
+        "    x = 10\n"
+        "    class C:\n"
+        "        x = 1\n"
+        "        for i in items:\n"
+        "            del x\n"
+        "            x = 2\n"
+        "        y = x\n"
+        "    return C.y\n"
+    )
+    reads_no_break = collect_downstream_read_names(src_no_break, {"start": 2, "end": 2}, {"x"})
+    assert reads_no_break == set()

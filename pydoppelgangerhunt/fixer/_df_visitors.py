@@ -24,6 +24,7 @@ from typing import (
 
 from pydoppelgangerhunt._ast_compat import is_trystar_node
 from pydoppelgangerhunt.parser import (
+    iter_func_def_annotation_nodes,
     iter_nested_scope_header_nodes,
     iter_shallow_scope_nodes,
 )
@@ -38,6 +39,7 @@ from pydoppelgangerhunt.fixer._df_cfg import (  # pylint: disable=unused-import,
     _extract_type_param_names,
     _iter_target_leaves as _iter_target_leaves,
     _lower_compound_clauses,
+    _scan_stmts_shallow_exits,
 )
 
 _BUILTIN_NAMES: Set[str] = set(dir(builtins))
@@ -723,10 +725,19 @@ class _ClassScopeVisitor(_BaseScopeVisitor):
         for stmt in body:
             self.visit(stmt)
         body_stores = set(self.class_stores)
-        self.class_stores = before & body_stores
+        body_exits = _scan_stmts_shallow_exits(body)
+        orelse_dels = body_dels if body_exits.has_continue else set()
+        exit_dels = (
+            body_dels
+            if (body_exits.has_break or body_exits.has_continue)
+            else set()
+        )
+        self.class_stores = (before & body_stores) - orelse_dels
         for stmt in orelse:
             self.visit(stmt)
-        self.class_stores = before & body_stores & set(self.class_stores)
+        self.class_stores = (
+            before & body_stores & set(self.class_stores)
+        ) - exit_dels
 
     def visit_While(self, node: ast.While) -> None:
         self._visit_loop_stores(node.test, node.body, node.orelse)
@@ -1279,6 +1290,7 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
         self._module_fn_dyn_refs: Dict[str, Set[str]] = {}
         self._module_fn_callees: Dict[str, Set[str]] = {}
         self._activated_module_fn_refs: Set[str] = set()
+        self._active_class_globals: Set[str] = set()
 
     _DYNAMIC_READ_FUNCS = frozenset({"locals", "vars", "eval", "exec", "dir", "globals"})
     _MODULE_NESTED_DYNAMIC_FUNCS = frozenset({"globals", "eval", "exec", "vars"})
@@ -1309,7 +1321,11 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
         )
 
     def _record_module_shadow_names(self, names: Iterable[str]) -> None:
-        if self.is_module_scope and self._nonclass_killed is None:
+        if (
+            self.is_module_scope
+            and self._nonclass_killed is None
+            and self._in_comp_body == 0
+        ):
             for name in names:
                 if name in self._DYNAMIC_READ_FUNCS:
                     self._shadowed_dynamic_builtins.add(name)
@@ -1562,6 +1578,90 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
         n_end = getattr(node, "end_lineno", None) or getattr(node, "lineno", 0) or 0
         return n_start, n_end
 
+    @staticmethod
+    def _collect_direct_class_globals(stmts: Sequence[ast.AST]) -> Set[str]:
+        """Collects names declared `global` directly in a ClassDef body (excluding nested scopes)."""
+        return {
+            name
+            for curr in iter_shallow_scope_nodes(stmts)
+            if isinstance(curr, ast.Global)
+            for name in curr.names
+        }
+
+    @classmethod
+    def _collect_class_body_global_deletions(cls, stmts: Sequence[ast.AST]) -> Set[str]:
+        """Collects module-global names deleted synchronously inside a ClassDef (or nested ClassDef) body."""
+        cls_globals = cls._collect_direct_class_globals(stmts)
+        deleted: Set[str] = (
+            _collect_class_body_shallow_deletions(stmts) & cls_globals
+            if cls_globals
+            else set()
+        )
+        root_mod = ast.Module(body=[s for s in stmts if isinstance(s, ast.stmt)], type_ignores=[])
+        for container in (root_mod, *iter_shallow_scope_nodes(stmts)):
+            for child in ast.iter_child_nodes(container):
+                if isinstance(child, ast.ClassDef):
+                    deleted.update(cls._collect_class_body_global_deletions(child.body))
+        return deleted
+
+    def _visit_nested_scope_headers(
+        self,
+        node: Union[ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef],
+    ) -> None:
+        """Visits header expressions of a non-enclosing nested scope in the enclosing frame."""
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for dec in node.decorator_list:
+                self.visit(dec)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            for default in node.args.defaults:
+                self.visit(default)
+            for kw_default in node.args.kw_defaults:
+                if kw_default is not None:
+                    self.visit(kw_default)
+        tp_names = set(_extract_type_param_names(node))
+        if tp_names:
+            self._comp_targets.append(tp_names)
+        try:
+            if isinstance(node, ast.ClassDef):
+                for base in node.bases:
+                    self.visit(base)
+                for kw in node.keywords:
+                    self.visit(kw.value)
+            deferred_hdrs: List[ast.AST] = list(getattr(node, "type_params", ()))
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                deferred_hdrs.extend(iter_func_def_annotation_nodes(node))
+            if deferred_hdrs:
+                saved_shadow = set(self._shadowed_dynamic_builtins)
+                try:
+                    for hdr in deferred_hdrs:
+                        self.visit(hdr)
+                finally:
+                    self._shadowed_dynamic_builtins = saved_shadow
+        finally:
+            if tp_names:
+                self._comp_targets.pop()
+
+    def _record_nested_def_body_reads_and_dyn_refs(
+        self,
+        node: Union[ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef],
+    ) -> Optional[str]:
+        """Records free body reads and module dynamic-read refs for a nested scope definition."""
+        for name in _extract_nested_scope_free_reads(
+            node,
+            candidates=self.candidates,
+            include_header=False,
+            include_body=True,
+        ):
+            self._record_downstream_read(
+                name, ignore_class_kills=self._nonclass_killed is not None
+            )
+        name_attr = getattr(node, "name", None)
+        if self.is_module_scope and self._record_module_callable_dyn_refs(
+            node, (name_attr,) if isinstance(name_attr, str) else ()
+        ):
+            self._mark_dynamic_read()
+        return name_attr if isinstance(name_attr, str) else None
+
     def visit_FunctionDef(
         self,
         node: Union[ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef],
@@ -1573,23 +1673,8 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
                 if any(self._node_encloses_unit_span(h) for h in hdr_nodes):
                     for h in hdr_nodes:
                         self.visit(h)
-                    for name in _extract_nested_scope_free_reads(
-                        node,
-                        candidates=self.candidates,
-                        include_header=False,
-                        include_body=True,
-                    ):
-                        self._record_downstream_read(
-                            name, ignore_class_kills=self._nonclass_killed is not None
-                        )
-                    name_attr = getattr(node, "name", None)
-                    if self.is_module_scope:
-                        is_dyn = self._record_module_callable_dyn_refs(
-                            node, (name_attr,) if isinstance(name_attr, str) else ()
-                        )
-                        if is_dyn:
-                            self._mark_dynamic_read()
-                    if isinstance(name_attr, str) and self._nonclass_killed is None:
+                    name_attr = self._record_nested_def_body_reads_and_dyn_refs(node)
+                    if name_attr is not None and self._nonclass_killed is None:
                         self.outer_bound.add(name_attr)
                     return
         n_start, n_end = self._effective_def_span(node)
@@ -1598,35 +1683,11 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
             and self.u_end <= n_end
             and n_start < self.u_end
         )
+        if not is_whole_unit_def:
+            self._visit_nested_scope_headers(node)
         if self._should_inspect_read(node) and not is_whole_unit_def:
-            if self._nonclass_killed is not None:
-                for name in _extract_nested_scope_free_reads(
-                    node,
-                    candidates=self.candidates,
-                    include_header=True,
-                    include_body=False,
-                ):
-                    self._record_downstream_read(name)
-                for name in _extract_nested_scope_free_reads(
-                    node,
-                    candidates=self.candidates,
-                    include_header=False,
-                    include_body=True,
-                ):
-                    self._record_downstream_read(name, ignore_class_kills=True)
-            else:
-                free_reads = _extract_nested_scope_free_reads(
-                    node, candidates=self.candidates
-                )
-                for name in free_reads:
-                    self._record_downstream_read(name)
-            name_attr = getattr(node, "name", None)
-            if self.is_module_scope:
-                if self._record_module_callable_dyn_refs(
-                    node, (name_attr,) if isinstance(name_attr, str) else ()
-                ):
-                    self._mark_dynamic_read()
-            if isinstance(name_attr, str) and self._nonclass_killed is None:
+            name_attr = self._record_nested_def_body_reads_and_dyn_refs(node)
+            if name_attr is not None and self._nonclass_killed is None:
                 self.outer_bound.add(name_attr)
                 self._record_module_shadow_names((name_attr,))
             lineno = getattr(node, "lineno", None)
@@ -1672,16 +1733,23 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
             for kw in node.keywords:
                 self.visit(kw)
             prev_nonclass = self._nonclass_killed
+            prev_cls_globals = self._active_class_globals
             killed_before_class = set(self.killed)
             if self._nonclass_killed is None:
                 self._nonclass_killed = set(killed_before_class)
+            self._active_class_globals = self._collect_direct_class_globals(node.body)
             try:
                 for stmt in node.body:
                     self.visit(stmt)
             finally:
                 self._nonclass_killed = prev_nonclass
+                self._active_class_globals = prev_cls_globals
                 self.killed = killed_before_class
             return
+        if self.is_module_scope:
+            self._shadowed_dynamic_builtins.difference_update(
+                self._collect_class_body_global_deletions(node.body)
+            )
         self.visit_FunctionDef(node)
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
@@ -1689,6 +1757,11 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
             not self._should_inspect_read(node)
             and self._node_encloses_unit_span(node.body)
         ):
+            for default in node.args.defaults:
+                self.visit(default)
+            for kw_default in node.args.kw_defaults:
+                if kw_default is not None:
+                    self.visit(kw_default)
             killed_before = set(self.killed)
             try:
                 self.visit(node.body)
@@ -1752,7 +1825,11 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
         self._record_killed_targets(node.targets)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
-        self.visit(node.annotation)
+        saved_shadow = set(self._shadowed_dynamic_builtins)
+        try:
+            self.visit(node.annotation)
+        finally:
+            self._shadowed_dynamic_builtins = saved_shadow
         if node.value is not None:
             self.visit(node.value)
             self._record_dynamic_alias_binding(node.target, node.value)
@@ -1762,6 +1839,15 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
         else:
             self.visit(node.target)
 
+    def visit_Assert(self, node: ast.Assert) -> None:
+        saved_shadow = set(self._shadowed_dynamic_builtins)
+        try:
+            self.visit(node.test)
+            if node.msg is not None:
+                self.visit(node.msg)
+        finally:
+            self._shadowed_dynamic_builtins = saved_shadow
+
     def _record_delete_reads(self, target: ast.AST) -> None:
         """Records variables targeted for deletion as downstream reads if downstream of
         unit boundary."""
@@ -1769,7 +1855,10 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
             if isinstance(subnode, ast.Name) and isinstance(subnode.ctx, ast.Del):
                 if self._should_inspect_read(subnode):
                     self._record_downstream_read(subnode.id)
-                if self.is_module_scope and self._nonclass_killed is None:
+                if self.is_module_scope and (
+                    self._nonclass_killed is None
+                    or subnode.id in self._active_class_globals
+                ):
                     self._shadowed_dynamic_builtins.discard(subnode.id)
 
     def visit_Delete(self, node: ast.Delete) -> None:

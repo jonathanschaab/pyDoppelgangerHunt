@@ -84,6 +84,7 @@ from pydoppelgangerhunt.fixer._df_cell_receivers import (
     _collect_method_receiver_sibling_closures,
     _collect_propagated_prefix_closures,
     _extract_method_receiver_param,
+    _extract_resolved_carrier_closures,
     _find_enclosing_method_class_chain,
     _has_staticmethod_decorator,
     _has_unshadowed_single_builtin_decorator,
@@ -495,10 +496,13 @@ def _collect_comprehension_carrier_edges(
         (expr, base_targets) for expr in init_exprs
     ]
     comp_carriers: List[Tuple[ast.AST, frozenset[str]]] = []
+    comp_lambdas: List[Tuple[ast.Lambda, frozenset[str]]] = []
     while comp_sub_stack:
         sub, active_targets = comp_sub_stack.pop()
         if isinstance(sub, (ast.NamedExpr, ast.Call)):
             comp_carriers.append((sub, active_targets))
+        elif isinstance(sub, ast.Lambda):
+            comp_lambdas.append((sub, active_targets))
         if isinstance(sub, _COMPREHENSION_TYPES):
             sub_exprs, _ = _iter_comprehension_body_exprs_and_targets(sub)
             if sub.generators:
@@ -522,6 +526,42 @@ def _collect_comprehension_carrier_edges(
                 else ast.iter_child_nodes(sub)
             )
         )
+
+    def _emit_resolved_comp_targets(
+        eff_targets: Iterable[str],
+        matched_refs: AbstractSet[str],
+        *,
+        is_mut: bool,
+    ) -> None:
+        if not matched_refs:
+            return
+        resolved_reads: Set[str] = set()
+        resolved_muts: Set[str] = set()
+        resolved_loads: Set[str] = set()
+        resolved_calls: Set[str] = set()
+        for ref in matched_refs:
+            if ref in comp_target_closures:
+                resolved_reads.update(comp_target_closures[ref][0])
+                resolved_muts.update(comp_target_closures[ref][1])
+            resolved_loads.update(comp_target_loads.get(ref, ()))
+            resolved_calls.update(comp_target_calls.get(ref, ()))
+        for t_name in eff_targets:
+            if resolved_reads or resolved_muts:
+                bufs.sibling_closures.append(
+                    (t_name, set(resolved_reads), set(resolved_muts))
+                )
+            edge_srcs = set(resolved_loads)
+            if is_mut and (resolved_reads or resolved_muts):
+                edge_srcs.add(t_name)
+            if edge_srcs:
+                bufs.alias_edges.append(
+                    _CarrierEdge(t_name, frozenset(edge_srcs), is_mutation=is_mut)
+                )
+            if resolved_calls:
+                bufs.call_edges.append(
+                    _CarrierEdge(t_name, frozenset(resolved_calls), is_mutation=is_mut)
+                )
+
     for c_node, c_excluded in comp_carriers:
         c_ctx = (
             bufs.scope_ctx.with_extra_shadowed(c_excluded)
@@ -565,36 +605,52 @@ def _collect_comprehension_carrier_edges(
             c_reads, _, c_loads = _extract_carrier_value_closure_and_load_info(
                 c_values, c_ctx, called_names_out=c_calls
             )
-            matched_comp_refs = (c_loads | c_calls | c_reads) & c_excluded
-            if not matched_comp_refs:
+            _emit_resolved_comp_targets(
+                eff_targets, (c_loads | c_calls | c_reads) & c_excluded, is_mut=not is_reb
+            )
+    for lam_node, l_excluded in comp_lambdas:
+        l_ctx = (
+            bufs.scope_ctx.with_extra_shadowed(l_excluded)
+            if bufs.scope_ctx is not None
+            else None
+        )
+        lam_info = _extract_fn_outer_carrier_info(
+            lam_node, bufs.state.fn_globals, l_ctx
+        )
+        if not lam_info.direct_targets and not lam_info.alias_edges:
+            continue
+        lam_free = (
+            _extract_expr_scope_free_reads(lam_node, include_header=False)
+            if lam_info.direct_targets
+            else set()
+        )
+        _record_lambda_direct_carrier_targets(
+            lam_node,
+            lam_info,
+            bufs.sibling_closures,
+            bufs.alias_edges,
+            excluded_names=l_excluded,
+            fn_globals=bufs.state.fn_globals,
+            precomputed_free=lam_free,
+        )
+        if not l_excluded:
+            continue
+        if lam_info.direct_targets:
+            eff_direct = {
+                dt
+                for dt in lam_info.direct_targets
+                if dt not in l_excluded and dt not in bufs.state.fn_globals
+            }
+            if eff_direct:
+                _emit_resolved_comp_targets(
+                    eff_direct, lam_free & l_excluded, is_mut=True
+                )
+        for edge in lam_info.alias_edges:
+            if edge.target in l_excluded or edge.target in bufs.state.fn_globals:
                 continue
-            resolved_reads: Set[str] = set()
-            resolved_muts: Set[str] = set()
-            resolved_loads: Set[str] = set()
-            resolved_calls: Set[str] = set()
-            for ref in matched_comp_refs:
-                if ref in comp_target_closures:
-                    resolved_reads.update(comp_target_closures[ref][0])
-                    resolved_muts.update(comp_target_closures[ref][1])
-                resolved_loads.update(comp_target_loads.get(ref, ()))
-                resolved_calls.update(comp_target_calls.get(ref, ()))
-            is_mut = not is_reb
-            for t_name in eff_targets:
-                if resolved_reads or resolved_muts:
-                    bufs.sibling_closures.append(
-                        (t_name, set(resolved_reads), set(resolved_muts))
-                    )
-                edge_srcs = set(resolved_loads)
-                if is_mut and (resolved_reads or resolved_muts):
-                    edge_srcs.add(t_name)
-                if edge_srcs:
-                    bufs.alias_edges.append(
-                        _CarrierEdge(t_name, frozenset(edge_srcs), is_mutation=is_mut)
-                    )
-                if resolved_calls:
-                    bufs.call_edges.append(
-                        _CarrierEdge(t_name, frozenset(resolved_calls), is_mutation=is_mut)
-                    )
+            _emit_resolved_comp_targets(
+                (edge.target,), edge.sources & l_excluded, is_mut=edge.is_mutation
+            )
 
 
 def _record_lambda_direct_carrier_targets(
@@ -609,7 +665,16 @@ def _record_lambda_direct_carrier_targets(
 ) -> None:
     """Propagates outer-carrier direct_targets and alias_edges discovered inside a lambda body."""
     if lam_info.alias_edges:
-        alias_edges.extend(lam_info.alias_edges)
+        for edge in lam_info.alias_edges:
+            if edge.target in excluded_names or edge.target in fn_globals:
+                continue
+            eff_srcs = edge.sources - excluded_names
+            if eff_srcs:
+                alias_edges.append(
+                    _CarrierEdge(
+                        edge.target, frozenset(eff_srcs), is_mutation=edge.is_mutation
+                    )
+                )
     if not lam_info.direct_targets:
         return
     lam_free = (
@@ -617,12 +682,13 @@ def _record_lambda_direct_carrier_targets(
         if precomputed_free is not None
         else _extract_expr_scope_free_reads(lam_node, include_header=False)
     )
-    if not lam_free:
+    eff_free = lam_free - excluded_names
+    if not eff_free:
         return
     for dt in lam_info.direct_targets:
         if dt in excluded_names or dt in fn_globals:
             continue
-        sibling_closures.append((dt, set(lam_free), set()))
+        sibling_closures.append((dt, set(eff_free), set()))
         alias_edges.append(_CarrierEdge(dt, frozenset((dt,)), is_mutation=True))
 
 
@@ -1572,6 +1638,34 @@ def _record_helper_call_summary(
                 eff_callees.update(comp_target_loads.get(c_ref, ()))
             if comp_target_calls:
                 eff_callees.update(comp_target_calls.get(c_ref, ()))
+    func_expr: ast.AST = call_node.func
+    while isinstance(func_expr, ast.NamedExpr):
+        func_expr = func_expr.value
+    if (
+        isinstance(func_expr, ast.Lambda)
+        and bufs.helper_param_carriers is not None
+    ):
+        lam_info = _extract_fn_outer_carrier_info(
+            func_expr, bufs.state.fn_globals, eff_ctx
+        )
+        eff_edges = (
+            tuple(
+                edge
+                for edge in lam_info.param_target_edges
+                if edge[1] not in excluded_names and edge[1] not in bufs.state.fn_globals
+            )
+            if excluded_names
+            else lam_info.param_target_edges
+        )
+        if eff_edges:
+            synth_key = f"\x00lambda:{id(func_expr)}"
+            reg_info = (
+                lam_info._replace(param_target_edges=eff_edges)
+                if len(eff_edges) != len(lam_info.param_target_edges)
+                else lam_info
+            )
+            bufs.helper_param_carriers.setdefault(synth_key, []).append(reg_info)
+            eff_callees.add(synth_key)
     callee_names = tuple(sorted(eff_callees))
     if not callee_names:
         return
@@ -1992,16 +2086,11 @@ def _collect_direct_ctor_arg_closures(
                     *(kw.value for kw in curr.keywords if kw.value is not None),
                 ]
                 if arg_exprs:
-                    c_calls: Set[str] = set()
-                    c_reads, c_muts, c_loads = _extract_carrier_value_closure_and_load_info(
-                        arg_exprs, scope_ctx, called_names_out=c_calls
+                    c_reads, c_muts, _ = _extract_resolved_carrier_closures(
+                        arg_exprs, sib_map, scope_ctx=scope_ctx
                     )
                     reads.update(c_reads)
                     muts.update(c_muts)
-                    for ref in c_loads | c_calls:
-                        if ref in sib_map:
-                            reads.update(sib_map[ref][0])
-                            muts.update(sib_map[ref][1])
         stack.extend(ast.iter_child_nodes(curr))
     return reads, muts
 
@@ -2383,16 +2472,7 @@ def _collect_enclosed_fn_call_arg_closures(
     def _record_exprs_for_params(target_params: Iterable[str], exprs: Sequence[ast.AST]) -> None:
         if not exprs:
             return
-        c_calls: Set[str] = set()
-        c_reads, c_muts, c_loads = _extract_carrier_value_closure_and_load_info(
-            exprs, called_names_out=c_calls
-        )
-        eff_r = set(c_reads)
-        eff_m = set(c_muts)
-        for ref in c_loads | c_calls:
-            if ref in sib_map:
-                eff_r.update(sib_map[ref][0])
-                eff_m.update(sib_map[ref][1])
+        eff_r, eff_m, _ = _extract_resolved_carrier_closures(exprs, sib_map)
         if not eff_r and not eff_m:
             return
         for p_name in target_params:

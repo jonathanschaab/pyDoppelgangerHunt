@@ -118,6 +118,7 @@ from pydoppelgangerhunt.fixer.depgraph import (
 )
 from pydoppelgangerhunt.fixer.scope import (
     _normalize_receiver_attrs,
+    _normalize_receiver_kind,
     analyze_unit_variable_scope,
     resolve_unit_inferred_col_bounds,
 )
@@ -515,8 +516,9 @@ def _determine_unit_receiver_kind(
     )
     if fn:
         return _get_enclosing_receiver_kind(fn)
-    if unit.get("receiver_kind"):
-        return str(unit["receiver_kind"])
+    norm_rk = _normalize_receiver_kind(unit.get("receiver_kind"))
+    if norm_rk is not None:
+        return norm_rk
     if enc and unit.get("kind") not in non_method_kinds:
         return "instance"
     return "none"
@@ -1097,14 +1099,20 @@ def _resolve_pair_enclosing_context(
         and (fn1.get("receiver_param") or fn1.get("is_static"))
         and (fn2.get("receiver_param") or fn2.get("is_static"))
     )
-    for fn_meta, fn_k, u_eff in (
-        (fn1, fn1_kind, loaded.u1_eff),
-        (fn2, fn2_kind, loaded.u2_eff),
+    for enc_meta, fn_meta, fn_k, u_eff in (
+        (enc1, fn1, fn1_kind, loaded.u1_eff),
+        (enc2, fn2, fn2_kind, loaded.u2_eff),
     ):
+        if enc_meta:
+            if u_eff.get("enclosing_class") is None:
+                u_eff["enclosing_class"] = enc_meta["name"]
+            if u_eff.get("enclosing_class_start") is None:
+                u_eff["enclosing_class_start"] = enc_meta["start"]
         if fn_meta and fn_k in ("instance", "class") and u_eff.get("receiver_param") is None:
             u_eff["receiver_param"] = fn_meta.get("receiver_param")
-        if fn_k != "none" and u_eff.get("receiver_kind") is None:
-            u_eff["receiver_kind"] = fn_k
+        if fn_k != "none":
+            norm_rk = _normalize_receiver_kind(u_eff.get("receiver_kind"))
+            u_eff["receiver_kind"] = norm_rk if norm_rk is not None else fn_k
             if fn_k == "static":
                 u_eff["is_static"] = True
     if fn1 and fn2:

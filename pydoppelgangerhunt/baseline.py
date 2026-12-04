@@ -828,6 +828,40 @@ def _parse_structural_fingerprint(sfp: str) -> Tuple[str, str, str, str]:
     return "", "", "", ""
 
 
+def _fill_missing_hash_pair(h_a: str, h_b: str, p0: str, p1: str) -> Tuple[str, str]:
+    """Fills missing hash endpoints from a two-hash pair without duplicating an existing side."""
+    if not h_a and not h_b:
+        return p0, p1
+    if not h_b:
+        return h_a, (p1 if h_a == p0 else p0)
+    if not h_a:
+        return (p1 if h_b == p0 else p0), h_b
+    return h_a, h_b
+
+
+def _align_structural_fingerprint_hashes(
+    fa: str,
+    fb: str,
+    ha: str,
+    hb: str,
+    raw_sfp: str,
+) -> Tuple[str, str, str, str]:
+    """Aligns missing structural hashes (and empty file paths) from a structural_fingerprint."""
+    p_fa, p_ha, p_fb, p_hb = _parse_structural_fingerprint(raw_sfp)
+    p_fa = normalize_path_string(p_fa, strip_anchor=False)
+    p_fb = normalize_path_string(p_fb, strip_anchor=False)
+    if not fa and not fb:
+        fa, fb = p_fa, p_fb
+    fa_k = canonical_path_key(fa, strip_anchor=False)
+    fb_k = canonical_path_key(fb, strip_anchor=False)
+    p_fa_k = canonical_path_key(p_fa, strip_anchor=False)
+    p_fb_k = canonical_path_key(p_fb, strip_anchor=False)
+    if fa_k != fb_k and fa_k == p_fb_k and fb_k == p_fa_k:
+        p_ha, p_hb = p_hb, p_ha
+    ha, hb = _fill_missing_hash_pair(ha, hb, p_ha, p_hb)
+    return fa, fb, ha, hb
+
+
 def _extract_record_endpoint_data(
     item: Dict[str, Any],
 ) -> Tuple[str, str, str, str, str, str]:
@@ -848,20 +882,8 @@ def _extract_record_endpoint_data(
         nb = str(parsed.get("name_b") or "")
 
     raw_sfp = item.get("structural_fingerprint") or item.get("sfp")
-    if (not ha or not hb) and raw_sfp:
-        p_fa, p_ha, p_fb, p_hb = _parse_structural_fingerprint(str(raw_sfp))
-        p_fa = normalize_path_string(p_fa, strip_anchor=False)
-        p_fb = normalize_path_string(p_fb, strip_anchor=False)
-        if not fa and not fb:
-            fa, fb = p_fa, p_fb
-        if fa != fb and fa == p_fb and fb == p_fa:
-            parsed_ha, parsed_hb = p_hb, p_ha
-        else:
-            parsed_ha, parsed_hb = p_ha, p_hb
-        if not ha:
-            ha = parsed_ha
-        if not hb:
-            hb = parsed_hb
+    if (not ha or not hb) and isinstance(raw_sfp, str) and raw_sfp:
+        fa, fb, ha, hb = _align_structural_fingerprint_hashes(fa, fb, ha, hb, raw_sfp)
 
     return fa, na, ha, fb, nb, hb
 
@@ -1221,31 +1243,19 @@ def _match_exact_and_namespaced_passes(
     return None
 
 
-def _fill_missing_hash_pair(h_a: str, h_b: str, p0: str, p1: str) -> Tuple[str, str]:
-    """Fills missing hash endpoints from a two-hash pair without duplicating an existing side."""
-    if not h_a and not h_b:
-        return p0, p1
-    if not h_b:
-        return h_a, (p1 if h_a == p0 else p0)
-    if not h_a:
-        return (p1 if h_b == p0 else p0), h_b
-    return h_a, h_b
-
-
 def _extract_record_structural_hashes(rec: Dict[str, Any]) -> Tuple[str, str]:
     """Extracts endpoint structural hashes from explicit fields or fingerprint fallbacks."""
     h_a = str(rec.get("hash_a") or "")
     h_b = str(rec.get("hash_b") or "")
     raw_sfp = rec.get("structural_fingerprint")
     if (not h_a or not h_b) and isinstance(raw_sfp, str) and raw_sfp:
-        p_fa, p_ha, p_fb, p_hb = _parse_structural_fingerprint(raw_sfp)
-        fa = canonical_path_key(str(rec.get("file_a") or ""), strip_anchor=False)
-        fb = canonical_path_key(str(rec.get("file_b") or ""), strip_anchor=False)
-        p_fa_n = canonical_path_key(p_fa, strip_anchor=False)
-        p_fb_n = canonical_path_key(p_fb, strip_anchor=False)
-        if fa != fb and fa == p_fb_n and fb == p_fa_n:
-            p_ha, p_hb = p_hb, p_ha
-        h_a, h_b = _fill_missing_hash_pair(h_a, h_b, p_ha, p_hb)
+        _, _, h_a, h_b = _align_structural_fingerprint_hashes(
+            str(rec.get("file_a") or ""),
+            str(rec.get("file_b") or ""),
+            h_a,
+            h_b,
+            raw_sfp,
+        )
     if (not h_a or not h_b) and rec.get("pure_structural_fingerprint"):
         parts = str(rec["pure_structural_fingerprint"]).split(" <===> ")
         if len(parts) == 2:

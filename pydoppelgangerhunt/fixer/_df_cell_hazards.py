@@ -141,9 +141,11 @@ from pydoppelgangerhunt.fixer._df_cell_carriers import (  # pylint: disable=unus
 )
 from pydoppelgangerhunt.fixer._df_scope_ctx import (
     _EnclosingFnCellInfo,
+    _SpanBounds,
     _extract_root_target_names,
 )
 from pydoppelgangerhunt.fixer._df_cell_traversal import (
+    _analyze_enclosing_fn_cells,
     _build_enclosing_chain_cell_infos,
 )
 from pydoppelgangerhunt.fixer._df_cfg import (
@@ -159,6 +161,7 @@ from pydoppelgangerhunt.fixer._df_closures import (
     _extract_chain_nonlocals_and_outer_globals,
     _extract_comprehension_walrus_names,
     _extract_single_node_local_names,
+    _extract_strict_fn_local_names,
     _has_escaped_intra_unit_global_declarations,
     _has_wildcard_star_import,
     _resolve_immediate_scope_in_fn,
@@ -172,6 +175,7 @@ from pydoppelgangerhunt.fixer._df_span_index import (
     _resolve_unit_col_bounds,
 )
 from pydoppelgangerhunt.fixer._df_visitors import (
+    _BUILTIN_NAMES,
     _MAX_AST_RECURSION_DEPTH,
     _OuterExprVisitor,
     _collect_func_params as _extract_arg_names,
@@ -585,11 +589,21 @@ def _has_pep227_class_shadowed_input(
     if not isinstance(imm_scope, ast.ClassDef):
         return False
     unit_locals: Set[str] = (
-        _extract_single_node_local_names(
-            ast.Module(body=list(candidate_stmts), type_ignores=[]),
-            include_globals=False,
-            include_nonlocals=False,
-            include_self_name=False,
+        _extract_strict_fn_local_names(
+            ast.FunctionDef(
+                name="",
+                args=ast.arguments(
+                    posonlyargs=[],
+                    args=[],
+                    vararg=None,
+                    kwonlyargs=[],
+                    kw_defaults=[],
+                    kwarg=None,
+                    defaults=[],
+                ),
+                body=list(candidate_stmts),
+                decorator_list=[],
+            )
         )
         if include_unit_locals
         else set()
@@ -665,6 +679,18 @@ def _resolve_unit_hazard_anchor(
             and not ctx.is_subroutine
             and _extract_comprehension_walrus_names(
                 ast.Module(body=list(ctx.candidate_stmts), type_ignores=[])
+            )
+        ):
+            return _single_hazard_result("cell_severing")
+        if (
+            ctx.unit_kind in ("comprehension", "complex_expr")
+            and not ctx.is_subroutine
+            and eff_in
+            and _has_unprebound_scope_conditional_expr_input(
+                ctx,
+                eff_in,
+                _SpanBounds(ctx.u_start, ctx.u_end, u_start_col, u_end_col),
+                imm_cls=imm_top_scope if isinstance(imm_top_scope, ast.ClassDef) else None,
             )
         ):
             return _single_hazard_result("cell_severing")
@@ -2044,6 +2070,68 @@ def _has_unprebound_conditional_expr_input(
     return False
 
 
+def _has_unprebound_scope_conditional_expr_input(
+    ctx: _UnitClosureHazardContext,
+    eff_input_set: AbstractSet[str],
+    span: _SpanBounds,
+    *,
+    imm_cls: Optional[ast.ClassDef] = None,
+    chain_infos: Sequence[_EnclosingFnCellInfo] = (),
+    enclosing_scopes: Sequence[ast.AST] = (),
+    cond_inputs: Optional[AbstractSet[str]] = None,
+) -> bool:
+    """Rejects conditionally evaluated expression inputs not definitely bound in an enclosing module or class body."""
+    eff_cond = (
+        cond_inputs
+        if cond_inputs is not None
+        else _collect_conditionally_evaluated_expr_inputs(
+            ctx.candidate_stmts, eff_input_set
+        )
+    )
+    if not eff_cond:
+        return False
+    candidates = eff_cond - _BUILTIN_NAMES
+    if not candidates:
+        return False
+    mod_info: Optional[_EnclosingFnCellInfo] = (
+        _analyze_enclosing_fn_cells(
+            ctx.mod_tree,
+            span,
+            mod_tree=ctx.mod_tree,
+            strict_with_suppression=ctx.is_pedantic,
+            extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
+        )
+        if ctx.mod_tree is not None
+        else None
+    )
+    mod_pre_bound = mod_info.pre_bound if mod_info is not None else frozenset()
+    cls_pre_bound: AbstractSet[str] = frozenset()
+    if imm_cls is not None:
+        cls_info = _analyze_enclosing_fn_cells(
+            imm_cls,
+            span,
+            mod_tree=ctx.mod_tree,
+            enclosing_scopes=enclosing_scopes,
+            strict_with_suppression=ctx.is_pedantic,
+            extra_non_suppressing_ctx_managers=ctx.extra_non_suppressing_ctx_managers,
+        )
+        cls_pre_bound = cls_info.pre_bound
+        chain_locals: Set[str] = set()
+        for info in chain_infos:
+            chain_locals.update(info.fn_locals)
+        cls_unprebound = (cls_info.fn_locals | cls_info.pre_unbound) - cls_pre_bound
+        for var in candidates:
+            if var in cls_unprebound:
+                if var in chain_locals or var in mod_pre_bound:
+                    continue
+                return True
+    if not chain_infos and mod_info is not None:
+        mod_unprebound = (mod_info.fn_locals | mod_info.pre_unbound) - mod_pre_bound
+        if bool((candidates - cls_pre_bound) & mod_unprebound):
+            return True
+    return False
+
+
 def _evaluate_severed_closure_cell_hazard(
     ctx: _UnitClosureHazardContext,
 ) -> _ClosureHazardResult:
@@ -2110,7 +2198,31 @@ def _evaluate_severed_closure_cell_hazard(
         cond_expr_inputs = _collect_conditionally_evaluated_expr_inputs(
             ctx.candidate_stmts, facts_or_result.eff_input_set
         )
-        if _has_unprebound_conditional_expr_input(cond_expr_inputs, chain_infos):
+        imm_cls_node = (
+            facts_or_result.unit_enclosing_scopes[-1]
+            if facts_or_result.unit_enclosing_scopes
+            and isinstance(facts_or_result.unit_enclosing_scopes[-1], ast.ClassDef)
+            else None
+        )
+        if _has_unprebound_conditional_expr_input(
+            cond_expr_inputs, chain_infos
+        ) or (
+            imm_cls_node is not None
+            and _has_unprebound_scope_conditional_expr_input(
+                ctx,
+                facts_or_result.eff_input_set,
+                _SpanBounds(
+                    ctx.u_start,
+                    ctx.u_end,
+                    anchor_or_result.u_start_col,
+                    anchor_or_result.u_end_col,
+                ),
+                imm_cls=imm_cls_node,
+                chain_infos=chain_infos,
+                enclosing_scopes=facts_or_result.unit_enclosing_scopes[:-1],
+                cond_inputs=cond_expr_inputs,
+            )
+        ):
             return _single_hazard_result("cell_severing")
 
     captured_candidates = facts_or_result.intra_closure_reads & (

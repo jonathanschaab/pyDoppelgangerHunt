@@ -2908,3 +2908,74 @@ def test_class_body_conditional_nested_header_walrus_marks_conditional_live_in()
         {"file": "m.py", "kind": "compound_block", "start": 6, "end": 8, "source_text": no_walrus_src}
     )
     assert "conditional_live_in" not in sc_no_walrus["closure_hazard_reasons"]
+
+
+def test_future_annotations_and_class_comprehension_outer_iter_walrus(tmp_path: Path) -> None:
+    """Verifies postponed annotations skip nested runtime loads and class-body comp outer-iter walrus flags conditional_live_in."""
+    # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer import generate_refactoring_patch
+
+    # 1. Under `from __future__ import annotations`, TYPE_CHECKING-only nested annotations are not runtime inputs
+    future_src = (
+        "from __future__ import annotations\n"
+        "from typing import TYPE_CHECKING\n\n"
+        "if TYPE_CHECKING:\n"
+        "    from decimal import Decimal\n\n"
+        "def compute_a(items):\n"
+        "    def transform(x: Decimal) -> Decimal:\n"
+        "        return x * 2\n"
+        "    return [transform(i) for i in items]\n\n"
+        "def compute_b(items):\n"
+        "    def transform(x: Decimal) -> Decimal:\n"
+        "        return x * 2\n"
+        "    return [transform(i) for i in items]\n"
+    )
+    mod_file = tmp_path / "future_mod.py"
+    mod_file.write_text(future_src, encoding="utf-8")
+    u1 = {"file": str(mod_file), "name": "compute_a", "kind": "function", "start": 7, "end": 10}
+    u2 = {"file": str(mod_file), "name": "compute_b", "kind": "function", "start": 12, "end": 15}
+    s1 = inspect_single_unit_scope(u1)
+    assert "Decimal" not in s1["inputs"]
+    patch = generate_refactoring_patch([(1.0, u1, u2)], repo_root=str(tmp_path), replace_clones=True)
+    assert "_shared_compute_a_compute_b(items, Decimal)" not in patch
+
+    # Negative control: without `from __future__ import annotations`, nested annotations ARE evaluated at runtime
+    eager_src = (
+        "def compute_a(items):\n"
+        "    def transform(x: Decimal) -> Decimal:\n"
+        "        return x * 2\n"
+        "    return [transform(i) for i in items]\n"
+    )
+    s_eager = inspect_single_unit_scope(
+        {"file": "eager.py", "name": "compute_a", "kind": "function", "start": 1, "end": 4, "source_text": eager_src}
+    )
+    assert "Decimal" in s_eager["inputs"]
+
+    # 2. Class-body conditional comprehension outermost iterable walrus marks conditional_live_in
+    cls_comp_src = (
+        "class C:\n"
+        "    if cond:\n"
+        "        xs = [i for i in (seq := [1, 2, 3])]\n"
+        "    if flag:\n"
+        "        seq = [4]\n"
+        "    y = seq\n"
+    )
+    sc_comp = inspect_single_unit_scope(
+        {"file": "c.py", "kind": "subroutine", "start": 4, "end": 6, "source_text": cls_comp_src}
+    )
+    assert sc_comp["is_control_flow_safe"] is False
+    assert "conditional_live_in" in sc_comp["closure_hazard_reasons"]
+
+    # Negative control: comprehension without outer-iter walrus does not pre-bind seq
+    cls_comp_no_walrus = (
+        "class C:\n"
+        "    if cond:\n"
+        "        xs = [i for i in [1, 2, 3]]\n"
+        "    if flag:\n"
+        "        seq = [4]\n"
+        "    y = seq\n"
+    )
+    sc_no_walrus = inspect_single_unit_scope(
+        {"file": "c2.py", "kind": "subroutine", "start": 4, "end": 6, "source_text": cls_comp_no_walrus}
+    )
+    assert "conditional_live_in" not in sc_no_walrus["closure_hazard_reasons"]

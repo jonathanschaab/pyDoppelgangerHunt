@@ -3908,3 +3908,61 @@ def test_baseline_malformed_fingerprints_atomic_writes_and_repo_root_forwarding(
     assert _safe_bool(float("inf")) is False
     assert normalize_calibration_max_index_frequency({"max_index_frequency": "0"}) is None
     assert normalize_calibration_max_index_frequency({"max_index_frequency": "0.0"}) is None
+
+
+def test_structural_fingerprint_hash_alignment_across_case_and_reversed_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies structural fingerprint hash backfill aligns reversed and case-differing paths consistently."""
+    # pylint: disable=import-outside-toplevel,protected-access
+    import sys
+    from pydoppelgangerhunt.baseline import (
+        _extract_record_endpoint_data,
+        _extract_record_structural_hashes,
+        load_baseline,
+        prune_baseline,
+    )
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    rec_case = {
+        "file_a": "PkgB/Beta.py",
+        "file_b": "PkgA/Alpha.py",
+        "name_a": "fb",
+        "name_b": "fa",
+        "structural_fingerprint": "pkga/alpha.py#1111 <===> pkgb/beta.py#2222",
+    }
+    ep_case = _extract_record_endpoint_data(rec_case)
+    assert (ep_case[2], ep_case[5]) == ("2222", "1111")
+    assert _extract_record_structural_hashes(rec_case) == ("2222", "1111")
+
+    base_path = tmp_path / "case_base.json"
+    base_path.write_text(json.dumps({"version": "1.3.0", "fingerprints": [rec_case]}), encoding="utf-8")
+    loaded = load_baseline(str(base_path))
+    u1 = {"file": "PkgB/Beta.py", "name": "fb", "structural_hash": "2222"}
+    u2 = {"file": "PkgA/Alpha.py", "name": "fa", "structural_hash": "1111"}
+    rem, suppressed = filter_clones_by_baseline([(1.0, u1, u2)], loaded)
+    assert rem == [] and suppressed == 1
+    prune_res = prune_baseline(str(base_path), [(1.0, u1, u2)], unstaged_modified_ranges={})
+    assert (prune_res.pruned_count, prune_res.retained_count) == (0, 1)
+
+    rec_partial = {
+        "file_a": "b.py",
+        "file_b": "a.py",
+        "hash_a": "2222",
+        "structural_fingerprint": "a.py#1111 <===> b.py#2222",
+    }
+    ep_partial = _extract_record_endpoint_data(rec_partial)
+    assert (ep_partial[2], ep_partial[5]) == ("2222", "1111")
+    assert _extract_record_structural_hashes(rec_partial) == ("2222", "1111")
+
+    # Negative control: renamed endpoint with mismatched structural hash does not suppress
+    u_wrong = {"file": "PkgB/Beta.py", "name": "fb_renamed", "structural_hash": "9999"}
+    rem_neg, supp_neg = filter_clones_by_baseline([(1.0, u_wrong, u2)], loaded)
+    assert len(rem_neg) == 1 and supp_neg == 0
+
+    # Relative directory fallback stays absolute even when Path.resolve raises PermissionError
+    from pydoppelgangerhunt.canonical_path import _normalize_root_directory
+
+    with mock.patch.object(Path, "resolve", side_effect=PermissionError("Access is denied")):
+        _, resolved_dir, _ = _normalize_root_directory("packages/subpkg", is_windows=(sys.platform == "win32"))
+    assert resolved_dir.is_absolute()

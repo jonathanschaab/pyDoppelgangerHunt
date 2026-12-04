@@ -510,12 +510,16 @@ def _find_py312_pep701_fstring_errors(text: str, rel_path: str) -> List[str]:
             if (
                 prev_had_active_expr
                 and prev_end_line is not None
-                and line_no > prev_end_line
-                and prev_tok_type not in (tokenize.NL, fmiddle_tok)
+                and prev_tok_type != fmiddle_tok
+                and (
+                    line_no > prev_end_line + 1
+                    if prev_tok_type == tokenize.NL
+                    else line_no > prev_end_line
+                )
                 and tok_type not in (tokenize.ENDMARKER, tokenize.NEWLINE)
             ):
                 _add_err(
-                    prev_end_line,
+                    prev_end_line + 1 if prev_tok_type == tokenize.NL else prev_end_line,
                     "backslash",
                     "PEP 701 backslash inside f-string '{...}' expression requires Python 3.12+",
                 )

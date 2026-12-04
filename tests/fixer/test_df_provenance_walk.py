@@ -4852,7 +4852,7 @@ def test_try_finally_shallow_exit_field_handling(
                 "import contextlib\n"
                 "def f():\n"
                 "    d = {}\n"
-                "    cm, d[cm := contextlib.suppress] = contextlib.nullcontext, 1\n"
+                "    cm, d[(cm := contextlib.suppress)] = contextlib.nullcontext, 1\n"
                 "    with cm(ValueError):\n"
                 "        risky()\n"
                 "        x = 1\n"
@@ -4909,7 +4909,7 @@ def test_try_finally_shallow_exit_field_handling(
                 "def f():\n"
                 "    cm = contextlib.nullcontext\n"
                 "    d = {}\n"
-                "    _ = [1 for d[cm := contextlib.suppress] in [1]]\n"
+                "    _ = [1 for d[(cm := contextlib.suppress)] in [1]]\n"
                 "    with cm(ValueError):\n"
                 "        risky()\n"
                 "        x = 1\n"
@@ -5847,3 +5847,130 @@ def test_branch_internal_mid_prov_walrus_merges_and_deep_comp_fallback() -> None
         d_prov = _seed_scope_suppress_aliases(d_fn, d_tree, u_start=d_with.lineno)
         d_pref, d_suff = _split_with_body_by_mode(d_with, d_prov, strict_with_suppression=False)
         assert (len(d_pref), len(d_suff)) == (0, 1), deep_comp_src
+
+
+def test_instance_call_disambiguation_suffix_deletion_type_params_and_transient_walrus() -> None:
+    """Verifies instance-vs-factory calls, module suffix deletion, class type params, transient walruses, and dict keys."""
+    # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer._df_block_flow import _analyze_block_assignment
+    from pydoppelgangerhunt.fixer._df_module_seed import _seed_scope_suppress_aliases
+    from pydoppelgangerhunt.fixer._df_provenance_walk import (
+        _classify_with_suppression,
+        _split_with_body_by_mode,
+        _update_clause_branch_provenance_with_term,
+    )
+    from pydoppelgangerhunt.fixer._df_suppress_prov import _EMPTY_SUPPRESS_PROVENANCE
+
+    # 1. Calling a non-suppressor instance (nc(), g(), fh()) is not classified as a non-suppressing factory call
+    src_nc_call = (
+        "from contextlib import nullcontext, suppress\n"
+        "def demo():\n    nc = nullcontext()\n    with suppress(Exception):\n"
+        "        with nc():\n            assigned = 1\n    return assigned\n"
+    )
+    m_nc = ast.parse(src_nc_call)
+    fn_nc = m_nc.body[1]
+    assert isinstance(fn_nc, ast.FunctionDef)
+    p_nc = _seed_scope_suppress_aliases(fn_nc, m_nc, u_start=fn_nc.body[1].lineno)
+    d_nc, _ = _analyze_block_assignment(fn_nc.body[:2], suppress_aliases=p_nc, strict_with_suppression=True)
+    assert "assigned" not in d_nc
+
+    # Negative control: direct `with nc:` (not called) remains proven non-suppressing
+    src_nc_direct = (
+        "from contextlib import nullcontext\n"
+        "def demo():\n    nc = nullcontext()\n    with nc:\n        assigned = 1\n"
+    )
+    m_nc_ok = ast.parse(src_nc_direct)
+    fn_nc_ok = m_nc_ok.body[1]
+    assert isinstance(fn_nc_ok, ast.FunctionDef)
+    w_nc_ok = fn_nc_ok.body[1]
+    assert isinstance(w_nc_ok, ast.With)
+    p_nc_ok = _seed_scope_suppress_aliases(fn_nc_ok, m_nc_ok, u_start=w_nc_ok.lineno)
+    assert _classify_with_suppression(w_nc_ok, p_nc_ok) == "non_suppressing"
+
+    src_open_call = "def demo():\n    fh = open('a.txt')\n    with fh('b.txt'):\n        assigned = 1\n"
+    m_open = ast.parse(src_open_call)
+    fn_open = m_open.body[0]
+    assert isinstance(fn_open, ast.FunctionDef)
+    w_open = fn_open.body[1]
+    assert isinstance(w_open, ast.With)
+    p_open = _seed_scope_suppress_aliases(fn_open, m_open, u_start=w_open.lineno)
+    assert _classify_with_suppression(w_open, p_open) != "non_suppressing"
+
+    # 2. Suffix `del cm` invalidates non-suppressor import during module seed pruning
+    src_del_cm = (
+        "from contextlib import nullcontext as cm\n"
+        "def foo():\n    try:\n        x = cm\n        y = 1\n"
+        "    except Exception:\n        pass\n    return x\ndel cm\n"
+    )
+    m_del = ast.parse(src_del_cm)
+    fn_del = m_del.body[1]
+    assert isinstance(fn_del, ast.FunctionDef)
+    p_del = _seed_scope_suppress_aliases(fn_del, m_del, u_start=fn_del.body[0].lineno)
+    assert "cm" not in p_del.non_suppressors
+
+    # 3. PEP 695 class type parameters shadow enclosing non-suppressor imports inside methods
+    if sys.version_info >= (3, 12):
+        src_tp = (
+            "from contextlib import nullcontext, suppress\n"
+            "class Outer[nullcontext]:\n    def method(self):\n"
+            "        with suppress(Exception):\n            with nullcontext():\n"
+            "                assigned = 1\n        return assigned\n"
+        )
+        m_tp = ast.parse(src_tp)
+        meth_tp = m_tp.body[1].body[0]  # type: ignore[attr-defined]
+        p_tp = _seed_scope_suppress_aliases(meth_tp, m_tp, u_start=meth_tp.body[0].lineno)
+        assert _classify_with_suppression(meth_tp.body[0].body[0], p_tp) != "non_suppressing"
+
+        src_tp_global = (
+            "from contextlib import suppress as cm\n"
+            "class Outer[cm]:\n    def method(self):\n        global cm\n"
+            "        with cm(ValueError):\n            x = risky()\n        return x\n"
+        )
+        m_tpg = ast.parse(src_tp_global)
+        meth_tpg = m_tpg.body[1].body[0]  # type: ignore[attr-defined]
+        p_tpg = _seed_scope_suppress_aliases(meth_tpg, m_tpg, u_start=meth_tpg.body[1].lineno)
+        assert "cm" in p_tpg.suppressors
+
+    # 4. Transient mid-expression suppressor walruses & dict-key unpacking retain suppressor provenance
+    transient_cases = (
+        (
+            "from contextlib import suppress\ndef demo():\n    a = suppress\n"
+            "    [(m := x) for x in (a, (a := 1)) if callable(x)]\n"
+            "    with m(ValueError):\n        res = compute()\n    return res\n",
+            lambda fn: fn.body[2],
+        ),
+        (
+            "from contextlib import suppress\ndef demo():\n    a = suppress\n"
+            "    m = (a, (a := 1))[0]\n    with m(ValueError):\n        res = compute()\n    return res\n",
+            lambda fn: fn.body[2],
+        ),
+        (
+            "from contextlib import suppress\ndef demo():\n"
+            "    for x in ((a := suppress) is None, a, (a := 1)):\n        if callable(x):\n            m = x\n"
+            "    with m(ValueError):\n        res = compute()\n    return res\n",
+            lambda fn: fn.body[1],
+        ),
+        (
+            "from contextlib import suppress\ndef demo():\n"
+            "    ((m,),) = {tuple([suppress]): 1}\n    with m(ValueError):\n        res = compute()\n    return res\n",
+            lambda fn: fn.body[1],
+        ),
+    )
+    for t_src, get_w in transient_cases:
+        tm = ast.parse(t_src)
+        tfn = tm.body[1]
+        tw = get_w(tfn)
+        tp = _seed_scope_suppress_aliases(tfn, tm, u_start=tw.lineno)
+        pref, suff = _split_with_body_by_mode(tw, tp, strict_with_suppression=False)
+        assert (len(pref), len(suff)) == (0, 1), t_src
+
+    # 5. _update_clause_branch_provenance_with_term forwards _scan_cross_scope=False without re-scanning nested defs
+    nested_def_body = ast.parse("def inner():\n    global cm\n    cm = 1\n").body
+    clause_no_scan = _update_clause_branch_provenance_with_term(
+        _EMPTY_SUPPRESS_PROVENANCE, None, (), nested_def_body, _scan_cross_scope=False
+    )
+    assert "cm" not in clause_no_scan.prov.cross_scope_mutated
+    clause_with_scan = _update_clause_branch_provenance_with_term(
+        _EMPTY_SUPPRESS_PROVENANCE, None, (), nested_def_body, _scan_cross_scope=True
+    )
+    assert "cm" in clause_with_scan.prov.cross_scope_mutated
