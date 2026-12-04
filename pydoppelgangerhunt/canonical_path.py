@@ -16,6 +16,11 @@ from typing import AbstractSet, Any, Callable, Dict, FrozenSet, Iterable, List, 
 import unicodedata
 
 
+def is_case_fold_platform() -> bool:
+    """Returns True when path comparisons should fold case (Windows)."""
+    return os.name == "nt" or sys.platform == "win32"
+
+
 def _coerce_fspath_str(path_val: Any) -> str:
     """Coerces str, CanonicalPath, or str-backed os.PathLike to a stripped-EOL string."""
     if path_val is None:
@@ -414,12 +419,12 @@ class CanonicalPathResolver:
                 If None, defaults to True on Windows and False on other platforms.
         """
         if case_fold is None:
-            self.case_fold = os.name == "nt" or sys.platform == "win32"
+            self.case_fold = is_case_fold_platform()
         else:
             self.case_fold = bool(case_fold)
 
         if is_windows is None:
-            self.is_windows = os.name == "nt" or sys.platform == "win32"
+            self.is_windows = is_case_fold_platform()
         else:
             self.is_windows = bool(is_windows)
 

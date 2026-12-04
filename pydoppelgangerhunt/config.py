@@ -34,6 +34,7 @@ from typing import (
 )
 
 from pydoppelgangerhunt.canonical_path import (
+    is_case_fold_platform,
     normalize_lexical_posix,
     parse_notebook_cell_anchor,
 )
@@ -1001,7 +1002,7 @@ def canonical_path_key(
 ) -> str:
     """Returns canonical normalized path key, folding case on Windows for equivalence."""
     norm = normalize_lexical_posix(path_str, strip_anchor=strip_anchor)
-    if os.name == "nt" or sys.platform == "win32":
+    if is_case_fold_platform():
         return norm.lower()
     return norm
 
@@ -1016,7 +1017,7 @@ def paths_match_boundary(
     n2 = normalize_lexical_posix(p2, strip_anchor=strip_anchor)
     if not n1 or not n2:
         return False
-    if os.name == "nt" or sys.platform == "win32":
+    if is_case_fold_platform():
         n1 = n1.lower()
         n2 = n2.lower()
     if n1 == n2:

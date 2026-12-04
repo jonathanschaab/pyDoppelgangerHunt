@@ -3767,6 +3767,7 @@ def test_baseline_windows_case_folding_and_endpoint_colon_splitting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verifies case-folded baseline filtering without base_offset and colon-safe endpoint splitting."""
+    import sys  # pylint: disable=import-outside-toplevel
     from pydoppelgangerhunt import baseline  # pylint: disable=import-outside-toplevel
 
     assert baseline._split_fingerprint_endpoint("2026-01-01T12:00/mod.py:outer:inner") == (
@@ -3775,7 +3776,7 @@ def test_baseline_windows_case_folding_and_endpoint_colon_splitting(
     )
     assert baseline._derive_target_offsets(None, ".", None, None) == (None, None)
 
-    monkeypatch.setattr(baseline, "_CASE_FOLD_PLATFORM", True)
+    monkeypatch.setattr(sys, "platform", "win32")
     rec = {
         "file_a": "Pkg/Alpha.py",
         "file_b": "Pkg/Beta.py",
@@ -3801,6 +3802,26 @@ def test_baseline_windows_case_folding_and_endpoint_colon_splitting(
     )
     assert suppressed == 1
     assert rem == []
+
+    # Negative control: when case folding is disabled (case-sensitive POSIX), casing mismatch does not match
+    from pydoppelgangerhunt import canonical_path, config  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer.binding import _is_same_file_path  # pylint: disable=import-outside-toplevel
+
+    monkeypatch.setattr(canonical_path, "is_case_fold_platform", lambda: False)
+    monkeypatch.setattr(config, "is_case_fold_platform", lambda: False)
+    monkeypatch.setattr(baseline, "is_case_fold_platform", lambda: False)
+    rem_cs, supp_cs = baseline.filter_clones_by_baseline(
+        [
+            (
+                1.0,
+                {"file": "pkg/alpha.py", "name": "renamed_a", "structural_hash": "h111"},
+                {"file": "pkg/beta.py", "name": "renamed_b", "structural_hash": "h222"},
+            )
+        ],
+        bf,
+    )
+    assert supp_cs == 0 and len(rem_cs) == 1
+    assert not _is_same_file_path("./Sub/Module.ipynb#cell1", "sub/module.ipynb#cell_1")
 
 
 def test_build_baseline_path_resolver_respects_explicit_enclosing_repo_root(tmp_path: Path) -> None:

@@ -8,8 +8,12 @@ from pathlib import Path
 import re
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
-from pydoppelgangerhunt.canonical_path import parse_notebook_cell_anchor
-from pydoppelgangerhunt.config import normalize_path_string
+from pydoppelgangerhunt.canonical_path import (
+    _collapse_absolute_lexical_posix,
+    _is_absolute_lexical_posix,
+    parse_notebook_cell_anchor,
+)
+from pydoppelgangerhunt.config import canonical_path_key, normalize_path_string
 from pydoppelgangerhunt.fixer._df_cache import (
     _extract_unit_end_col,
     _extract_unit_start_col,
@@ -182,7 +186,7 @@ def find_enclosing_function(
 
 def _resolve_binding_candidate_path(p: Path, root: Path) -> Path:
     """Resolves relative paths against repo root before falling back to CWD."""
-    if p.is_absolute():
+    if p.is_absolute() or _is_absolute_lexical_posix(str(p).replace("\\", "/")):
         return p
     rooted = root / p
     if rooted.is_file() or rooted.is_symlink():
@@ -232,8 +236,18 @@ def _is_same_file_path(
             return False
         if p1_full.is_file() and p2_full.is_file():
             return p1_full.resolve() == p2_full.resolve()
-        c1 = os.path.normcase(os.path.normpath(str(p1_full))).replace("\\", "/")
-        c2 = os.path.normcase(os.path.normpath(str(p2_full))).replace("\\", "/")
+        c1 = canonical_path_key(
+            _collapse_absolute_lexical_posix(
+                os.path.normpath(str(p1_full)).replace("\\", "/")
+            ),
+            strip_anchor=False,
+        )
+        c2 = canonical_path_key(
+            _collapse_absolute_lexical_posix(
+                os.path.normpath(str(p2_full)).replace("\\", "/")
+            ),
+            strip_anchor=False,
+        )
         return c1 == c2
     except (OSError, RuntimeError, ValueError):
         return False

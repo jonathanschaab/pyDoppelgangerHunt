@@ -18,7 +18,6 @@ from pydoppelgangerhunt._baseline_calibration import (  # pylint: disable=unused
     HARVEST_BOOLEAN_MODES as HARVEST_BOOLEAN_MODES,
     MAX_CALIBRATION_UNITS as MAX_CALIBRATION_UNITS,
     ShingleKeyWireFormat as ShingleKeyWireFormat,
-    _CASE_FOLD_PLATFORM,
     _attach_calibration_flags,
     _attach_reduction_metrics,
     _deep_tuple,
@@ -35,6 +34,7 @@ from pydoppelgangerhunt._baseline_calibration import (  # pylint: disable=unused
 )
 from pydoppelgangerhunt.canonical_path import (
     CanonicalPathResolver,
+    is_case_fold_platform,
     lexical_relative_to,
     normalize_lexical_posix,
 )
@@ -208,7 +208,7 @@ def record_baseline(
 
         fa_target = fa_raw
         fb_target = fb_raw
-        cf = res.case_fold if res is not None else _CASE_FOLD_PLATFORM
+        cf = res.case_fold if res is not None else is_case_fold_platform()
         if res is not None:
             resolved_a = res.resolve(fa_raw, basis=active_clone_basis)
             if resolved_a.target_relative:
@@ -715,14 +715,14 @@ def _compute_path_offset(
         sub_norm = normalize_lexical_posix(str(sub_res))
         root_norm = normalize_lexical_posix(str(root_res))
         if sub_norm and root_norm and sub_norm != root_norm:
-            rel = lexical_relative_to(sub_norm, root_norm, case_fold=_CASE_FOLD_PLATFORM)
+            rel = lexical_relative_to(sub_norm, root_norm, case_fold=is_case_fold_platform())
             if rel is not None:
                 return rel.strip("/")
 
         raw_sub = normalize_lexical_posix(str(sub_p))
         raw_root = normalize_lexical_posix(str(root_p))
         if raw_sub and raw_root and raw_sub != raw_root:
-            rel = lexical_relative_to(raw_sub, raw_root, case_fold=_CASE_FOLD_PLATFORM)
+            rel = lexical_relative_to(raw_sub, raw_root, case_fold=is_case_fold_platform())
             if rel is not None:
                 return rel.strip("/")
     except (ValueError, TypeError):
@@ -759,9 +759,9 @@ def _infer_nested_repo_root(
         return None
     outer: Optional[Union[str, os.PathLike[str]]] = None
     outer_norm = ""
-    if lexical_relative_to(t_norm, b_norm, case_fold=_CASE_FOLD_PLATFORM) is not None:
+    if lexical_relative_to(t_norm, b_norm, case_fold=is_case_fold_platform()) is not None:
         outer, outer_norm = baseline_target, b_norm
-    elif lexical_relative_to(b_norm, t_norm, case_fold=_CASE_FOLD_PLATFORM) is not None:
+    elif lexical_relative_to(b_norm, t_norm, case_fold=is_case_fold_platform()) is not None:
         outer, outer_norm = target, t_norm
     if outer is None:
         return None
@@ -769,7 +769,7 @@ def _infer_nested_repo_root(
         return outer
     r_norm = _path_dir_for_nesting(root)
     if r_norm and r_norm != outer_norm:
-        rel_to_outer = lexical_relative_to(r_norm, outer_norm, case_fold=_CASE_FOLD_PLATFORM)
+        rel_to_outer = lexical_relative_to(r_norm, outer_norm, case_fold=is_case_fold_platform())
         if rel_to_outer is not None and rel_to_outer != "":
             return outer
     return None
@@ -940,7 +940,7 @@ def _get_rec_fingerprint_value(
     """Retrieves cached fingerprint from record or recomputes repo-offset representation."""
     val = str(rec.get(key) or "")
     has_files = _rec_has_file_endpoints(rec)
-    if not val or (has_files and (base_offset or _CASE_FOLD_PLATFORM)):
+    if not val or (has_files and (base_offset or is_case_fold_platform())):
         repo_data = _get_rec_repo_data(rec, base_offset, path_basis=path_basis)
         if key == "structural_fingerprint":
             return repo_data[3]
@@ -949,7 +949,7 @@ def _get_rec_fingerprint_value(
         if key in ("fingerprint", "fp"):
             return repo_data[2]
         return repo_data[3]
-    if _CASE_FOLD_PLATFORM and key == "namespaced_structural_fingerprint" and " <===> " in val:
+    if is_case_fold_platform() and key == "namespaced_structural_fingerprint" and " <===> " in val:
         parts = val.split(" <===> ", 1)
         folded_parts = []
         for part in parts:
@@ -1136,9 +1136,9 @@ def _detect_clone_path_basis(
     if not candidate_files:
         return "target_relative"
 
-    off_cmp = off.lower() if _CASE_FOLD_PLATFORM else off
+    off_cmp = off.lower() if is_case_fold_platform() else off
     prefix_cmp = f"{off_cmp}/"
-    cand_cmp = [f.lower() if _CASE_FOLD_PLATFORM else f for f in candidate_files]
+    cand_cmp = [f.lower() if is_case_fold_platform() else f for f in candidate_files]
 
     # Any candidate that does not start with the scan offset prefix proves target-relative
     if any(not (f == off_cmp or f.startswith(prefix_cmp)) for f in cand_cmp):
@@ -1206,7 +1206,7 @@ def _match_exact_and_namespaced_passes(
         r_repo_fp = rec.get("fingerprint")
         r_repo_sfp = rec.get("structural_fingerprint")
         if _rec_has_file_endpoints(rec) and (
-            base_offset or _CASE_FOLD_PLATFORM or not r_repo_fp or not r_repo_sfp
+            base_offset or is_case_fold_platform() or not r_repo_fp or not r_repo_sfp
         ):
             repo_data = _get_rec_repo_data(rec, base_offset, path_basis=path_basis)
             r_repo_fp = repo_data[2]
@@ -1286,7 +1286,7 @@ def _match_structural_and_boundary_passes(
         if consumed_ids is not None and id(rec) in consumed_ids:
             continue
         if rec.get("pure_structural_fingerprint") == c_pure_sfp:
-            if _rec_has_file_endpoints(rec) and (base_offset or _CASE_FOLD_PLATFORM):
+            if _rec_has_file_endpoints(rec) and (base_offset or is_case_fold_platform()):
                 r_namespaces = _get_rec_repo_data(
                     rec, base_offset, path_basis=path_basis
                 )[5]
@@ -1297,7 +1297,7 @@ def _match_structural_and_boundary_passes(
                 if raw_ns:
                     r_namespaces = sorted(
                         canonical_path_key(str(x), strip_anchor=False)
-                        if _CASE_FOLD_PLATFORM
+                        if is_case_fold_platform()
                         else str(x)
                         for x in raw_ns
                     )
@@ -1391,7 +1391,7 @@ def _prepare_clone_candidate_context(
     c_repo_fb = _resolve_clone_endpoint_repo_path(c_fb, scan_offset, active_basis, resolver)
 
     if base_offset:
-        cf = resolver.case_fold if resolver is not None else _CASE_FOLD_PLATFORM
+        cf = resolver.case_fold if resolver is not None else is_case_fold_platform()
         rel_a = lexical_relative_to(c_repo_fa, base_offset, case_fold=cf)
         rel_b = lexical_relative_to(c_repo_fb, base_offset, case_fold=cf)
         if rel_a is None or rel_b is None:
@@ -1839,7 +1839,7 @@ def _build_pruning_active_clone_indices(
             unit_file_str(u2), scan_offset, active_clone_basis, resolver
         )
         if base_offset:
-            cf = resolver.case_fold if resolver is not None else _CASE_FOLD_PLATFORM
+            cf = resolver.case_fold if resolver is not None else is_case_fold_platform()
             rel_1 = lexical_relative_to(u1_repo, base_offset, case_fold=cf)
             rel_2 = lexical_relative_to(u2_repo, base_offset, case_fold=cf)
             if rel_1 is None or rel_2 is None:
@@ -1973,7 +1973,7 @@ def _project_pruned_endpoint(
         if proj:
             return proj
     if base_basis == "target_relative" and active_clone_basis == "repo_relative" and scan_offset:
-        rel = lexical_relative_to(raw_path, scan_offset, case_fold=_CASE_FOLD_PLATFORM)
+        rel = lexical_relative_to(raw_path, scan_offset, case_fold=is_case_fold_platform())
         if rel:
             return rel
     elif (

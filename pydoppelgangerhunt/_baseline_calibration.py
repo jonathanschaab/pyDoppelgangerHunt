@@ -5,8 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
-import sys
 from typing import Any, Callable, Dict, Optional, Sequence, Set, Tuple, Union
 
 from pydoppelgangerhunt.canonical_path import normalize_lexical_posix
@@ -15,9 +13,6 @@ ShingleKeyWireFormat = str
 
 
 MAX_CALIBRATION_UNITS: int = 1_000_000_000
-
-
-_CASE_FOLD_PLATFORM: bool = os.name == "nt" or sys.platform == "win32"
 
 
 def _safe_total_units(raw_units: Any) -> int:
