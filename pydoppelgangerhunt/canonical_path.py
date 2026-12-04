@@ -21,6 +21,26 @@ def is_case_fold_platform() -> bool:
     return os.name == "nt" or sys.platform == "win32"
 
 
+def match_lexical_path_boundary(
+    p1: Optional[Union[str, os.PathLike[str]]],
+    p2: Optional[Union[str, os.PathLike[str]]],
+    *,
+    strip_anchor: bool = True,
+    case_fold: Optional[bool] = None,
+) -> bool:
+    """Returns True when two lexical paths are equal or match on a directory-boundary suffix."""
+    n1 = normalize_lexical_posix(p1, strip_anchor=strip_anchor)
+    n2 = normalize_lexical_posix(p2, strip_anchor=strip_anchor)
+    if not n1 or not n2:
+        return False
+    if is_case_fold_platform() if case_fold is None else case_fold:
+        n1 = n1.lower()
+        n2 = n2.lower()
+    if n1 == n2:
+        return True
+    return n1.endswith("/" + n2) or n2.endswith("/" + n1)
+
+
 def _coerce_fspath_str(path_val: Any) -> str:
     """Coerces str, CanonicalPath, or str-backed os.PathLike to a stripped-EOL string."""
     if path_val is None:
@@ -1080,16 +1100,9 @@ class CanonicalPathResolver:
 
     def _suffix_matches_boundary(self, p1_raw: str, p2_raw: str) -> bool:
         """Fallback boundary suffix match for unanchored legacy baseline paths."""
-        n1 = normalize_lexical_posix(p1_raw, strip_anchor=False)
-        n2 = normalize_lexical_posix(p2_raw, strip_anchor=False)
-        if not n1 or not n2:
-            return False
-        if self.case_fold:
-            n1 = n1.lower()
-            n2 = n2.lower()
-        if n1 == n2:
-            return True
-        return n1.endswith("/" + n2) or n2.endswith("/" + n1)
+        return match_lexical_path_boundary(
+            p1_raw, p2_raw, strip_anchor=False, case_fold=self.case_fold
+        )
 
 
 class DiffPathKeySet(set[str]):

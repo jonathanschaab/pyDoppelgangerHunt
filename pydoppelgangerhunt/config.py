@@ -35,6 +35,7 @@ from typing import (
 
 from pydoppelgangerhunt.canonical_path import (
     is_case_fold_platform,
+    match_lexical_path_boundary,
     normalize_lexical_posix,
     parse_notebook_cell_anchor,
 )
@@ -1013,16 +1014,9 @@ def paths_match_boundary(
     strip_anchor: bool = True,
 ) -> bool:
     """Checks whether two normalized paths refer to the same file respecting directory boundaries."""
-    n1 = normalize_lexical_posix(p1, strip_anchor=strip_anchor)
-    n2 = normalize_lexical_posix(p2, strip_anchor=strip_anchor)
-    if not n1 or not n2:
-        return False
-    if is_case_fold_platform():
-        n1 = n1.lower()
-        n2 = n2.lower()
-    if n1 == n2:
-        return True
-    return n1.endswith("/" + n2) or n2.endswith("/" + n1)
+    return match_lexical_path_boundary(
+        p1, p2, strip_anchor=strip_anchor, case_fold=is_case_fold_platform()
+    )
 
 
 def find_matching_path_value(
