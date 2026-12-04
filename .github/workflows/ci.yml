@@ -35,7 +35,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
+          python -m pip install --upgrade pip setuptools
           pip install .[dev]
 
       - name: Gate 1 — Type Safety (Mypy) & Python 3.9 Compatibility

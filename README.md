@@ -592,7 +592,7 @@ All pull requests and releases are validated against 7 automated quality gates d
 | **Gate 2** | Code Quality | `pylint` | Strict **10.00 / 10.00** rating |
 | **Gate 3** | Packaging Hygiene | `deptry` (Python >= 3.10) | 0 unused, missing, or transitive dependencies |
 | **Gate 4** | AST Security | `bandit` | 0 security issues (`-ll`) |
-| **Gate 5** | Supply Chain | `pip-audit` (Python >= 3.10) | 0 known CVEs in virtual environment |
+| **Gate 5** | Supply Chain | `pip-audit` (Python >= 3.11) | 0 known CVEs in virtual environment |
 | **Gate 6** | Unit Tests & Coverage | `pytest` + `pytest-cov` | 100% passing, **$\ge 85.0\%$ branch coverage** |
 | **Gate 7** | Clone Barrier | `pydoppelgangerhunt` | 0 clones across Tier 1 ($\ge 70\%$, 8 lines) and Tier 2 ($\ge 80\%$, 6 lines) |
 

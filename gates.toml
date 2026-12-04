@@ -39,7 +39,8 @@ id = "supply-chain"
 name = "Dependency CVE Vulnerability Audit (pip-audit)"
 command = "python -m pip_audit --local"
 description = "Audit installed virtualenv packages against known CVEs."
-min_python = "3.10"
+# pip-audit pulls CacheControl[filecache] -> filelock, whose CVE-patched releases (>=4.2.1) require Python >=3.11.
+min_python = "3.11"
 
 [gates.6]
 id = "tests-coverage"
