@@ -1679,9 +1679,7 @@ class _DownstreamReadVisitor(_BaseScopeVisitor):
                     return
         n_start, n_end = self._effective_def_span(node)
         is_whole_unit_def = (
-            n_start <= self.u_start
-            and self.u_end <= n_end
-            and n_start < self.u_end
+            n_start < self.u_end <= n_end and n_start <= self.u_start
         )
         if not is_whole_unit_def:
             self._visit_nested_scope_headers(node)
