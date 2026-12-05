@@ -8,7 +8,7 @@ import logging
 import textwrap
 import tokenize
 import warnings
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import Any, NamedTuple, TypeAlias
 
 from pydoppelgangerhunt.fixer._df_cache import _get_or_parse_tree
@@ -495,26 +495,71 @@ def _find_header_cookie_boundary(lines: list[str]) -> int:
     return boundary
 
 
-def _find_module_helper_insertion_index(lines: list[str]) -> int:
-    """Finds the line index after module docstring, future imports, and all module imports."""
+def _stmt_earliest_lineno(node: ast.stmt) -> int:
+    """Returns the earliest 1-based line number of a statement, including decorators."""
+    lineno = int(getattr(node, "lineno", 0) or 0)
+    decs = getattr(node, "decorator_list", ())
+    if not decs:
+        return lineno
+    return min([lineno] + [int(getattr(d, "lineno", lineno) or lineno) for d in decs])
+
+
+def _find_module_helper_insertion_index(
+    lines: list[str],
+    *,
+    helper_names: Collection[str] | None = None,
+    before_line: int | None = None,
+    tree: ast.Module | None = None,
+) -> int:
+    """Finds the line index after module docstring, future imports, and preceding imports.
+
+    When ``helper_names`` or ``before_line`` is supplied, insertion is clamped before the
+    earliest top-level statement referencing any helper name or spanning/following
+    ``before_line`` so eager module-level calls (including inside ``match``, ``if``,
+    ``try``, or ``with`` blocks) execute after the helper definition.
+    """
     min_insert_idx = _find_header_cookie_boundary(lines)
 
-    try:
-        tree = ast.parse("".join(lines))
-    except (SyntaxError, ValueError, UnicodeDecodeError, RecursionError, MemoryError):
-        return min_insert_idx
+    if tree is None:
+        try:
+            tree = ast.parse("".join(lines))
+        except (SyntaxError, ValueError, UnicodeDecodeError, RecursionError, MemoryError):
+            return min_insert_idx
 
     last_import_line = 0
     docstring_line = _extract_module_docstring_end_line(tree)
+    future_end_line = max(
+        (
+            int(getattr(node, "end_lineno", None) or getattr(node, "lineno", 0) or 0)
+            for node in tree.body
+            if isinstance(node, ast.ImportFrom) and node.module == "__future__"
+        ),
+        default=0,
+    )
+    header_floor = max(min_insert_idx, docstring_line, future_end_line)
 
-    first_def_line: int | None = None
+    tracked_helpers = frozenset(helper_names) if helper_names else frozenset()
+    upper_bound_line: int | None = None
     for node in tree.body:
+        node_start = _stmt_earliest_lineno(node)
+        node_end = int(getattr(node, "end_lineno", None) or node_start or 0)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            first_def_line = getattr(node, "lineno", None)
+            upper_bound_line = node_start
+            break
+        if before_line is not None and (node_start >= before_line or node_end >= before_line):
+            upper_bound_line = node_start
+            break
+        if tracked_helpers and any(
+            isinstance(sub, ast.Name)
+            and isinstance(sub.ctx, ast.Load)
+            and sub.id in tracked_helpers
+            for sub in ast.walk(node)
+        ):
+            upper_bound_line = node_start
             break
 
     for node in tree.body:
-        if first_def_line is not None and getattr(node, "lineno", 0) >= first_def_line:
+        if upper_bound_line is not None and _stmt_earliest_lineno(node) >= upper_bound_line:
             break
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             end_l = int(getattr(node, "end_lineno", None) or getattr(node, "lineno", 0) or 0)
@@ -531,10 +576,10 @@ def _find_module_helper_insertion_index(lines: list[str]) -> int:
                     last_import_line = max(last_import_line, end_l)
                     break
 
-    target_line = max(last_import_line, docstring_line, min_insert_idx)
-    if first_def_line is not None:
-        target_line = min(target_line, first_def_line - 1)
-    return min(max(target_line, min_insert_idx), len(lines))
+    target_line = max(last_import_line, header_floor)
+    if upper_bound_line is not None:
+        target_line = min(target_line, upper_bound_line - 1)
+    return min(max(target_line, header_floor), len(lines))
 
 
 def _extract_slice_col_offset(

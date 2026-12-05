@@ -31,12 +31,15 @@ from pydoppelgangerhunt.fixer.binding import (
 from pydoppelgangerhunt.fixer._df_cache import _get_or_parse_tree
 from pydoppelgangerhunt.fixer._df_closures import (
     _extract_comprehension_walrus_names,
+    _extract_node_type_param_names,
+    _extract_single_node_local_names,
     iter_nested_scope_header_nodes,
 )
 from pydoppelgangerhunt.fixer._df_visitors import (
     _extract_assigned_names,
     _extract_pattern_bound_name,
     _iter_comprehension_element_nodes,
+    _record_import_names,
 )
 from pydoppelgangerhunt.fixer.dataflow import (
     has_async_generator_delegation_hazard,
@@ -74,6 +77,7 @@ from pydoppelgangerhunt.fixer.source import (
     _is_docstring_node,
     _scan_sig_line,
     _slice_unit_token_lines,
+    _stmt_earliest_lineno,
     _validate_and_parse_unit_bound,
     compute_line_offsets,
     count_physical_newlines,
@@ -1335,6 +1339,136 @@ def _wire_cross_module_host_delegation(
         )
 
 
+def _extract_helper_defined_names(helper_code: str) -> frozenset[str]:
+    """Returns top-level function names declared in synthesized helper code."""
+    try:
+        h_tree = ast.parse(helper_code)
+    except (SyntaxError, ValueError, UnicodeDecodeError, RecursionError, MemoryError):
+        return frozenset()
+    return frozenset(
+        stmt.name
+        for stmt in h_tree.body
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+    )
+
+
+def _collect_module_stmt_bindings(stmts: Sequence[ast.stmt]) -> tuple[set[str], bool]:
+    """Collects module-level bound names (including ``builtins`` imports) and star-import presence."""
+    if not stmts:
+        return set(), False
+    mod = ast.Module(body=list(stmts), type_ignores=[])
+    bound = _extract_single_node_local_names(mod, include_bare_annotations=False)
+    has_star = False
+    stack: list[ast.AST] = list(stmts)
+    while stack:
+        curr = stack.pop()
+        if isinstance(curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(curr, (ast.Import, ast.ImportFrom)):
+            _record_import_names(curr, bound)
+            if isinstance(curr, ast.ImportFrom) and any(a.name == "*" for a in curr.names):
+                has_star = True
+            continue
+        stack.extend(ast.iter_child_nodes(curr))
+    return bound, has_star
+
+
+def _validate_module_helper_ordering(
+    plan: _FilePatchPlan,
+    helper_code: str,
+    helper_name: str,
+    extra_imports: Sequence[str],
+    delegated_units: Sequence[dict[str, Any]],
+) -> None:
+    """Raises ValueError if placing a module helper before eager calls breaks definition order."""
+    if plan.is_new_file or not delegated_units:
+        return
+    start_lines = [
+        line
+        for u in delegated_units
+        if (line := parse_unit_coord(u, "start", default=0)) > 0
+    ]
+    if not start_lines:
+        return
+    earliest_call_line = min(start_lines)
+    orig_tree = _get_or_parse_tree(plan.orig_text)
+    if not isinstance(orig_tree, ast.Module):
+        return
+
+    call_stmt_start: int | None = None
+    for stmt in orig_tree.body:
+        s_start = _stmt_earliest_lineno(stmt)
+        s_end = int(getattr(stmt, "end_lineno", None) or s_start or 0)
+        if s_start >= earliest_call_line or s_end >= earliest_call_line:
+            call_stmt_start = s_start
+            break
+
+    unclamped_idx = _find_module_helper_insertion_index(plan.orig_lines, tree=orig_tree)
+    clamped_idx = _find_module_helper_insertion_index(
+        plan.orig_lines, before_line=earliest_call_line, tree=orig_tree
+    )
+    if call_stmt_start is not None and clamped_idx >= call_stmt_start:
+        raise ValueError(
+            f"cannot insert module helper '{helper_name}' before eager call site at line {call_stmt_start}"
+        )
+    if clamped_idx >= unclamped_idx:
+        return
+
+    all_added_imports = (*plan.missing_imports, *extra_imports)
+    has_future = _has_future_annotations(plan.orig_text) or any(
+        _has_future_annotations(imp) for imp in all_added_imports
+    )
+    try:
+        h_tree = ast.parse(helper_code)
+    except (SyntaxError, ValueError, UnicodeDecodeError, RecursionError, MemoryError):
+        return
+    header_loads: set[str] = set()
+    for stmt in h_tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            tp_names = _extract_node_type_param_names(stmt)
+            for hdr in iter_nested_scope_header_nodes(
+                stmt, include_annotations=not has_future
+            ):
+                for sub in ast.walk(hdr):
+                    if (
+                        isinstance(sub, ast.Name)
+                        and isinstance(sub.ctx, ast.Load)
+                        and sub.id not in tp_names
+                    ):
+                        header_loads.add(sub.id)
+    if not header_loads:
+        return
+
+    skipped_stmts = [
+        s
+        for s in orig_tree.body
+        if clamped_idx < _stmt_earliest_lineno(s) <= unclamped_idx
+    ]
+    skipped_bound, has_skipped_star = _collect_module_stmt_bindings(skipped_stmts)
+    conflicts = header_loads & skipped_bound
+    if has_skipped_star:
+        pre_stmts = [
+            s
+            for s in orig_tree.body
+            if int(getattr(s, "end_lineno", None) or getattr(s, "lineno", 0) or 0) <= clamped_idx
+        ]
+        pre_bound, _ = _collect_module_stmt_bindings(pre_stmts)
+        for imp in all_added_imports:
+            try:
+                imp_tree = ast.parse(imp)
+            except (SyntaxError, ValueError, UnicodeDecodeError, RecursionError, MemoryError):
+                continue
+            for sub in imp_tree.body:
+                if isinstance(sub, (ast.Import, ast.ImportFrom)):
+                    _record_import_names(sub, pre_bound)
+        conflicts |= header_loads - pre_bound - _BUILTIN_NAMES
+    if conflicts:
+        raise ValueError(
+            f"module helper '{helper_name}' header eagerly depends on "
+            f"{', '.join(sorted(conflicts))} bound at or after insertion line {clamped_idx}"
+        )
+
+
 def _attach_helper_to_plan(
     plan: _FilePatchPlan,
     binding: str,
@@ -1368,6 +1502,10 @@ def _finalize_host_unit_and_helper(
 ) -> None:
     """Delegates host clone unit if replace_clones is enabled and attaches synthesized helper."""
     if replace_clones:
+        if binding != "method":
+            _validate_module_helper_ordering(
+                plan, helper_code, helper_name, missing_imports, [unit]
+            )
         _delegate_unit_in_plan(
             unit,
             plan,
@@ -1569,15 +1707,26 @@ def _render_file_patch_plan(
     lines_with_imports = _insert_imports_into_module(c_lines, deduped_imports)
 
     if plan.module_helpers:
-        ins_idx = _find_module_helper_insertion_index(lines_with_imports)
-        all_h_lines: list[str] = []
+        helpers_by_idx: dict[int, list[str]] = defaultdict(list)
         for h_code in plan.module_helpers:
-            all_h_lines.extend(
-                [nl]
-                + [ln.rstrip("\r\n") + nl for ln in split_source_lines(h_code)]
-                + [nl]
+            h_names = _extract_helper_defined_names(h_code)
+            ins_idx = _find_module_helper_insertion_index(
+                lines_with_imports,
+                helper_names=h_names or None,
             )
-        modified_lines = lines_with_imports[:ins_idx] + all_h_lines + lines_with_imports[ins_idx:]
+            helpers_by_idx[ins_idx].append(h_code)
+        modified_lines = list(lines_with_imports)
+        for ins_idx in sorted(helpers_by_idx, reverse=True):
+            all_h_lines: list[str] = []
+            for h_code in helpers_by_idx[ins_idx]:
+                all_h_lines.extend(
+                    [nl]
+                    + [ln.rstrip("\r\n") + nl for ln in split_source_lines(h_code)]
+                    + [nl]
+                )
+            modified_lines = (
+                modified_lines[:ins_idx] + all_h_lines + modified_lines[ins_idx:]
+            )
     else:
         modified_lines = lines_with_imports
 
@@ -3863,6 +4012,13 @@ def _generate_refactoring_patch_impl(
                     continue
                 host_imports = maybe_imports
 
+                if replace_clones and effective_binding != "method":
+                    same_file_units = (
+                        [u1_eff, u2_eff] if len(candidate_units) > 1 else [u1_eff]
+                    )
+                    _validate_module_helper_ordering(
+                        f1_plan, helper_code, helper_name, host_imports, same_file_units
+                    )
                 f1_plan.used_helper_names.add(helper_name)
                 f1_plan.comments.append(pair_comment)
 
@@ -4080,6 +4236,12 @@ def _generate_refactoring_patch_impl(
                             f"rejected due to circular dependency{c_txt}.\n",
                         )
                         continue
+
+                    if replace_clones and host_plan in (f1_plan, f2_plan):
+                        host_unit = u1_eff if host_plan is f1_plan else u2_eff
+                        _validate_module_helper_ordering(
+                            host_plan, helper_code, helper_name, host_imports, [host_unit]
+                        )
 
                     host_plan.module_helpers.append(helper_code)
                     host_plan.missing_imports.extend(host_imports)

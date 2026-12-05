@@ -48,7 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gate guards for `deptry` and `pip-audit`, replaced dynamic Python 3.9 `ast.Match*` / `match_case`
   / `NamedExpr` / `posonlyargs` compatibility workarounds and `# pragma: no cover (py310+)`
   exclusions with direct typed `ast` checks and `match`/`case` dispatch, included `ast.Match`
-  in module-level conditional import scanning, added `strict=True` to equal-length `zip()` calls,
+  in module-level conditional import scanning (clamping module helper insertion ahead of eager
+  module-level call sites across `match`, `if`, `try`, `with`, and trailing imports while skipping
+  extractions with conflicting eager helper-header dependencies), added `strict=True` to equal-length `zip()` calls,
   added `slots=True` to dataclasses (`CanonicalPath`, `EffectiveScanConfig`, and internal baseline
   context dataclasses), and modernized source, script, and test type annotations to PEP 585 /
   PEP 604 syntax (`UnitDict` typed with `typing.TypeAlias`). Synthesized helper annotations

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import builtins
+from pathlib import Path
+import subprocess
 import sys
 from typing import Any
 
@@ -20,8 +22,12 @@ from pydoppelgangerhunt.fixer._df_visitors import (
     _extract_pattern_bound_name,
 )
 from pydoppelgangerhunt.fixer.patch import (
+    _FilePatchPlan,
     _extract_helper_symbols,
     _parse_import_node_statements,
+    _render_file_patch_plan,
+    _validate_module_helper_ordering,
+    generate_refactoring_patch,
 )
 from pydoppelgangerhunt.fixer.scope import _ScopeVisitor
 from pydoppelgangerhunt.fixer.source import (
@@ -29,7 +35,7 @@ from pydoppelgangerhunt.fixer.source import (
     _get_module_imported_names,
 )
 from pydoppelgangerhunt.fixer.synthesis import _unwrap_iterable_item_type
-from pydoppelgangerhunt.parser import get_ast_tokens
+from pydoppelgangerhunt.parser import get_ast_tokens, harvest_file_units
 
 
 def _build_unpacking_dictcomp_module() -> ast.Module:
@@ -272,3 +278,305 @@ def test_public_dataclasses_define_slots() -> None:
     cp = CanonicalPath(raw="src/mod.py", repo_relative="src/mod.py")
     assert not hasattr(cp, "__dict__")
     assert cp.display_path == "src/mod.py"
+
+
+def _apply_patch_and_run(tmp_path: Path, source: str, patch_text: str) -> str:
+    """Applies a unified diff with git apply inside tmp_path and executes the patched script."""
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    patch_file = tmp_path / "refactor.patch"
+    patch_file.write_text(patch_text, encoding="utf-8")
+    apply_proc = subprocess.run(
+        ["git", "apply", str(patch_file)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert apply_proc.returncode == 0, f"git apply failed: {apply_proc.stderr}\n{patch_text}"
+    mod_file = tmp_path / "mod.py"
+    patched_text = mod_file.read_text(encoding="utf-8")
+    assert patched_text != source
+    run_orig = subprocess.run(
+        [sys.executable, "-c", source],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    run_patched = subprocess.run(
+        [sys.executable, str(mod_file)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run_patched.returncode == 0, (
+        f"Patched execution failed:\nSTDERR: {run_patched.stderr}\nSOURCE:\n{patched_text}"
+    )
+    assert run_patched.stdout == run_orig.stdout
+    return patched_text
+
+
+@pytest.mark.parametrize(
+    ("source", "anchor"),
+    [
+        (
+            'mode = "a"\n'
+            "items = [1, 4, 9]\n"
+            "match mode:\n"
+            '    case "a":\n'
+            "        import math\n"
+            "        r1 = [math.sqrt(x) + x * 2 for x in items if x > 0]\n"
+            "        r2 = [math.sqrt(y) + y * 2 for y in items if y > 0]\n"
+            "    case _:\n"
+            "        r1 = []\n"
+            "        r2 = []\n"
+            "print(r1, r2)\n",
+            "match mode:",
+        ),
+        (
+            "import os\n"
+            'mode = "a"\n'
+            "items = [1, 4, 9]\n"
+            "match mode:\n"
+            '    case "a":\n'
+            "        import math\n"
+            "        r1 = [math.sqrt(x) + x * 2 for x in items if x > 0]\n"
+            "        r2 = [math.sqrt(y) + y * 2 for y in items if y > 0]\n"
+            "    case _:\n"
+            "        r1 = []\n"
+            "        r2 = []\n"
+            "print(bool(os.name), r1, r2)\n",
+            "match mode:",
+        ),
+        (
+            'mode = "a"\n'
+            "items = [1, 4, 9]\n"
+            'if mode == "a":\n'
+            "    import math\n"
+            "    r1 = [math.sqrt(x) + x * 2 for x in items if x > 0]\n"
+            "    r2 = [math.sqrt(y) + y * 2 for y in items if y > 0]\n"
+            "print(r1, r2)\n",
+            'if mode == "a":',
+        ),
+        (
+            "items = [1, 4, 9]\n"
+            "try:\n"
+            "    import math\n"
+            "    r1 = [math.sqrt(x) + x * 2 for x in items if x > 0]\n"
+            "    r2 = [math.sqrt(y) + y * 2 for y in items if y > 0]\n"
+            "except ImportError:\n"
+            "    r1 = r2 = []\n"
+            "print(r1, r2)\n",
+            "try:",
+        ),
+        (
+            "from contextlib import nullcontext\n"
+            "items = [1, 4, 9]\n"
+            "with nullcontext():\n"
+            "    import math\n"
+            "    r1 = [math.sqrt(x) + x * 2 for x in items if x > 0]\n"
+            "    r2 = [math.sqrt(y) + y * 2 for y in items if y > 0]\n"
+            "print(r1, r2)\n",
+            "with nullcontext():",
+        ),
+        (
+            "items = [1, 4, 9]\n"
+            "r1 = [x * 2 + 1 for x in items if x > 0]\n"
+            "r2 = [y * 2 + 1 for y in items if y > 0]\n"
+            "import os\n"
+            "print(bool(os.name), r1, r2)\n",
+            "r1 = _shared_",
+        ),
+    ],
+)
+def test_eager_module_comprehension_in_import_block_executes_without_name_error(
+    tmp_path: Path,
+    source: str,
+    anchor: str,
+) -> None:
+    """Extracted helpers called eagerly inside import blocks are defined before the block."""
+    mod_file = tmp_path / "mod.py"
+    mod_file.write_text(source, encoding="utf-8")
+    units = harvest_file_units(
+        str(mod_file), str(tmp_path), min_lines=1, min_tokens=5, comprehensions=True
+    )
+    comps = [u for u in units if u["kind"] == "comprehension"]
+    assert len(comps) >= 2
+    patch_text = generate_refactoring_patch(
+        [(1.0, comps[0], comps[1])], repo_root=str(tmp_path), replace_clones=True
+    )
+    assert "def _shared_" in patch_text
+    patched_text = _apply_patch_and_run(tmp_path, source, patch_text)
+    assert patched_text.index("def _shared_") < patched_text.index(anchor)
+    if "import os\nmode" in source:
+        assert patched_text.index("import os") < patched_text.index("def _shared_")
+
+
+def test_match_function_clones_with_eager_import_header_dependency_skipped(
+    tmp_path: Path,
+) -> None:
+    """Skips extracting helpers whose eager header depends on an import inside the match block."""
+    source = (
+        'mode = "a"\n'
+        "match mode:\n"
+        '    case "a":\n'
+        "        import decimal\n"
+        "        def calc_a(x: decimal.Decimal = decimal.Decimal(1)) -> decimal.Decimal:\n"
+        "            step = x + decimal.Decimal(2)\n"
+        "            return step * decimal.Decimal(3)\n"
+        "        def calc_b(y: decimal.Decimal = decimal.Decimal(1)) -> decimal.Decimal:\n"
+        "            step = y + decimal.Decimal(2)\n"
+        "            return step * decimal.Decimal(3)\n"
+        "        out = (calc_a(), calc_b())\n"
+    )
+    mod_file = tmp_path / "mod.py"
+    mod_file.write_text(source, encoding="utf-8")
+    units = harvest_file_units(str(mod_file), str(tmp_path), min_lines=2, min_tokens=5)
+    fns = [u for u in units if u["name"] in ("calc_a", "calc_b")]
+    assert len(fns) == 2
+    patch_text = generate_refactoring_patch(
+        [(1.0, fns[0], fns[1])], repo_root=str(tmp_path), replace_clones=True
+    )
+    assert "def _shared_" not in patch_text
+
+
+def test_match_function_clones_with_postponed_annotations_execute_cleanly(
+    tmp_path: Path,
+) -> None:
+    """With postponed annotations and no eager defaults, helpers inside match extract and run."""
+    source = (
+        "from __future__ import annotations\n"
+        'mode = "a"\n'
+        "match mode:\n"
+        '    case "a":\n'
+        "        import decimal\n"
+        "        def calc_a(x: decimal.Decimal) -> decimal.Decimal:\n"
+        "            step = x + decimal.Decimal(2)\n"
+        "            return step * decimal.Decimal(3)\n"
+        "        def calc_b(y: decimal.Decimal) -> decimal.Decimal:\n"
+        "            step = y + decimal.Decimal(2)\n"
+        "            return step * decimal.Decimal(3)\n"
+        "        print(calc_a(decimal.Decimal(1)), calc_b(decimal.Decimal(2)))\n"
+    )
+    mod_file = tmp_path / "mod.py"
+    mod_file.write_text(source, encoding="utf-8")
+    units = harvest_file_units(str(mod_file), str(tmp_path), min_lines=2, min_tokens=5)
+    fns = [u for u in units if u["name"] in ("calc_a", "calc_b")]
+    assert len(fns) == 2
+    patch_text = generate_refactoring_patch(
+        [(1.0, fns[0], fns[1])], repo_root=str(tmp_path), replace_clones=True
+    )
+    assert "def _shared_" in patch_text
+    patched_text = _apply_patch_and_run(tmp_path, source, patch_text)
+    assert patched_text.index("from __future__ import annotations") < patched_text.index(
+        "def _shared_"
+    )
+    assert patched_text.index("def _shared_") < patched_text.index("match mode:")
+
+
+@pytest.mark.parametrize(
+    ("source", "helper_code", "extra_imports", "unit_start", "match_msg"),
+    [
+        (
+            "from __future__ import annotations; r1 = [x for x in items]\n",
+            "def _shared_h(items):\n    return [x for x in items]\n",
+            [],
+            1,
+            "cannot insert module helper",
+        ),
+        (
+            "match mode:\n    case 'a':\n        import decimal\n        r1 = f()\n",
+            "def _shared_h(x: decimal.Decimal):\n    return x\n",
+            [],
+            4,
+            "decimal",
+        ),
+        (
+            "DEFAULT = 1\nimport os\nmatch mode:\n    case 'a':\n        import math\n        DEFAULT = 2\n        r1 = f()\n",
+            "def _shared_h(x=DEFAULT):\n    return x\n",
+            [],
+            7,
+            "DEFAULT",
+        ),
+        (
+            "match mode:\n    case 'a':\n        from ext_mod import *\n        r1 = f()\n",
+            "def _shared_h(x: UnboundType):\n    return x\n",
+            [],
+            4,
+            "UnboundType",
+        ),
+    ],
+)
+def test_validate_module_helper_ordering_rejects_unorderable_cases(
+    tmp_path: Path,
+    source: str,
+    helper_code: str,
+    extra_imports: list[str],
+    unit_start: int,
+    match_msg: str,
+) -> None:
+    """Rejects header-floor collisions, eager late imports, rebound defaults, and star imports."""
+    mod_file = tmp_path / "mod.py"
+    plan = _FilePatchPlan(mod_file, "mod.py", source)
+    with pytest.raises(ValueError, match=match_msg):
+        _validate_module_helper_ordering(
+            plan,
+            helper_code,
+            "_shared_h",
+            extra_imports,
+            [{"start": unit_start, "end": unit_start}],
+        )
+
+
+def test_render_file_patch_plan_places_eager_and_deferred_helpers_independently(
+    tmp_path: Path,
+) -> None:
+    """Places an eagerly called helper before `match` while keeping a deferred helper after it."""
+    source = (
+        "match mode:\n"
+        "    case 'a':\n"
+        "        import alpha\n"
+        "        r1 = _shared_eager()\n"
+        "\n"
+        "def run():\n"
+        "    return _shared_deferred()\n"
+    )
+    mod_file = tmp_path / "mod.py"
+    plan = _FilePatchPlan(mod_file, "mod.py", source)
+    plan.module_helpers.append("def _shared_eager():\n    return 1\n")
+    plan.module_helpers.append("def _shared_deferred(x: alpha.T):\n    return x\n")
+    diff = _render_file_patch_plan(plan, replace_clones=False)
+    assert diff.index("+def _shared_eager():") < diff.index(" match mode:")
+    assert diff.index("         r1 = _shared_eager()") < diff.index(
+        "+def _shared_deferred(x: alpha.T):"
+    )
+    assert diff.index("+def _shared_deferred(x: alpha.T):") < diff.index(" def run():")
+
+
+def test_find_module_helper_insertion_index_respects_decorators_and_helper_names() -> None:
+    """Does not split decorators from definitions and clamps only on referenced helper names."""
+    decorated = [
+        "import os\n",
+        "@decorator\n",
+        "def entry():\n",
+        "    return 1\n",
+    ]
+    assert _find_module_helper_insertion_index(decorated) == 1
+
+    match_src = [
+        "import os\n",
+        "match mode:\n",
+        "    case 'a':\n",
+        "        import math\n",
+        "        val = _shared_eager()\n",
+        "\n",
+        "def entry():\n",
+        "    return _shared_late()\n",
+    ]
+    assert (
+        _find_module_helper_insertion_index(match_src, helper_names={"_shared_eager"})
+        == 1
+    )
+    assert (
+        _find_module_helper_insertion_index(match_src, helper_names={"_shared_late"})
+        == 5
+    )
