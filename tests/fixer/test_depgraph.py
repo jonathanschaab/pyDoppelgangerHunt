@@ -1627,3 +1627,96 @@ def test_sibling_common_importing_sibling_submodule_avoids_false_cycle(
     (root / "ext.py").write_text("import pkg.sub\n", encoding="utf-8")
     graph_cycle = build_module_graph(root)
     assert graph_cycle.check_cycle_if_added("pkg", "pkg._common") is not None
+
+
+@pytest.mark.parametrize(
+    ("init_export_stmt", "expect_cycle"),
+    [
+        ("from .sub import sub\n", True),
+        ("def sub(x):\n    return x * 10\n", True),
+        ("sub = lambda x: x * 10\n", True),
+        ("sub: int = 1\n", True),
+        ("from . import other as sub\n", True),
+        ("from .other import *\n", True),
+        ("def __getattr__(name):\n    return name\n", True),
+        ("globals()['sub'] = 1\n", True),
+        ("from . import sub\n", False),
+        ("from . import sub as sub\n", False),
+        ("import pkg.sub\n", False),
+        ("sub: int\n", False),
+        ("from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from .sub import sub\n", False),
+    ],
+)
+def test_package_initializer_exported_attribute_shadowing_submodule_cycle_detection(
+    tmp_path: Path, init_export_stmt: str, expect_cycle: bool
+) -> None:
+    """Retains explicit pkg initializer edges when __init__.py binds/re-exports a submodule name."""
+    root = tmp_path / "repo"
+    pkg = root / "pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text(
+        f"from .a import run_a\n{init_export_stmt}",
+        encoding="utf-8",
+    )
+    (pkg / "sub.py").write_text("def sub(x):\n    return x * 10\n", encoding="utf-8")
+    (pkg / "other.py").write_text("VAL = 1\n", encoding="utf-8")
+    (pkg / "a.py").write_text("def run_a(x):\n    return x + 1\n", encoding="utf-8")
+    # Capitalized filename sorts before __init__.py to verify pass ordering independence.
+    (pkg / "Alpha.py").write_text("from pkg import sub\n", encoding="utf-8")
+    (pkg / "direct.py").write_text("from pkg.sub import sub\n", encoding="utf-8")
+
+    graph = build_module_graph(root)
+    assert (graph.check_cycle_if_added("pkg.a", "pkg.Alpha") is not None) is expect_cycle
+    assert graph.check_cycle_if_added("pkg.a", "pkg.direct") is None
+    assert graph.check_cycle_if_imports_added(
+        "pkg", ["from . import sub"], file_path=pkg / "__init__.py", is_package=True
+    ) is None
+
+    graph.add_module("pkg._common", pkg / "_common.py")
+    graph.add_dependency("pkg.a", "pkg._common")
+    common_cycle = graph.check_cycle_if_imports_added(
+        "pkg._common", ["from pkg import sub"], file_path=pkg / "_common.py"
+    )
+    assert (common_cycle is not None) is expect_cycle
+
+
+def test_host_module_patch_skips_shadowed_init_attribute_cycle_and_unreadable_init(
+    tmp_path: Path,
+) -> None:
+    """Prevents host_module extraction from introducing a cycle that binds <module> instead of a function."""
+    from pydoppelgangerhunt.fixer import generate_refactoring_patch  # pylint: disable=import-outside-toplevel
+
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text(
+        "from .a import run_a\nfrom .sub import sub\n", encoding="utf-8"
+    )
+    (pkg / "sub.py").write_text("def sub(x):\n    return x * 10\n", encoding="utf-8")
+    (pkg / "a.py").write_text(
+        "def run_a(x):\n    a = x + 1\n    b = a * 2\n    return b\n",
+        encoding="utf-8",
+    )
+    (pkg / "b.py").write_text(
+        "from pkg import sub\n"
+        "def run_b(x):\n    a = x + 1\n    b = a * 2\n    return b\n"
+        "def call_sub(x):\n    return sub(x)\n",
+        encoding="utf-8",
+    )
+    u_b = {"file": "pkg/b.py", "name": "run_b", "kind": "function", "start": 2, "end": 5}
+    u_a = {"file": "pkg/a.py", "name": "run_a", "kind": "function", "start": 1, "end": 4}
+    patch = generate_refactoring_patch(
+        [(1.0, u_b, u_a)],
+        repo_root=str(tmp_path),
+        cross_file_strategy="host_module",
+        replace_clones=True,
+    )
+    assert "from pkg.b import" not in patch
+
+    # Unparseable __init__.py fails closed as dynamic exports
+    broken_root = tmp_path / "broken_repo"
+    bpkg = broken_root / "bpkg"
+    bpkg.mkdir(parents=True)
+    (bpkg / "__init__.py").write_text("def broken(:\n", encoding="utf-8")
+    (bpkg / "sub.py").write_text("X = 1\n", encoding="utf-8")
+    bgraph = build_module_graph(broken_root)
+    assert bgraph.package_exports_attribute("bpkg", "sub") is True

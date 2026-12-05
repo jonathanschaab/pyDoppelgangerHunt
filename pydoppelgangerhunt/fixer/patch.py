@@ -110,7 +110,6 @@ from pydoppelgangerhunt.fixer.depgraph import (
     _find_enclosing_package_root,
     _find_project_filesystem_root,
     _is_safe_repo_python_path,
-    _parse_source_imports,
     build_module_graph,
     derive_module_import_path as _derive_module_import_path,
     find_nearest_common_package,
@@ -312,13 +311,16 @@ def _register_plan_dependencies_in_graph(
     if not import_stmts:
         return
     known_modules = set(dg.mod_to_file.keys())
-    raw_imports = _parse_source_imports(
-        "\n".join(import_stmts),
+    is_pkg = file_path.name == "__init__.py"
+    joined_imports = "\n".join(import_stmts)
+    if is_pkg:
+        dg.register_package_exports(mod_name, joined_imports)
+    dg.add_source_imports(
         mod_name,
-        is_package=(file_path.name == "__init__.py"),
+        joined_imports,
+        is_package=is_pkg,
+        known_modules=known_modules,
     )
-    for imp in raw_imports:
-        dg.add_import_dependency(mod_name, imp, known_modules=known_modules)
 
 
 def _format_patch_relative_path(

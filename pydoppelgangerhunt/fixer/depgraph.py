@@ -7,10 +7,28 @@ import keyword
 import os
 from collections import deque
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import (
+    AbstractSet,
+    Any,
+    Dict,
+    List,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+)
 
-from pydoppelgangerhunt._ast_compat import safe_parse_ast
-from pydoppelgangerhunt.fixer._df_cfg import _lower_compound_clauses
+from pydoppelgangerhunt._ast_compat import is_match_node, safe_parse_ast
+from pydoppelgangerhunt.fixer._df_cfg import (
+    _collect_scope_direct_bindings,
+    _collect_shallow_named_expr_targets,
+    _default_iter_header_nodes,
+    _extract_target_bound_names,
+    _lower_compound_clauses,
+)
 from pydoppelgangerhunt.source_lines import read_python_source_text
 
 EXCLUDED_GRAPH_DIRS: Set[str] = {
@@ -638,18 +656,181 @@ def _collect_top_level_import_nodes(
     return result
 
 
-def _parse_source_imports(
-    source_text: str, current_mod: str, is_package: bool = False
-) -> Set[str]:
-    """Extracts module-level imported module dot-paths executed at runtime."""
-    imports: Set[str] = set()
+_DYNAMIC_EXPORT_CALL_NAMES = frozenset({"globals", "vars", "setattr", "exec"})
+
+
+class _PackageExports(NamedTuple):
+    """Runtime top-level attribute names bound in a package __init__.py."""
+
+    bound_attrs: Set[str]
+    has_dynamic_exports: bool
+
+
+class _ParsedSourceImports(NamedTuple):
+    """Runtime module dot-paths and explicit `from <base> import <attr>` pairs."""
+
+    raw_imports: Set[str]
+    from_attr_pairs: Set[Tuple[str, str]]
+
+
+def _expr_has_dynamic_namespace_call(root: ast.AST) -> bool:
+    """Returns True when root eagerly invokes a dynamic namespace mutation/access builtin."""
+    stack: List[ast.AST] = [root]
+    while stack:
+        node = stack.pop()
+        if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+        ):
+            stack.extend(_default_iter_header_nodes(node))
+            continue
+        if isinstance(node, ast.Call):
+            fn_name: Optional[str] = None
+            if isinstance(node.func, ast.Name):
+                fn_name = node.func.id
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in ("builtins", "__builtins__")
+            ):
+                fn_name = node.func.attr
+            if fn_name in _DYNAMIC_EXPORT_CALL_NAMES:
+                return True
+        stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
+def _scan_pkg_header_expr(expr: Optional[ast.AST], bound_attrs: Set[str]) -> bool:
+    """Records walrus bindings in expr and returns True if it invokes a dynamic export builtin."""
+    if expr is None:
+        return False
+    _collect_shallow_named_expr_targets(expr, bound_attrs)
+    return _expr_has_dynamic_namespace_call(expr)
+
+
+def _collect_package_non_import_exports(
+    stmts: Sequence[ast.AST],
+) -> _PackageExports:
+    """Collects non-import runtime top-level bindings and dynamic export flags for __init__.py."""
+    bound_attrs: Set[str] = set()
+    has_dynamic = False
+    stack: List[ast.AST] = list(stmts)
+    while stack:
+        stmt = stack.pop()
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            continue
+        if isinstance(stmt, ast.If):
+            if _is_type_checking_guard(stmt.test):
+                stack.extend(stmt.orelse)
+            elif _is_inverted_type_checking_guard(stmt.test):
+                stack.extend(stmt.body)
+            else:
+                has_dynamic = _scan_pkg_header_expr(stmt.test, bound_attrs) or has_dynamic
+                stack.extend(stmt.body)
+                stack.extend(stmt.orelse)
+            continue
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound_attrs.add(stmt.name)
+            if stmt.name == "__getattr__":
+                has_dynamic = True
+            for hdr in _default_iter_header_nodes(stmt):
+                has_dynamic = _scan_pkg_header_expr(hdr, bound_attrs) or has_dynamic
+            continue
+        clauses = _lower_compound_clauses(stmt)
+        if clauses:
+            if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                bound_attrs.update(_extract_target_bound_names(stmt.target))
+                has_dynamic = _scan_pkg_header_expr(stmt.iter, bound_attrs) or has_dynamic
+            elif isinstance(stmt, ast.While):
+                has_dynamic = _scan_pkg_header_expr(stmt.test, bound_attrs) or has_dynamic
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    bound_attrs.update(_extract_target_bound_names(item.optional_vars))
+                    has_dynamic = (
+                        _scan_pkg_header_expr(item.context_expr, bound_attrs)
+                        or has_dynamic
+                    )
+            elif is_match_node(stmt):
+                has_dynamic = (
+                    _scan_pkg_header_expr(getattr(stmt, "subject", None), bound_attrs)
+                    or has_dynamic
+                )
+            for clause in clauses:
+                bound_attrs.update(clause.bound_names)
+                has_dynamic = (
+                    _scan_pkg_header_expr(clause.guard_or_header, bound_attrs)
+                    or has_dynamic
+                )
+                stack.extend(clause.body)
+            continue
+        bound_attrs.update(
+            _collect_scope_direct_bindings(
+                [stmt],
+                include_imports=False,
+                include_bare_annassign=False,
+                exclude_declared_globals=False,
+            ).locals
+        )
+        if _expr_has_dynamic_namespace_call(stmt):
+            has_dynamic = True
+    return _PackageExports(bound_attrs, has_dynamic)
+
+
+def _collect_package_exported_attrs(
+    source_text: str, pkg_names: AbstractSet[str]
+) -> _PackageExports:
+    """Collects top-level runtime attributes bound in a package initializer, ignoring plain submodule imports."""
     tree = safe_parse_ast(source_text)
     if tree is None:
-        return imports
+        return _PackageExports(set(), True)
+    try:
+        non_import = _collect_package_non_import_exports(tree.body)
+        import_nodes = _collect_top_level_import_nodes(tree.body, include_classes=False)
+    except RecursionError:
+        return _PackageExports(set(), True)
+    bound_attrs = non_import.bound_attrs
+    has_dynamic = non_import.has_dynamic_exports
+    root_names = {pn.split(".", 1)[0] for pn in pkg_names if pn}
+    for imp_node in import_nodes:
+        if isinstance(imp_node, ast.Import):
+            for alias in imp_node.names:
+                if alias.asname:
+                    if alias.name not in {f"{pn}.{alias.asname}" for pn in pkg_names}:
+                        bound_attrs.add(alias.asname)
+                else:
+                    top_name = alias.name.split(".", 1)[0]
+                    if top_name not in root_names:
+                        bound_attrs.add(top_name)
+        else:
+            level = getattr(imp_node, "level", 0) or 0
+            raw_mod = getattr(imp_node, "module", None)
+            resolved_bases = {
+                _resolve_relative_import_path(pn, level, raw_mod, is_package=True)
+                if level > 0
+                else raw_mod
+                for pn in pkg_names
+            }
+            is_self_pkg = bool(resolved_bases & pkg_names)
+            for alias in imp_node.names:
+                if alias.name == "*":
+                    has_dynamic = True
+                elif not (is_self_pkg and alias.asname in (None, alias.name)):
+                    bound_attrs.add(alias.asname or alias.name)
+    return _PackageExports(bound_attrs, has_dynamic)
+
+
+def _parse_source_imports_detail(
+    source_text: str, current_mod: str, is_package: bool = False
+) -> _ParsedSourceImports:
+    """Extracts runtime imported module dot-paths and explicit `(base_mod, attr)` ImportFrom pairs."""
+    imports: Set[str] = set()
+    from_attr_pairs: Set[Tuple[str, str]] = set()
+    tree = safe_parse_ast(source_text)
+    if tree is None:
+        return _ParsedSourceImports(imports, from_attr_pairs)
     try:
         import_nodes = _collect_top_level_import_nodes(tree.body)
     except RecursionError:
-        return imports
+        return _ParsedSourceImports(imports, from_attr_pairs)
 
     for node in import_nodes:
         if isinstance(node, ast.Import):
@@ -671,7 +852,17 @@ def _parse_source_imports(
                 for alias in node.names:
                     if alias.name != "*":
                         imports.add(f"{base_mod}.{alias.name}")
-    return imports
+                        from_attr_pairs.add((base_mod, alias.name))
+    return _ParsedSourceImports(imports, from_attr_pairs)
+
+
+def _parse_source_imports(
+    source_text: str, current_mod: str, is_package: bool = False
+) -> Set[str]:
+    """Extracts module-level imported module dot-paths executed at runtime."""
+    return _parse_source_imports_detail(
+        source_text, current_mod, is_package=is_package
+    ).raw_imports
 
 
 class ModuleDependencyGraph:
@@ -687,6 +878,8 @@ class ModuleDependencyGraph:
         pending_descendants: Optional[Dict[str, Set[str]]] = None,
         ancestor_edges: Optional[Set[Tuple[str, str]]] = None,
         aliases: Optional[Dict[str, str]] = None,
+        package_exported_attrs: Optional[Mapping[str, AbstractSet[str]]] = None,
+        dynamic_export_packages: Optional[AbstractSet[str]] = None,
     ) -> None:
         """Initializes a module dependency graph scoped to a repository root."""
         self.repo_root = _resolve_root_path(repo_root)
@@ -704,6 +897,14 @@ class ModuleDependencyGraph:
         )
         self._ancestor_edges: Set[Tuple[str, str]] = (
             ancestor_edges.copy() if ancestor_edges else set()
+        )
+        self._package_exported_attrs: Dict[str, Set[str]] = (
+            {k: set(v) for k, v in package_exported_attrs.items()}
+            if package_exported_attrs
+            else {}
+        )
+        self._dynamic_export_packages: Set[str] = (
+            set(dynamic_export_packages) if dynamic_export_packages else set()
         )
 
     def canonicalize_module_name(self, mod_name: str) -> str:
@@ -784,7 +985,84 @@ class ModuleDependencyGraph:
             pending_descendants=self._pending_descendants,
             ancestor_edges=self._ancestor_edges,
             aliases=self.aliases,
+            package_exported_attrs=self._package_exported_attrs,
+            dynamic_export_packages=self._dynamic_export_packages,
         )
+
+    def mark_package_dynamic_exports(self, mod_name: str) -> None:
+        """Conservatively marks a package initializer as potentially exporting any attribute."""
+        canon = self.canonicalize_module_name(mod_name)
+        if canon:
+            self._dynamic_export_packages.add(canon)
+
+    def register_package_exports(
+        self, mod_name: str, source_text: str, *, alias_name: str = ""
+    ) -> None:
+        """Records runtime attributes bound in a package __init__.py that may shadow submodules."""
+        canon = self.canonicalize_module_name(mod_name)
+        if not canon:
+            return
+        pkg_names = {n for n in (canon, mod_name, alias_name) if n}
+        exports = _collect_package_exported_attrs(source_text, pkg_names)
+        if exports.bound_attrs:
+            self._package_exported_attrs.setdefault(canon, set()).update(
+                exports.bound_attrs
+            )
+        if exports.has_dynamic_exports:
+            self._dynamic_export_packages.add(canon)
+
+    def package_exports_attribute(self, pkg_mod: str, attr_name: str) -> bool:
+        """Returns True if pkg_mod's __init__.py binds attr_name or has dynamic exports."""
+        canon = self.canonicalize_module_name(pkg_mod)
+        return canon in self._dynamic_export_packages or (
+            attr_name in self._package_exported_attrs.get(canon, ())
+        )
+
+    def _resolve_source_import_targets(
+        self,
+        from_mod: str,
+        source_text: str,
+        *,
+        is_package: bool = False,
+        known_modules: Optional[Set[str]] = None,
+    ) -> List[str]:
+        """Resolves runtime source imports into sorted canonical dependency module names."""
+        if not from_mod:
+            return []
+        from_canon = self.canonicalize_module_name(from_mod)
+        known = known_modules if known_modules is not None else set(self.mod_to_file.keys())
+        parsed = _parse_source_imports_detail(
+            source_text, from_mod, is_package=is_package
+        )
+        targets: Set[str] = set()
+        for raw_imp in parsed.raw_imports:
+            target = self.resolve_import_target(raw_imp, known_modules=known)
+            if target:
+                targets.add(self.canonicalize_module_name(target))
+        for base_mod, attr_name in parsed.from_attr_pairs:
+            base_canon = self.canonicalize_module_name(base_mod)
+            if (
+                base_canon in self.mod_to_file
+                and base_canon != from_canon
+                and self.package_exports_attribute(base_canon, attr_name)
+            ):
+                targets.add(base_canon)
+        return sorted(targets)
+
+    def add_source_imports(
+        self,
+        from_mod: str,
+        source_text: str,
+        *,
+        is_package: bool = False,
+        known_modules: Optional[Set[str]] = None,
+    ) -> None:
+        """Parses and wires all runtime import edges for from_mod, including shadowed package attributes."""
+        from_canon = self.canonicalize_module_name(from_mod)
+        for target_canon in self._resolve_source_import_targets(
+            from_mod, source_text, is_package=is_package, known_modules=known_modules
+        ):
+            self.add_dependency(from_canon, target_canon)
 
     def resolve_import_target(
         self,
@@ -1011,18 +1289,16 @@ class ModuleDependencyGraph:
         elif from_canon not in tentative.adjacency:
             tentative.adjacency[from_canon] = set()
 
-        raw_imports = _parse_source_imports(
-            "\n".join(import_stmts), from_canon, is_package=is_package
-        )
         known = set(tentative.mod_to_file.keys())
-
-        for raw_imp in sorted(raw_imports):
-            target = tentative.resolve_import_target(raw_imp, known_modules=known)
-            if not target:
-                continue
-            target_canon = tentative.canonicalize_module_name(target)
+        targets = tentative._resolve_source_import_targets(  # pylint: disable=protected-access
+            from_canon,
+            "\n".join(import_stmts),
+            is_package=is_package,
+            known_modules=known,
+        )
+        for target_canon in targets:
             if target_canon == from_canon:
-                return [from_mod, target]
+                return [from_mod, target_canon]
             cycle = tentative.check_cycle_if_added(from_canon, target_canon)
             if cycle is not None:
                 return cycle
@@ -1106,23 +1382,29 @@ class ModuleDependencyGraph:
 
         known_modules = set(graph.mod_to_file.keys())
 
-        # Second pass: parse imports and wire edges
+        # Second pass: read sources once, populating all package initializer exports before wiring edges
+        loaded_sources: List[Tuple[bool, str, str, str]] = []
         for p_file, mod_name, alias_name in file_to_names:
+            is_pkg = p_file.name == "__init__.py"
             try:
                 content = read_python_source_text(p_file, strict=True)
             except (OSError, SyntaxError, LookupError, UnicodeError, ValueError):
+                if is_pkg:
+                    graph.mark_package_dynamic_exports(mod_name)
                 continue
-            raw_imports = _parse_source_imports(
-                content, mod_name, is_package=(p_file.name == "__init__.py")
+            if is_pkg:
+                graph.register_package_exports(mod_name, content, alias_name=alias_name)
+            loaded_sources.append((is_pkg, mod_name, alias_name, content))
+
+        # Third pass: parse imports and wire edges using complete package export maps
+        for is_pkg, mod_name, alias_name, content in loaded_sources:
+            graph.add_source_imports(
+                mod_name, content, is_package=is_pkg, known_modules=known_modules
             )
             if alias_name and alias_name != mod_name:
-                raw_imports.update(
-                    _parse_source_imports(
-                        content, alias_name, is_package=(p_file.name == "__init__.py")
-                    )
+                graph.add_source_imports(
+                    alias_name, content, is_package=is_pkg, known_modules=known_modules
                 )
-            for imp in raw_imports:
-                graph.add_import_dependency(mod_name, imp, known_modules=known_modules)
         return graph
 
 
