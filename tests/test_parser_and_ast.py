@@ -801,7 +801,7 @@ def test_harvest_units_structural_hash(tmp_path: Path) -> None:
     assert units2[0]["structural_hash"] == u["structural_hash"]
 
 
-def test_batch_43_ast_constructs_canonicalizers_and_branch_harvesting(tmp_path: Path) -> None:
+def test_ast_constructs_canonicalizers_and_branch_harvesting(tmp_path: Path) -> None:
     """Test AST node types, commutative canonicalization, idiom reduction, and branch harvesting."""
     # 1. Expanded boilerplate recognition (exception, warn, info, custom)
     tree_ex = ast.parse("logger.exception('failed')").body[0]
@@ -891,9 +891,11 @@ def test_batch_43_ast_constructs_canonicalizers_and_branch_harvesting(tmp_path: 
             pass
 
     if hasattr(ast, "match_case"):
+        from pydoppelgangerhunt.parser import _AbstractCondSentinel  # pylint: disable=import-outside-toplevel
+
         t_guard = ast.parse("match x:\n    case 1 if a > 0:\n        pass")
         nodes_guard = _walk_ast_nodes(t_guard, abstract_expressions=True)
-        assert any(isinstance(n, ast.Name) and n.id == "__ABSTRACT_COND__" for n in nodes_guard)
+        assert any(isinstance(n, _AbstractCondSentinel) for n in nodes_guard)
 
     # 8. Clause-level branch harvesting across Try (else, finally) and Match (cases)
     src_try = tmp_path / "clause_try.py"
@@ -956,8 +958,8 @@ def test_batch_43_ast_constructs_canonicalizers_and_branch_harvesting(tmp_path: 
         assert "match_proc:case_2" in m_clause_names
 
 
-def test_batch_45_idiom_canonicalizer_and_baseline_legacy(tmp_path: Path) -> None:
-    """Test Batch 45 enhancements: SetComp/DictComp/AsyncFor canonicalization, fatal/trace boilerplate, legacy baselines."""
+def test_idiom_canonicalizer_and_baseline_legacy(tmp_path: Path) -> None:
+    """Verifies SetComp/DictComp/AsyncFor canonicalization, fatal/trace boilerplate, and legacy baselines."""
     # 1. Boilerplate node checks for fatal and trace
     fatal_tree = ast.parse("logger.fatal('severe error')\nlogger.trace('tracing step')")
     for stmt in fatal_tree.body:
@@ -1057,8 +1059,8 @@ def test_batch_45_idiom_canonicalizer_and_baseline_legacy(tmp_path: Path) -> Non
     assert prune_res.retained_count == 0
 
 
-def test_batch_50_parser_and_baseline_deep_hardening(tmp_path: Path) -> None:
-    """Batch 50: Test AST canonicalization, scope visitor, decorator inspection, and baseline pruning."""
+def test_parser_canonicalization_scope_visitor_and_baseline_pruning(tmp_path: Path) -> None:
+    """Verifies AST canonicalization, scope visitor, decorator inspection, and baseline pruning."""
     # pylint: disable=import-outside-toplevel,protected-access
     from typing import Any
     from pydoppelgangerhunt.baseline import prune_baseline
@@ -1315,8 +1317,8 @@ def test_harvest_file_units_nested_function_receiver_kind_isolation(tmp_path: Pa
     assert inner_u.get("receiver_kind") is None
     assert inner_u.get("is_static") is False
 
-def test_batch_83_comprehension_in_method_argument_annotation(tmp_path: Path) -> None:
-    """Verifies that comprehensions embedded inside method argument annotations record enclosing_class correctly."""
+def test_comprehension_in_method_argument_annotation_and_default(tmp_path: Path) -> None:
+    """Verifies comprehensions in method argument annotations and defaults record enclosing_class."""
     from pydoppelgangerhunt.parser import harvest_file_units  # pylint: disable=import-outside-toplevel
 
     f = tmp_path / "handler.py"
@@ -1324,16 +1326,183 @@ def test_batch_83_comprehension_in_method_argument_annotation(tmp_path: Path) ->
         "class Handler:\n"
         "    def process(\n"
         "        self,\n"
-        "        flags: list = [x for x in (1, 2)],\n"
-        "        *, \n"
+        "        flags: [x for x in (1, 2)] = [],\n"
+        "        *,\n"
         "        options: dict = {k: v for k, v in [('a', 1)]}\n"
         "    ) -> None:\n"
         "        pass\n"
     )
     f.write_text(code, encoding="utf-8")
 
-    units = harvest_file_units(str(f), repo_root=str(tmp_path), min_lines=1, min_tokens=1, comprehensions=True)
+    units = harvest_file_units(
+        str(f),
+        repo_root=str(tmp_path),
+        min_lines=1,
+        min_tokens=1,
+        comprehensions=True,
+        strip_annotations=False,
+    )
     comp_units = [u for u in units if u.get("kind") == "comprehension"]
     assert len(comp_units) == 2
     for comp in comp_units:
         assert comp.get("enclosing_class") == "Handler"
+
+
+def test_parser_call_sequence_accepts_tuples_and_preserves_add_kwargs() -> None:
+    """Verifies extract_call_sequence handles tuples and idiom canonicalizer preserves .add() kwargs."""
+    import ast  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.parser import (  # pylint: disable=import-outside-toplevel
+        _IdiomCanonicalizer,
+        extract_call_sequence,
+    )
+
+    tree = ast.parse("foo()\nbar()\n")
+    assert extract_call_sequence(tuple(tree.body)) == ["foo", "bar"]
+
+    kw_src = "q = set()\nfor x in xs:\n    q.add(x, prio=1)\n"
+    canon = _IdiomCanonicalizer().visit(ast.parse(kw_src))
+    assert any(isinstance(node, ast.For) for node in ast.walk(canon))
+
+
+def test_sync_def_containing_async_generator_exp_stays_synchronous(tmp_path: Path) -> None:
+    """Verifies GeneratorExp async clauses do not mark enclosing synchronous blocks as async."""
+    from pydoppelgangerhunt.parser import harvest_file_units  # pylint: disable=import-outside-toplevel
+
+    src = tmp_path / "sync_async_genexp.py"
+    src.write_text(
+        "def make_stream(source):\n"
+        "    if source is not None:\n"
+        "        gen = (x async for x in source)\n"
+        "        register(gen)\n"
+        "        return gen\n"
+        "    return None\n",
+        encoding="utf-8",
+    )
+    units = harvest_file_units(str(src), repo_root=str(tmp_path), min_lines=1, min_tokens=1)
+    by_name = {u["name"]: u for u in units}
+    assert by_name["make_stream"]["is_async"] is False
+    assert by_name["make_stream:If"]["is_async"] is False
+
+
+def test_notebook_harvesting_preserves_scope_metadata_and_forwards_flags(tmp_path: Path) -> None:
+    """Verifies .ipynb harvesting records method/closure metadata and honors functions_only."""
+    import json as _json  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.parser import harvest_file_units  # pylint: disable=import-outside-toplevel
+
+    nb_file = tmp_path / "analysis.ipynb"
+    nb_payload = {
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": [
+            {
+                "cell_type": "code",
+                "metadata": {},
+                "source": [
+                    "class Calc:\n",
+                    "    def compute(self, x):\n",
+                    "        def inner(y):\n",
+                    "            a = y + 1\n",
+                    "            b = a * 2\n",
+                    "            return b + 3\n",
+                    "        res = inner(x)\n",
+                    "        return res + self.bias\n",
+                ],
+            }
+        ],
+    }
+    nb_file.write_text(_json.dumps(nb_payload), encoding="utf-8")
+
+    units_fn_only = harvest_file_units(
+        str(nb_file),
+        repo_root=str(tmp_path),
+        min_lines=1,
+        min_tokens=1,
+        functions_only=True,
+        harvest_closures=True,
+    )
+    assert not any(u["kind"] == "notebook_cell" for u in units_fn_only)
+    method_u = next(u for u in units_fn_only if u["name"] == "compute")
+    assert method_u["enclosing_class"] == "Calc"
+    assert method_u["enclosing_class_start"] == 1
+    assert method_u["receiver_kind"] == "instance"
+    closure_u = next(u for u in units_fn_only if u["kind"] == "closure")
+    assert "inner" in closure_u["name"]
+    assert closure_u["enclosing_class"] == "Calc"
+
+
+def test_single_compound_body_function_harvested_and_complex_expr_records_class(
+    tmp_path: Path,
+) -> None:
+    """Verifies single-compound-statement functions and complex_expr class enclosure metadata."""
+    from pydoppelgangerhunt.parser import harvest_file_units  # pylint: disable=import-outside-toplevel
+
+    src = tmp_path / "compound_and_expr.py"
+    src.write_text(
+        "def guarded(items):\n"
+        "    with open_ctx() as handle:\n"
+        "        total = 0\n"
+        "        for item in items:\n"
+        "            total += item\n"
+        "        return total\n"
+        "\n"
+        "class Service:\n"
+        "    def score(self, a, b, c, d):\n"
+        "        val = (a + b) * (c - d) + (a * c) - (b * d)\n"
+        "        return val\n",
+        encoding="utf-8",
+    )
+    fn_units = harvest_file_units(
+        str(src), repo_root=str(tmp_path), min_lines=3, min_tokens=5, functions_only=True
+    )
+    assert any(u["name"] == "guarded" and u["kind"] == "function" for u in fn_units)
+
+    expr_units = harvest_file_units(
+        str(src),
+        repo_root=str(tmp_path),
+        min_lines=1,
+        min_tokens=1,
+        complex_expressions=True,
+        min_expr_complexity=3,
+    )
+    cx_units = [u for u in expr_units if u["kind"] == "complex_expr"]
+    assert len(cx_units) >= 1
+    assert any(u.get("enclosing_class") == "Service" for u in cx_units)
+
+
+def test_parser_memory_error_inline_suppression_pep263_and_sentinel_isolation(
+    tmp_path: Path,
+) -> None:
+    """Verifies OOM propagation, None end_lineno guard, PEP 263 cookies, and non-colliding sentinels."""
+    from unittest import mock  # pylint: disable=import-outside-toplevel
+    import pytest  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.parser import (  # pylint: disable=import-outside-toplevel
+        _CommutativeCanonicalizer,
+        check_inline_suppression,
+        get_ast_tokens,
+        harvest_file_units,
+    )
+
+    with mock.patch("ast.dump", side_effect=MemoryError("oom")):
+        with pytest.raises(MemoryError):
+            _CommutativeCanonicalizer()._sort_key(ast.parse("x + y"))  # pylint: disable=protected-access
+
+    assert check_inline_suppression(["x = 1\n"], 1, None) is False  # type: ignore[arg-type]
+
+    latin_file = tmp_path / "latin1_mod.py"
+    latin_file.write_bytes(
+        b"# -*- coding: latin-1 -*-\n"
+        b"def greet(name):\n"
+        b"    prefix = 'caf\xe9 '\n"
+        b"    msg = prefix + name\n"
+        b"    return msg\n"
+    )
+    latin_units = harvest_file_units(str(latin_file), repo_root=str(tmp_path), min_lines=2, min_tokens=5)
+    assert any(u["name"] == "greet" for u in latin_units)
+
+    user_expr_tokens = get_ast_tokens(ast.parse("res = __ABSTRACT_EXPR__"), abstract_expressions=False)
+    assert "VAR" in user_expr_tokens
+    assert "EXPR" not in user_expr_tokens
+    user_cond_tokens = get_ast_tokens(ast.parse("if __ABSTRACT_COND__:\n    pass"), abstract_expressions=False)
+    assert "VAR" in user_cond_tokens
+    assert "COND" not in user_cond_tokens

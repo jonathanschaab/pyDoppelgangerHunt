@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pydoppelgangerhunt"
-version = "1.0.0"
+version = "2.0.0"
 description = "AST structural code clone detector, redundancy gate, and refactoring patch synthesizer for Python."
 readme = "README.md"
 license = { text = "MIT" }
@@ -47,7 +47,7 @@ Repository = "https://github.com/jonathanschaab/pyDoppelgangerHunt.git"
 Issues = "https://github.com/jonathanschaab/pyDoppelgangerHunt/issues"
 
 [project.scripts]
-pydoppelgangerhunt = "pydoppelgangerhunt.cli:main"
+pydoppelgangerhunt = "pydoppelgangerhunt.cli:console_main"
 
 [project.optional-dependencies]
 dev = [
@@ -57,7 +57,7 @@ dev = [
     "pylint>=3.0.0",
     "bandit>=1.7.0",
     "deptry>=0.12.0; python_version >= '3.10'",
-    "pip-audit>=2.7.0; python_version >= '3.10'",
+    "pip-audit>=2.7.0; python_version >= '3.11'",
     "build>=1.0.0",
     "tomli>=2.0.0; python_version < '3.11'",
 ]
@@ -70,6 +70,8 @@ threshold = 0.90
 min_lines = 8
 min_tokens = 15
 idioms = true
+# closure_strictness = "strict"
+# non_suppressing_ctx_managers = []
 exclude = [
     "tests",
     ".git",
@@ -138,7 +140,7 @@ module = "tomli.*"
 ignore_missing_imports = true
 
 [tool.pylint.main]
-py-version = "3.10"
+py-version = "3.9"
 ignore = ["tests"]
 
 [tool.pylint.messages_control]

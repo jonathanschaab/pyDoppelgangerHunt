@@ -13,17 +13,22 @@ import pytest
 from pydoppelgangerhunt import (
     analyze_unit_variable_scope,
     generate_refactoring_patch,
+    inspect_single_unit_scope,
     synthesize_shared_helper_code,
 )
-from pydoppelgangerhunt.fixer import (  # pylint: disable=protected-access
+from pydoppelgangerhunt.fixer._df_block_flow import (  # pylint: disable=protected-access
     _analyze_block_assignment,
     _block_terminates,
+)
+from pydoppelgangerhunt.fixer._df_with_rules import (  # pylint: disable=protected-access
     _extract_deleted_names,
+    _walrus_assignment_in_expr,
+)
+from pydoppelgangerhunt.fixer.scope import (  # pylint: disable=protected-access
     _inspect_unit_scope,
     _normalize_receiver_attr_name,
     _normalize_receiver_attrs,
     _unfold_receiver_attribute,
-    _walrus_assignment_in_expr,
 )
 from pydoppelgangerhunt.parser import harvest_file_units
 
@@ -329,7 +334,7 @@ def test_synthesize_helper_with_pragma_and_import_preservation(tmp_path: Path) -
     assert "# type: ignore[operator]" in helper
 
 def test_mixed_binding_preserves_cls_argument(tmp_path: Path) -> None:
-    """Verifies that mixed instance and class binding retains cls in helper call arguments."""
+    """Verifies non-receiver cls parameters stay instance-bound and mixed-receiver subroutines report mixed."""
     f = tmp_path / "factory.py"
     code = (
         "class WidgetFactory:\n"
@@ -340,9 +345,25 @@ def test_mixed_binding_preserves_cls_argument(tmp_path: Path) -> None:
     f.write_text(code, encoding="utf-8")
     u = {"file": str(f), "start": 2, "end": 4, "name": "build_item", "kind": "function", "enclosing_class": "WidgetFactory"}
     scope = analyze_unit_variable_scope(u, repo_root=str(tmp_path))
-    assert scope.get("binding_kind") == "mixed"
+    assert scope.get("binding_kind") == "instance"
     assert scope.get("has_instance_binding") is True
-    assert scope.get("has_class_binding") is True
+    assert scope.get("has_class_binding") is False
+    assert scope.get("inputs") == ["self", "cls", "item_id"]
+
+    # A subroutine referencing both instance and class receivers has genuine mixed binding.
+    sub_f = tmp_path / "mixed_sub.py"
+    sub_code = (
+        "def run(self, cls, item_id):\n"
+        "    self.count += 1\n"
+        "    out = cls.prefix + item_id\n"
+        "    return out\n"
+    )
+    sub_f.write_text(sub_code, encoding="utf-8")
+    u_sub = {"file": str(sub_f), "start": 2, "end": 3, "kind": "subroutine"}
+    sub_scope = analyze_unit_variable_scope(u_sub, repo_root=str(tmp_path))
+    assert sub_scope.get("binding_kind") == "mixed"
+    assert sub_scope.get("has_instance_binding") is True
+    assert sub_scope.get("has_class_binding") is True
 
 def test_closure_returns_not_classified_as_control_flow_hazards(tmp_path: Path) -> None:
     """Verifies that whole closure units with return statements are not flagged as embedded_return hazards."""
@@ -535,7 +556,10 @@ def test_comprehension_token_span_and_bare_call_replacement(tmp_path: Path) -> N
 
 def test_annassign_without_value_not_treated_as_definite_assignment(tmp_path: Path) -> None:
     """Verifies that type annotations without values do not prevent conditional output initialization."""
-    from pydoppelgangerhunt.fixer import _analyze_block_assignment, synthesize_shared_helper_code  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer import synthesize_shared_helper_code  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer._df_block_flow import (  # pylint: disable=import-outside-toplevel
+        _analyze_block_assignment,
+    )
 
     tree = ast.parse("res: int\nif flag:\n    res = 42\n")
     definite, conditional = _analyze_block_assignment(tree.body)
@@ -560,7 +584,7 @@ def test_comprehension_multi_generator_scoping(tmp_path: Path) -> None:
         "start": 2,
         "end": 2,
         "start_col": 7,
-        "end_col": 42,
+        "end_col": 41,  # Byte length of line 2 ("flat = [x for row in matrix for x in row]") without trailing newline
         "name": "flat_comp",
         "kind": "comprehension",
     }
@@ -1346,7 +1370,7 @@ def test_partially_overlapping_inputs_preserves_full_signature(tmp_path: Path) -
 @pytest.mark.skipif(sys.version_info < (3, 10), reason="Pattern matching requires Python 3.10+")
 def test_is_irrefutable_pattern_and_case() -> None:
     """Verifies that _is_irrefutable_case identifies wildcard, as, and alternative irrefutable patterns."""
-    from pydoppelgangerhunt.fixer import _is_irrefutable_case  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer._df_closures import _is_irrefutable_case  # pylint: disable=import-outside-toplevel
 
     code = (
         "match x:\n"
@@ -1421,7 +1445,7 @@ def test_match_pattern_stores_deletion_and_as_pattern_definite_assignment() -> N
 
 @pytest.mark.skipif(sys.version_info < (3, 10), reason="Pattern matching requires Python 3.10+")
 def test_match_guard_walrus_definite_in_case_body() -> None:
-    """Verifies that walrus variables defined in match guards are recognized as definite within the case body."""
+    """Verifies that walrus variables defined in match guards are definite inside the case body and spill conditionally on guard failure."""
     code = (
         "match x:\n"
         "    case items if (n := len(items)) > 0:\n"
@@ -1433,11 +1457,74 @@ def test_match_guard_walrus_definite_in_case_body() -> None:
     tree = ast.parse(code)
     definite, conditional = _analyze_block_assignment(tree.body)
 
-    # res is definitely assigned across the whole match
+    # Verify Python runtime semantics: when x = [1], del n removes n; when x = [], the guard
+    # binds n = 0 and evaluates False, entering case _ with n still bound.
+    ns_nonempty: dict[str, object] = {"x": [1]}
+    exec(compile(code, "<match_guard_nonempty>", "exec"), ns_nonempty)  # nosec B102  # pylint: disable=exec-used
+    assert "n" not in ns_nonempty
+
+    ns_empty: dict[str, object] = {"x": []}
+    exec(compile(code, "<match_guard_empty>", "exec"), ns_empty)  # nosec B102  # pylint: disable=exec-used
+    assert ns_empty["n"] == 0
+
+    # res is definitely assigned across the whole match; n is conditionally bound across fallthrough
     assert "res" in definite
-    # n was walrus-assigned in the guard and deleted inside the case body, so it should not be definite or conditional
     assert "n" not in definite
-    assert "n" not in conditional
+    assert "n" in conditional
+
+    # Inside the guarded case body itself, n is definite prior to use/deletion, so n is not a free input
+    scope_info = inspect_single_unit_scope(
+        {
+            "file": "virtual.py",
+            "name": "guarded_match",
+            "kind": "compound_block",
+            "start": 1,
+            "end": 7,
+            "source_code": (
+                "match x:\n"
+                "    case items if (n := len(items)) > 0:\n"
+                "        used = n\n"
+                "        del n\n"
+                "        res = used\n"
+                "    case _:\n"
+                "        res = 2\n"
+            ),
+        }
+    )
+    assert "n" not in scope_info["inputs"]
+
+    scope_without_walrus = inspect_single_unit_scope(
+        {
+            "file": "virtual.py",
+            "name": "unguarded_match",
+            "kind": "compound_block",
+            "start": 1,
+            "end": 7,
+            "source_code": (
+                "match x:\n"
+                "    case items if len(items) > 0:\n"
+                "        used = n\n"
+                "        del n\n"
+                "        res = used\n"
+                "    case _:\n"
+                "        res = 2\n"
+            ),
+        }
+    )
+    assert "n" in scope_without_walrus["inputs"]
+
+    # When case _ also binds n without deleting it in case 1, n is definite across the entire match
+    definite_all, _ = _analyze_block_assignment(
+        ast.parse(
+            "match x:\n"
+            "    case items if (n := len(items)) > 0:\n"
+            "        res = n\n"
+            "    case _:\n"
+            "        n = 0\n"
+            "        res = 2\n"
+        ).body
+    )
+    assert "n" in definite_all
 
 
 def test_unfold_receiver_attribute_custom_receivers() -> None:
@@ -1996,11 +2083,8 @@ def test_scope_visitor_pep695_type_params_and_type_alias(tmp_path: Path) -> None
     assert "V" in scope_def["inputs"]
 
 
-def test_subroutine_local_import_skips_downstream_read_scan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Verifies that subroutines with only local imports do not invoke collect_downstream_read_names."""
-    import pydoppelgangerhunt.fixer.scope as scope_mod
+def test_merge_type_params_variants() -> None:
+    """Verifies _merge_type_params merges matching/conflicting bounds, defaults, and parameter kinds."""
     from pydoppelgangerhunt.fixer.scope import _merge_type_params
 
     assert _merge_type_params(["T: int"], ["T: int"]) == ["T: int"]
@@ -2012,7 +2096,14 @@ def test_subroutine_local_import_skips_downstream_read_scan(
     assert _merge_type_params(["T"], []) == ["T"]
     assert _merge_type_params([], ["U"]) == ["U"]
 
-    calls: list[ set[str] ] = []
+
+def test_subroutine_local_import_pruned_via_downstream_read_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies subroutines with local imports query downstream reads and prune unread import bindings."""
+    import pydoppelgangerhunt.fixer.scope as scope_mod
+
+    calls: list[set[str]] = []
 
     def _spy_downstream(*args: Any, **kwargs: Any) -> set[str]:
         calls.append(set(kwargs.get("candidates") or ()))
@@ -2036,7 +2127,7 @@ def test_subroutine_local_import_skips_downstream_read_scan(
         "name": "compute_sub",
     }
     scope = _inspect_unit_scope(u, repo_root=str(tmp_path))
-    assert calls == []
+    assert calls == [{"math"}]
     assert "math" not in scope["outputs"]
     assert "res" in scope["outputs"]
 
@@ -2068,3 +2159,949 @@ def test_scope_visitor_comprehension_subscript_target(tmp_path: Path) -> None:
         assert "LocalAlias" in scope_inmem["outputs"]
         assert "val" in scope_inmem["outputs"]
 
+
+def test_scope_visitor_comprehension_non_async_generator_and_loop_orelse() -> None:
+    """Verifies comprehension eagerness, generator async isolation, loop orelse break/continue, and class annotations."""
+    from pydoppelgangerhunt.fixer.scope import (  # pylint: disable=import-outside-toplevel
+        inspect_single_unit_scope,
+    )
+
+    # 1. List comprehension inside def is eager, while generator expression is deferred and non-async
+    src_gen = (
+        "def make_gen(items):\n"
+        "    return (x async for x in items)\n"
+    )
+    sc_gen = inspect_single_unit_scope(
+        {"file": "g.py", "name": "make_gen", "kind": "function", "start": 1, "end": 2, "source_text": src_gen}
+    )
+    assert sc_gen["is_async"] is False
+
+    # 2. break inside loop orelse triggers naked_break hazard
+    src_orelse = (
+        "for i in range(3):\n"
+        "    pass\n"
+        "else:\n"
+        "    break\n"
+    )
+    sc_orelse = inspect_single_unit_scope(
+        {"file": "o.py", "name": "blk", "kind": "for_loop", "start": 1, "end": 4, "source_text": src_orelse}
+    )
+    assert "naked_break" in sc_orelse["control_flow_hazards"]
+
+    # 3. Class-body bare AnnAssign annotation captures referenced variable as input
+    src_cls_ann = (
+        "def outer(MyType):\n"
+        "    class Holder:\n"
+        "        field: MyType\n"
+        "    return Holder\n"
+    )
+    sc_cls_ann = inspect_single_unit_scope(
+        {"file": "c.py", "name": "blk", "kind": "class", "start": 2, "end": 3, "source_text": src_cls_ann}
+    )
+    assert "MyType" in sc_cls_ann["inputs"]
+
+    # 4. Nested global mutation is tracked in nested_globals and rejects cross-file extraction
+    src_nested_g = (
+        "def outer(x):\n"
+        "    def inner():\n"
+        "        global SHARED_COUNTER\n"
+        "        SHARED_COUNTER += x\n"
+        "    return inner\n"
+    )
+    sc_ng = inspect_single_unit_scope(
+        {"file": "ng.py", "name": "outer", "kind": "function", "start": 1, "end": 5, "source_text": src_nested_g}
+    )
+    assert "SHARED_COUNTER" in sc_ng["nested_globals"]
+
+    # 5. Private __mangled names in keyword args, global, and AnnAssign are detected symmetrically
+    for mangled_body, end_ln in (
+        ("        return fn(__token=42)\n", 3),
+        ("        global __secret\n        return __secret\n", 4),
+        ("        __flag: int = 1\n        return __flag\n", 4),
+    ):
+        mangled_src = f"class Box:\n    def m(self, fn):\n{mangled_body}"
+        sc_m = inspect_single_unit_scope(
+            {"file": "m.py", "name": "m", "kind": "method", "start": 2, "end": end_ln, "source_text": mangled_src}
+        )
+        assert sc_m["has_mangled_names"] is True
+
+    # 6. Conditional output inside with preserves pre-bound input rather than treating it as definite
+    src_with_out = (
+        "def run(cm, flag):\n"
+        "    x = 0\n"
+        "    with cm():\n"
+        "        if flag:\n"
+        "            x = 1\n"
+        "    return x\n"
+    )
+    sc_wo = inspect_single_unit_scope(
+        {"file": "w.py", "name": "blk", "kind": "basic_block", "start": 3, "end": 5, "source_text": src_with_out}
+    )
+    assert "x" in sc_wo["inputs"]
+    assert "x" in sc_wo["outputs"]
+    assert "x" not in sc_wo["definite_stores"]
+
+
+def test_stale_source_code_against_sliced_source_lines_fails_closed() -> None:
+    """Verifies contradictory source_code against pre-sliced source_lines emits stale_source_code."""
+    from pydoppelgangerhunt.fixer.scope import (  # pylint: disable=import-outside-toplevel
+        inspect_single_unit_scope,
+    )
+
+    sc = inspect_single_unit_scope(
+        {
+            "file": "ghost.py",
+            "name": "calc",
+            "kind": "function",
+            "start": 1,
+            "end": 2,
+            "source_lines": ["def calc(a, b):\n", "    return a + b\n"],
+            "source_lines_is_sliced": True,
+            "source_code": "def calc(c, d):\n    return c * d\n",
+        }
+    )
+    assert "stale_source_code" in sc["control_flow_hazards"]
+    assert sc["is_control_flow_safe"] is False
+
+
+def test_sync_lambda_and_sync_generator_effective_async_resolution() -> None:
+    """Verifies sync lambdas inside async defs and standalone sync generators resolve is_async=False."""
+    from pydoppelgangerhunt.fixer.scope import (  # pylint: disable=import-outside-toplevel
+        inspect_single_unit_scope,
+    )
+
+    src_lam = (
+        "async def outer(x):\n"
+        "    fn = lambda y: x + y\n"
+        "    return fn\n"
+    )
+    sc_lam = inspect_single_unit_scope(
+        {
+            "file": "lam.py",
+            "name": "outer:<lambda>",
+            "kind": "closure",
+            "start": 2,
+            "end": 2,
+            "start_col": 9,
+            "end_col": 24,
+            "source_text": src_lam,
+        }
+    )
+    assert sc_lam["is_async"] is False
+
+    src_gen = "def gen(xs):\n    for x in xs:\n        yield x\n"
+    sc_gen = inspect_single_unit_scope(
+        {"file": "sg.py", "name": "gen", "kind": "function", "start": 1, "end": 3, "source_text": src_gen}
+    )
+    assert sc_gen["is_async"] is False
+    assert sc_gen["has_yield"] is True
+
+
+def test_shadowed_builtins_preserved_in_params_stores_outputs_and_closures() -> None:
+    """Verifies shadowed builtin names stay in params/inputs/outputs/closures while unshadowed builtins stay filtered."""
+    src_param = "def fetch_a(id: int):\n    return db.get(id) + len(db)\n"
+    sc_param = _inspect_unit_scope(
+        {"start": 1, "end": 2, "kind": "function", "source_text": src_param}
+    )
+    assert sc_param["inputs"] == ["id", "db"]
+    assert [p["name"] for p in sc_param["param_details"]] == ["id"]
+    assert "len" not in sc_param["inputs"]
+
+    src_clos = (
+        "def outer(record):\n"
+        "    id = 0\n"
+        "    def cb():\n"
+        "        return id\n"
+        "    id = record['id']\n"
+        "    res = cb()\n"
+        "    return res\n"
+    )
+    sc_clos = _inspect_unit_scope(
+        {
+            "start": 5,
+            "end": 6,
+            "kind": "basic_block",
+            "source_text": src_clos,
+            "closure_strictness": "pedantic",
+        }
+    )
+    assert sc_clos["outputs"] == ["id", "res"]
+    assert sc_clos["is_control_flow_safe"] is False
+    assert "severed_closure_cell" in sc_clos["control_flow_hazards"]
+
+
+def test_subroutine_single_function_def_not_unwrapped_for_closure_analysis() -> None:
+    """Verifies subroutine units containing a single nested def preserve FunctionDef in candidate_stmts."""
+    src = (
+        "def outer():\n"
+        "    x = 1\n"
+        "    def inner():\n"
+        "        return x\n"
+        "    x = 2\n"
+        "    return inner\n"
+    )
+    sc = _inspect_unit_scope(
+        {
+            "start": 3,
+            "end": 4,
+            "kind": "basic_block",
+            "is_subroutine": True,
+            "source_text": src,
+            "closure_strictness": "pedantic",
+        }
+    )
+    assert sc["is_control_flow_safe"] is False
+    assert "severed_closure_cell" in sc["control_flow_hazards"]
+
+
+def test_conditional_live_in_checks_read_before_write_and_nested_globals_and_outputs() -> None:
+    """Verifies conditional live-in hazard checks, unshadowed nested globals, reassigned except vars, and downstream imports."""
+    src_cond = (
+        "def outer(flag):\n"
+        "    if flag:\n"
+        "        x = 10\n"
+        "    if flag:\n"
+        "        y = x + 1\n"
+        "    return 0\n"
+    )
+    sc_cond = _inspect_unit_scope(
+        {"start": 4, "end": 5, "kind": "compound_block", "source_text": src_cond}
+    )
+    assert sc_cond["is_control_flow_safe"] is False
+    assert "conditional_live_in" in sc_cond["closure_hazard_reasons"]
+
+    src_ng = (
+        "COUNTER = 0\n"
+        "def f1(x):\n"
+        "    def bump():\n"
+        "        global COUNTER\n"
+        "        COUNTER += x\n"
+        "    bump()\n"
+        "    return COUNTER\n"
+    )
+    sc_ng = _inspect_unit_scope(
+        {"start": 2, "end": 7, "kind": "function", "source_text": src_ng}
+    )
+    assert sc_ng["inputs"] == ["x"]
+    assert sc_ng["free_vars"] == []
+
+    src_exc = (
+        "def f():\n"
+        "    try:\n"
+        "        res = risky()\n"
+        "    except ValueError as e:\n"
+        "        res = 0\n"
+        "    e = res + 1\n"
+        "    return res, e\n"
+    )
+    sc_exc = _inspect_unit_scope(
+        {"start": 2, "end": 6, "kind": "compound_block", "source_text": src_exc}
+    )
+    assert sc_exc["outputs"] == ["res", "e"]
+
+    src_imp = (
+        "def f(x):\n"
+        "    import math\n"
+        "    y = math.sqrt(x)\n"
+        "    return math.cos(y)\n"
+    )
+    sc_imp = _inspect_unit_scope(
+        {"start": 2, "end": 3, "kind": "basic_block", "source_text": src_imp}
+    )
+    assert sc_imp["outputs"] == ["math", "y"]
+
+
+def test_kwonly_receiver_order_explicit_col_freshness_and_mangled_checks() -> None:
+    """Verifies kwonly self ordering, explicit-column freshness rejection, and mangling checks on lambdas/class kwargs."""
+    src_kw = "def f1(a, *, self=None):\n    return a, self\n"
+    sc_kw = _inspect_unit_scope(
+        {"start": 1, "end": 2, "kind": "function", "source_text": src_kw}
+    )
+    assert sc_kw["inputs"] == ["a", "self"]
+
+    src_stale = "y = (a + b) + c\n"
+    sc_stale = _inspect_unit_scope(
+        {
+            "start": 1,
+            "end": 1,
+            "start_col": 4,
+            "end_col": 15,
+            "kind": "complex_expr",
+            "source_text": src_stale,
+            "source_code": "a + b",
+        }
+    )
+    assert sc_stale["is_control_flow_safe"] is False
+    assert "stale_source_code" in sc_stale["control_flow_hazards"]
+
+    sc_cls_kw = _inspect_unit_scope(
+        {"start": 1, "end": 2, "kind": "basic_block", "source_text": "class Sub(Base, __flag=True):\n    pass\n"}
+    )
+    assert sc_cls_kw["has_mangled_names"] is True
+
+    sc_lam = _inspect_unit_scope(
+        {"start": 1, "end": 1, "kind": "basic_block", "source_text": "f = lambda __k=1: 0\n"}
+    )
+    assert sc_lam["has_mangled_names"] is True
+
+
+def test_async_genexp_implicit_classmethods_and_inline_suite_body_slicing() -> None:
+    """Verifies deferred async GeneratorExp, implicit classmethods, and multiline header/docstring inline body slicing."""
+    from pydoppelgangerhunt.fixer.binding import (
+        _unit_ast_has_async_or_yield,
+        find_enclosing_function,
+    )
+    from pydoppelgangerhunt.fixer.source import _extract_unit_body_lines
+
+    src_ag = "def make_a(aiter):\n    g = (x + 1 async for x in aiter)\n    return g\n"
+    assert _unit_ast_has_async_or_yield(ast.parse(src_ag), 2, 3, is_subroutine=True) == (
+        False,
+        False,
+    )
+
+    for m_name in ("__init_subclass__", "__class_getitem__", "__new__"):
+        src_cls = f"class Base:\n    def {m_name}(cls, *args):\n        v = cls.__name__\n        return v\n"
+        meta = find_enclosing_function(src_cls, {"start": 3, "end": 4, "is_subroutine": True})
+        assert meta is not None and meta["is_class_method"] is True
+        assert meta["receiver_param"] == "cls"
+
+    src_ml = "def f(\n    x: int,\n) -> int: return x + 1\n"
+    assert _extract_unit_body_lines(
+        {"kind": "function", "start": 1, "end": 3}, src_ml.splitlines(keepends=True)
+    ) == ["return x + 1"]
+
+    src_doc = 'def f(x):\n    """doc\n    end"""; return x + 1\n'
+    assert _extract_unit_body_lines(
+        {"kind": "function", "start": 1, "end": 3}, src_doc.splitlines(keepends=True)
+    ) == ["return x + 1"]
+
+    src_colon = "def inner():\n    return 1\n"
+    assert _extract_unit_body_lines(
+        {"name": "outer:inner", "start": 1, "end": 2}, src_colon.splitlines(keepends=True)
+    ) == ["def inner():\n", "    return 1\n"]
+
+
+def test_subroutine_legacy_kinds_single_line_def_cols_and_scope_invariants() -> None:
+    """Verifies legacy subroutine classification, PEP 227 class builtins, module cond live-ins, and closure headers."""
+    from types import MappingProxyType
+    from pydoppelgangerhunt.fixer.scope import (
+        SCOPE_SCHEMA_VERSION,
+        _combine_unit_scope_dicts,
+        ensure_unit_scope_closure_mode,
+        inspect_single_unit_scope,
+    )
+    from pydoppelgangerhunt.fixer.source import is_subroutine_unit
+
+    # Legacy subroutine kind snippet-only fails closed on embedded_return / missing enclosing context
+    sc_legacy = inspect_single_unit_scope(
+        {"kind": "basic_block", "source_code": "if flag:\n    return 1\nx = 2\n"}
+    )
+    assert sc_legacy["is_control_flow_safe"] is False
+    assert "embedded_return" in sc_legacy["control_flow_hazards"]
+
+    # Sub-line unit inside single-line def is classified as subroutine, not whole function
+    one_line_def = "def f(a): x = 1; cb = lambda: x; x = a + 1; res = cb(); return res\n"
+    stmt_s = one_line_def.index("x = a + 1")
+    stmt_e = one_line_def.index("; return")
+    u_sub_one = {
+        "start": 1,
+        "end": 1,
+        "start_col": stmt_s,
+        "end_col": stmt_e,
+        "source_text": one_line_def,
+    }
+    assert is_subroutine_unit(u_sub_one, source_text=one_line_def) is True
+    sc_sub_one = inspect_single_unit_scope(u_sub_one, tree=ast.parse(one_line_def))
+    assert sc_sub_one["is_control_flow_safe"] is False
+    assert "severed_closure_cell" in sc_sub_one["control_flow_hazards"]
+
+    # PEP 227: class attributes/methods named after builtins do NOT shadow builtins inside methods
+    cls_pep227 = (
+        "class Dataset:\n"
+        "    id: int = 0\n"
+        "    def filter(self, pred):\n"
+        "        return pred\n"
+        "    def clean_a(self, items):\n"
+        "        return list(filter(None, items)), id(self)\n"
+    )
+    lines_227 = cls_pep227.splitlines()
+    m_start = next(i for i, ln in enumerate(lines_227, 1) if "def clean_a" in ln)
+    m_end = len(lines_227)
+    sc_method = inspect_single_unit_scope(
+        {
+            "name": "Dataset.clean_a",
+            "kind": "method",
+            "start": m_start,
+            "end": m_end,
+            "source_text": cls_pep227,
+        },
+        tree=ast.parse(cls_pep227),
+    )
+    assert "filter" not in sc_method["free_vars"]
+    assert "id" not in sc_method["free_vars"]
+    assert sc_method["inputs"] == ["self", "items"]
+
+    # Module-level conditional live-in (NameError) rejected when enclosing_chain is empty
+    mod_cond_src = "if flag:\n    x = 10\nif flag:\n    y = x + 1\n"
+    sc_mod_cond = inspect_single_unit_scope(
+        {
+            "name": "mod_cond",
+            "kind": "compound_block",
+            "start": 3,
+            "end": 4,
+            "source_text": mod_cond_src,
+        },
+        tree=ast.parse(mod_cond_src),
+    )
+    assert sc_mod_cond["is_control_flow_safe"] is False
+    assert "conditional_live_in" in sc_mod_cond["closure_hazard_reasons"]
+
+    # Top-level ClassDef header walrus rebind + suppressing with rejected
+    top_cls_src = (
+        "from contextlib import nullcontext, suppress\n"
+        "cm = nullcontext\n"
+        "class Box(object, _=(cm := suppress)):\n"
+        "    with cm(ValueError):\n"
+        "        v = compute()\n"
+        "    cb = lambda: v\n"
+    )
+    cb_ln = next(i for i, ln in enumerate(top_cls_src.splitlines(), 1) if "cb = lambda: v" in ln)
+    sc_top_cls = inspect_single_unit_scope(
+        {
+            "name": "top_cls_cb",
+            "kind": "basic_block",
+            "start": cb_ln,
+            "end": cb_ln,
+            "source_text": top_cls_src,
+            "closure_strictness": "pedantic",
+        },
+        tree=ast.parse(top_cls_src),
+    )
+    assert sc_top_cls["is_control_flow_safe"] is False
+
+    # Module-level imported builtin shadow behaves symmetrically with assignment shadow
+    mod_imp_shadow = "from mylib import id\ndef f(x):\n    return id(x)\n"
+    sc_imp_shadow = inspect_single_unit_scope(
+        {"name": "f", "kind": "function", "start": 2, "end": 3, "source_text": mod_imp_shadow},
+        tree=ast.parse(mod_imp_shadow),
+    )
+    assert "id" in sc_imp_shadow["free_vars"]
+
+    # Nested def closure header defaults capture enclosing local as free_var/input
+    clos_def_src = (
+        "def outer(scale):\n"
+        "    def inner(x=scale):\n"
+        "        return x + 1\n"
+        "    return inner\n"
+    )
+    sc_clos = inspect_single_unit_scope(
+        {"name": "outer.inner", "kind": "closure", "start": 2, "end": 3, "source_text": clos_def_src},
+        tree=ast.parse(clos_def_src),
+    )
+    assert "scale" in sc_clos["free_vars"]
+    assert "scale" in sc_clos["inputs"]
+
+    # Bare non-Name AnnAssign evaluates receiver/container without attribute/subscript store (PEP 526)
+    ann_src = "def f(obj):\n    obj.attr: int\n    return 1\n"
+    sc_ann = inspect_single_unit_scope(
+        {"name": "f", "kind": "function", "start": 1, "end": 3, "source_text": ann_src},
+        tree=ast.parse(ann_src),
+    )
+    assert sc_ann["attrs_read"] == []
+    assert sc_ann["attrs_written"] == []
+    ann_block = "obj.attr: int\n"
+    sc_ann_blk = inspect_single_unit_scope(
+        {"name": "blk", "kind": "compound_block", "start": 1, "end": 1, "source_text": ann_block},
+        tree=ast.parse(ann_block),
+    )
+    assert sc_ann_blk["inputs"] == ["obj"]
+    assert sc_ann_blk["attrs_written"] == []
+    assert sc_ann_blk["outputs"] == []
+
+    # Nested parameter named super does not set has_super on outer unit
+    sup_shadow_src = "def outer():\n    def inner(super):\n        return super()\n    return inner\n"
+    sc_sup = inspect_single_unit_scope(
+        {"name": "outer", "kind": "function", "start": 1, "end": 4, "source_text": sup_shadow_src},
+        tree=ast.parse(sup_shadow_src),
+    )
+    assert sc_sup["has_super"] is False
+
+    # Tri-state is_async=None preserved in _combine_unit_scope_dicts
+    base_info: dict[str, Any] = {
+        "inputs": [], "outputs": [], "stores": [], "free_vars": [], "nonlocals": [],
+        "globals": [], "nested_globals": [], "attrs_read": [], "attrs_written": [],
+        "param_details": [], "return_type": None, "control_flow_hazards": [],
+        "is_control_flow_safe": True, "has_yield": True, "has_return": False,
+        "local_imports": [], "yield_expr_names": [], "is_async": None,
+        "scope_schema_version": SCOPE_SCHEMA_VERSION, "closure_strictness": "strict",
+        "non_suppressing_ctx_managers": [],
+    }
+    combined_tri = _combine_unit_scope_dicts(base_info, None, {}, None)
+    assert combined_tri["is_async"] is None
+
+    # Non-dict Mapping unit["scope"] is honored by ensure_unit_scope_closure_mode
+    ro_scope = MappingProxyType(dict(base_info, is_async=False, has_yield=False))
+    resolved_ro = ensure_unit_scope_closure_mode({"scope": ro_scope}, None, "strict")
+    assert resolved_ro["scope_schema_version"] == SCOPE_SCHEMA_VERSION
+
+    # Non-semicolon single-line suite and clause/decorated column validation
+    suite_src = "def f(a, flag):\n    if flag: b = a + 1\n    return b\n"
+    suite_ln = suite_src.splitlines()[1]
+    b_col = suite_ln.index("b = a + 1")
+    sc_suite = inspect_single_unit_scope(
+        {
+            "name": "suite_stmt",
+            "kind": "basic_block",
+            "start": 2,
+            "end": 2,
+            "start_col": b_col,
+            "end_col": b_col + len("b = a + 1"),
+            "source_text": suite_src,
+        },
+        tree=ast.parse(suite_src),
+    )
+    assert sc_suite["inputs"] == ["a"]
+    assert sc_suite["outputs"] == ["b"]
+
+    # Tree-only column validation rejects out-of-bounds start_col on clause header and decorated def
+    clause_tree_src = "def f(flag):\n    if flag:\n        x = 1\n    else:\n        x = 2\n    return x\n"
+    sc_bad_clause = inspect_single_unit_scope(
+        {
+            "name": "bad_else_col",
+            "kind": "clause_branch",
+            "start": 4,
+            "end": 5,
+            "start_col": 999,
+            "source_code": "else:\n    x = 2\n",
+        },
+        tree=ast.parse(clause_tree_src),
+    )
+    assert "invalid_unit_columns" in sc_bad_clause["control_flow_hazards"]
+
+
+def test_scope_legacy_type_deleted_live_in_multiline_lambda_cr_dedent_and_case_cols() -> None:
+    """Verifies legacy type alias, deleted live-in rejection, multiline lambda, CR dedent, module pre-bound, and case cols."""
+    from pydoppelgangerhunt.fixer.binding import (  # pylint: disable=import-outside-toplevel
+        _populate_unit_receiver_metadata,
+    )
+    from pydoppelgangerhunt.fixer.source import (  # pylint: disable=import-outside-toplevel
+        dedent_source_text,
+        extract_unit_comments_and_pragmas,
+    )
+
+    # 1. Single-line lambda inside async method does not inherit receiver_kind or is_async
+    async_src = "class Svc:\n    async def make(self, x): return lambda y: x + y\n"
+    ln2 = async_src.splitlines()[1]
+    u_lam: dict[str, Any] = {
+        "file": "svc.py",
+        "kind": "closure",
+        "start": 2,
+        "end": 2,
+        "start_col": ln2.index("lambda"),
+        "end_col": len(ln2),
+        "source_text": async_src,
+    }
+    _populate_unit_receiver_metadata(u_lam, source_text=async_src)
+    assert u_lam["receiver_kind"] is None and u_lam["is_async"] is False
+
+    # 2. Legacy `type="closure"` key enforces closure-cell hazard checks
+    cl_src = "def outer():\n    x = 1\n    def inner():\n        return x\n    x = 2\n    return inner\n"
+    sc_legacy = inspect_single_unit_scope(
+        {"file": "m.py", "type": "closure", "start": 3, "end": 4, "source_text": cl_src}
+    )
+    assert sc_legacy["is_control_flow_safe"] is False
+
+    # 3. Unconditionally deleted enclosing local triggers conditional_live_in
+    del_src = (
+        "def outer(flag):\n    x = 1\n    del x\n    if flag:\n"
+        "        y = x + 1\n    else:\n        y = 0\n    return y\n"
+    )
+    sc_del = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "subroutine", "start": 4, "end": 7, "source_text": del_src}
+    )
+    assert sc_del["is_control_flow_safe"] is False
+    assert "conditional_live_in" in sc_del["closure_hazard_reasons"]
+
+    # 4. Multiline parenthesized lambda closure extracts free_vars and flags late mutation
+    ml_lam_src = (
+        "def outer():\n    a = 1\n    fn = (\n        lambda x:\n        x + a\n    )\n"
+        "    a = 2\n    return fn\n"
+    )
+    sc_ml = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "closure", "start": 4, "end": 5, "source_text": ml_lam_src}
+    )
+    assert "a" in sc_ml["free_vars"] and sc_ml["is_control_flow_safe"] is False
+
+    # 5. Non-receiver `self` parameter does not mutate caller s1["inputs"] in analyze_unit_variable_scope
+    fn_src = "def f(x, self):\n    return x - self\n"
+    uf = {"file": "f.py", "kind": "function", "name": "f", "start": 1, "end": 2, "source_text": fn_src}
+    s1 = inspect_single_unit_scope(uf)
+    assert s1["inputs"] == ["x", "self"]
+    comb = analyze_unit_variable_scope(uf, scope1=s1)
+    assert comb["inputs"] == ["x", "self"] and s1["inputs"] == ["x", "self"]
+
+    # 6. Lone-CR and CRLF dedent + module compound-block definite pre-bound + out-of-range comment line
+    assert dedent_source_text("    x = 1\r\n\r\n    y = 2\r\n") == "x = 1\r\n\r\ny = 2\r\n"
+    assert dedent_source_text("    a = 1\r    b = 2\r") == "a = 1\rb = 2\r"
+    main_src = "if __name__ == '__main__':\n    x = 10\n    if flag:\n        y = x + 1\n"
+    sc_main = inspect_single_unit_scope(
+        {"file": "script.py", "kind": "subroutine", "start": 3, "end": 4, "source_text": main_src}
+    )
+    assert sc_main["is_control_flow_safe"] is True
+    assert extract_unit_comments_and_pragmas("x = 1\n", start_line=10, end_line=12, include_leading=True) == []
+
+    # 7. Class-body `del x` exposes subsequent outer read `y = x`
+    cls_del_src = "def outer(x):\n    class C:\n        x = 1\n        del x\n        y = x\n    return C\n"
+    sc_cls_del = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "subroutine", "start": 2, "end": 5, "source_text": cls_del_src}
+    )
+    assert "x" in sc_cls_del["free_vars"]
+
+    if sys.version_info >= (3, 10):
+        case_src = "def f(v):\n    match v:\n        case 1:\n            x = 2\n    return x\n"
+        sc_case = inspect_single_unit_scope(
+            {
+                "file": "m.py",
+                "kind": "clause_branch",
+                "start": 3,
+                "end": 4,
+                "start_col": 999,
+                "source_code": "case 1:\n    x = 2\n",
+            },
+            tree=ast.parse(case_src),
+            allow_disk_read=False,
+        )
+        assert "invalid_unit_columns" in sc_case["control_flow_hazards"]
+
+    if sys.version_info >= (3, 12):
+        tp_src = "def outer(Base):\n    id = Base\n    def inner[T: id](x: T) -> T:\n        return x\n    return inner\n"
+        sc_tp = inspect_single_unit_scope(
+            {"file": "m.py", "kind": "closure", "start": 3, "end": 4, "source_text": tp_src}
+        )
+        assert "type_param_closure_capture" in sc_tp["control_flow_hazards"]
+
+
+def test_class_del_except_pep3110_multiline_comment_and_symmetric_input_immutability() -> None:
+    """Verifies class-body del isolation, PEP 3110 except cleanup, trailing-comment lambda parsing, and list copy safety."""
+    # 1. Class-body del x removes class binding without erasing enclosing function conditional x
+    cls_del_src = (
+        "def outer(flag, flag2):\n"
+        "    if flag2:\n"
+        "        x = 1\n"
+        "    class C:\n"
+        "        x = 2\n"
+        "        del x\n"
+        "        if flag:\n"
+        "            x = 3\n"
+        "            y = 0\n"
+        "        else:\n"
+        "            y = x + 1\n"
+        "    return C.y\n"
+    )
+    sc_del = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "subroutine", "start": 7, "end": 11, "source_text": cls_del_src}
+    )
+    assert sc_del["is_control_flow_safe"] is False
+    assert "conditional_live_in" in sc_del["closure_hazard_reasons"]
+
+    # Negative control: without an outer x binding, class-body del x leaves no conditional live-in
+    cls_del_neg_src = (
+        "def outer(flag):\n"
+        "    class C:\n"
+        "        x = 2\n"
+        "        del x\n"
+        "        if flag:\n"
+        "            x = 3\n"
+        "            y = 0\n"
+        "        else:\n"
+        "            y = x + 1\n"
+        "    return C.y\n"
+    )
+    sc_del_neg = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "subroutine", "start": 5, "end": 9, "source_text": cls_del_neg_src}
+    )
+    assert sc_del_neg["is_control_flow_safe"] is True
+    assert "conditional_live_in" not in sc_del_neg["closure_hazard_reasons"]
+
+    # 2. Trailing comment on multiline lambda closure still parses cleanly with parenthesized newline
+    lam_src = (
+        "def outer():\n"
+        "    a = 1\n"
+        "    fn = (\n"
+        "        lambda x:\n"
+        "        x + a  # capture a\n"
+        "    )\n"
+        "    a = 2\n"
+        "    return fn\n"
+    )
+    sc_lam = inspect_single_unit_scope(
+        {
+            "file": "m.py",
+            "kind": "closure",
+            "start": 4,
+            "end": 5,
+            "source_text": lam_src,
+            "source_code": "lambda x:\n    x + a  # capture a",
+        }
+    )
+    assert "a" in sc_lam["free_vars"]
+    assert sc_lam["is_control_flow_safe"] is False
+
+    # 3. analyze_unit_variable_scope does not mutate caller's scope1['inputs']
+    u1 = {"file": "a.py", "kind": "function", "name": "f", "start": 1, "end": 2, "source_text": "def f(a, self):\n    return a - self\n"}
+    u2 = {"file": "b.py", "kind": "function", "name": "g", "start": 1, "end": 2, "source_text": "def g(self, b):\n    return self - b\n"}
+    s1 = inspect_single_unit_scope(u1)
+    s2 = inspect_single_unit_scope(u2)
+    before_inputs = list(s1["inputs"])
+    analyze_unit_variable_scope(u1, u2, scope1=s1, scope2=s2)
+    assert s1["inputs"] == before_inputs
+
+    # 4. PEP 3110 except handler target is deleted from class frame on block exit
+    pep3110_src = (
+        "def outer(x):\n"
+        "    class C:\n"
+        "        try:\n"
+        "            raise ValueError()\n"
+        "        except ValueError as x:\n"
+        "            pass\n"
+        "        y = x\n"
+        "    return C\n"
+    )
+    sc_exc = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "subroutine", "start": 2, "end": 7, "source_text": pep3110_src}
+    )
+    assert "x" in sc_exc["free_vars"] and "x" in sc_exc["inputs"]
+
+
+def test_class_body_conditional_nested_header_walrus_marks_conditional_live_in() -> None:
+    """Verifies walrus bindings in conditional class-body method defaults trigger conditional_live_in."""
+    cls_walrus_src = (
+        "def make_cls(flag):\n"
+        "    class C:\n"
+        "        if flag:\n"
+        "            def f(self, x=(v := 1)):\n"
+        "                return x\n"
+        "        if flag:\n"
+        "            v = 2\n"
+        "        res = v\n"
+        "    return C\n"
+    )
+    sc = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "compound_block", "start": 6, "end": 8, "source_text": cls_walrus_src}
+    )
+    assert sc["is_control_flow_safe"] is False
+    assert "conditional_live_in" in sc["closure_hazard_reasons"]
+
+    # Negative control: without header walrus binding v, no conditional_live_in hazard is raised
+    no_walrus_src = (
+        "def make_cls(flag):\n"
+        "    class C:\n"
+        "        if flag:\n"
+        "            def f(self, x=1):\n"
+        "                return x\n"
+        "        if flag:\n"
+        "            v = 2\n"
+        "        res = v\n"
+        "    return C\n"
+    )
+    sc_no_walrus = inspect_single_unit_scope(
+        {"file": "m.py", "kind": "compound_block", "start": 6, "end": 8, "source_text": no_walrus_src}
+    )
+    assert "conditional_live_in" not in sc_no_walrus["closure_hazard_reasons"]
+
+
+def test_future_annotations_and_class_comprehension_outer_iter_walrus(tmp_path: Path) -> None:
+    """Verifies postponed annotations skip nested runtime loads and class-body comp outer-iter walrus flags conditional_live_in."""
+    # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer import generate_refactoring_patch
+
+    # 1. Under `from __future__ import annotations`, TYPE_CHECKING-only nested annotations are not runtime inputs
+    future_src = (
+        "from __future__ import annotations\n"
+        "from typing import TYPE_CHECKING\n\n"
+        "if TYPE_CHECKING:\n"
+        "    from decimal import Decimal\n\n"
+        "def compute_a(items):\n"
+        "    def transform(x: Decimal) -> Decimal:\n"
+        "        return x * 2\n"
+        "    return [transform(i) for i in items]\n\n"
+        "def compute_b(items):\n"
+        "    def transform(x: Decimal) -> Decimal:\n"
+        "        return x * 2\n"
+        "    return [transform(i) for i in items]\n"
+    )
+    mod_file = tmp_path / "future_mod.py"
+    mod_file.write_text(future_src, encoding="utf-8")
+    u1 = {"file": str(mod_file), "name": "compute_a", "kind": "function", "start": 7, "end": 10}
+    u2 = {"file": str(mod_file), "name": "compute_b", "kind": "function", "start": 12, "end": 15}
+    s1 = inspect_single_unit_scope(u1)
+    assert "Decimal" not in s1["inputs"]
+    patch = generate_refactoring_patch([(1.0, u1, u2)], repo_root=str(tmp_path), replace_clones=True)
+    assert "_shared_compute_a_compute_b(items, Decimal)" not in patch
+
+    # Negative control: without `from __future__ import annotations`, nested annotations ARE evaluated at runtime
+    eager_src = (
+        "def compute_a(items):\n"
+        "    def transform(x: Decimal) -> Decimal:\n"
+        "        return x * 2\n"
+        "    return [transform(i) for i in items]\n"
+    )
+    s_eager = inspect_single_unit_scope(
+        {"file": "eager.py", "name": "compute_a", "kind": "function", "start": 1, "end": 4, "source_text": eager_src}
+    )
+    assert "Decimal" in s_eager["inputs"]
+
+    # 2. Class-body conditional comprehension outermost iterable walrus marks conditional_live_in
+    cls_comp_src = (
+        "class C:\n"
+        "    if cond:\n"
+        "        xs = [i for i in (seq := [1, 2, 3])]\n"
+        "    if flag:\n"
+        "        seq = [4]\n"
+        "    y = seq\n"
+    )
+    sc_comp = inspect_single_unit_scope(
+        {"file": "c.py", "kind": "subroutine", "start": 4, "end": 6, "source_text": cls_comp_src}
+    )
+    assert sc_comp["is_control_flow_safe"] is False
+    assert "conditional_live_in" in sc_comp["closure_hazard_reasons"]
+
+    # Negative control: comprehension without outer-iter walrus does not pre-bind seq
+    cls_comp_no_walrus = (
+        "class C:\n"
+        "    if cond:\n"
+        "        xs = [i for i in [1, 2, 3]]\n"
+        "    if flag:\n"
+        "        seq = [4]\n"
+        "    y = seq\n"
+    )
+    sc_no_walrus = inspect_single_unit_scope(
+        {"file": "c2.py", "kind": "subroutine", "start": 4, "end": 6, "source_text": cls_comp_no_walrus}
+    )
+    assert "conditional_live_in" not in sc_no_walrus["closure_hazard_reasons"]
+
+
+def test_custom_receiver_access_mangled_annotations_and_pep695_lexical_declarations() -> None:
+    """Verifies custom non-attribute receivers, mangled annotations/type_params, and PEP 695 global vs nonlocal rules."""
+    # pylint: disable=import-outside-toplevel,protected-access
+    import sys
+    from pydoppelgangerhunt.fixer._df_span_index import _walk_invalid_lexical_scope_declarations
+    from pydoppelgangerhunt.fixer.binding import _populate_unit_receiver_metadata
+    from pydoppelgangerhunt.fixer.synthesis import synthesize_shared_helper_code
+
+    # 1. Custom receiver loaded without attribute access stays in has_receiver_access and helper signature
+    src_rec = (
+        "me = 'GLOBAL'\n"
+        "class A:\n"
+        "    def f(me, x):\n"
+        "        return repr(me) + str(x)\n"
+        "class B:\n"
+        "    def g(obj, x):\n"
+        "        return repr(obj) + str(x)\n"
+    )
+    u1 = {"file": "m.py", "name": "A.f", "kind": "method", "start": 3, "end": 4, "source_text": src_rec}
+    u2 = {"file": "m.py", "name": "B.g", "kind": "method", "start": 6, "end": 7, "source_text": src_rec}
+    u1_pop = dict(u1)
+    _populate_unit_receiver_metadata(u1_pop, source_text=src_rec)
+    sc1 = inspect_single_unit_scope(u1_pop)
+    assert sc1["has_receiver_access"] is True
+    helper = synthesize_shared_helper_code(u1, u2)
+    assert "def _shared_f_g(me:" in helper
+
+    # 2. Class-private mangled identifiers in runtime annotations and PEP 695 bounds set has_mangled_names
+    src_mangled = (
+        "class C:\n"
+        "    pass\n"
+        "class Foo:\n"
+        "    def a(self, x: C.__T):\n"
+        "        y = x\n"
+        "        return y\n"
+    )
+    sc_m = inspect_single_unit_scope(
+        {"file": "m.py", "name": "Foo.a", "kind": "method", "start": 4, "end": 6, "source_text": src_mangled}
+    )
+    assert sc_m["has_mangled_names"] is True
+
+    # Negative control: non-mangled annotation does not trigger has_mangled_names
+    src_clean = (
+        "class Foo:\n"
+        "    def a(self, x: int):\n"
+        "        y = x\n"
+        "        return y\n"
+    )
+    sc_clean = inspect_single_unit_scope(
+        {"file": "m.py", "name": "Foo.a", "kind": "method", "start": 2, "end": 4, "source_text": src_clean}
+    )
+    assert sc_clean["has_mangled_names"] is False
+
+    # 3. PEP 695: global T in def f[T] is valid; nonlocal T targeting type params is invalid across nested scopes
+    if sys.version_info >= (3, 12):
+        from pydoppelgangerhunt.fixer._df_span_index import (
+            _has_invalid_lexical_scope_declarations,
+        )
+
+        src_tp_mangled = (
+            "from __future__ import annotations\n"
+            "class C:\n"
+            "    pass\n"
+            "class Foo:\n"
+            "    def a[T: C.__B](self, x: T) -> T:\n"
+            "        y = x\n"
+            "        return y\n"
+        )
+        sc_tpm = inspect_single_unit_scope(
+            {"file": "m.py", "name": "Foo.a", "kind": "method", "start": 5, "end": 7, "source_text": src_tp_mangled}
+        )
+        assert sc_tpm["has_mangled_names"] is True
+
+        src_valid = (
+            "T = 0\n"
+            "def f[T](a):\n"
+            "    global T\n"
+            "    T = a\n"
+            "    x = a + 1\n"
+            "    y = x * 2\n"
+            "    return y\n"
+        )
+        sc_valid = inspect_single_unit_scope(
+            {"file": "a.py", "start": 5, "end": 6, "kind": "compound_block", "file_source": src_valid}
+        )
+        assert "invalid_lexical_declaration" not in sc_valid["closure_hazard_reasons"]
+
+        src_invalid = "def outer():\n    T = 1\n    class C[T]:\n        nonlocal T\n        T = 2\n"
+        assert _walk_invalid_lexical_scope_declarations(
+            [(ast.parse(src_invalid), frozenset(), frozenset(), True)]
+        ) is True
+
+        src_nested_inv = (
+            "def outer():\n"
+            "    T = 1\n"
+            "    def f[T](a):\n"
+            "        def inner():\n"
+            "            nonlocal T\n"
+            "            T = 2\n"
+        )
+        mod_inv = ast.parse(src_nested_inv)
+        outer_fn = mod_inv.body[0]
+        assert isinstance(outer_fn, ast.FunctionDef)
+        f_fn = outer_fn.body[1]
+        assert isinstance(f_fn, ast.FunctionDef)
+        inner_fn = f_fn.body[0]
+        assert isinstance(inner_fn, ast.FunctionDef)
+        assert _walk_invalid_lexical_scope_declarations(
+            [(mod_inv, frozenset(), frozenset(), True)]
+        ) is True
+        assert _has_invalid_lexical_scope_declarations(
+            inner_fn.body,
+            enclosing_chain=[(1, 6, outer_fn), (3, 6, f_fn), (4, 6, inner_fn)],
+            mod_tree=None,
+        ) is True
+
+        # Negative controls: real parameter or local binding shadows type param T and allows nonlocal T
+        for src_shadow in (
+            "def outer():\n    T = 1\n    def f[T](T):\n        def inner():\n            nonlocal T\n            T = 2\n",
+            "def outer():\n    T = 1\n    def f[T](a):\n        T = 9\n        def inner():\n            nonlocal T\n            T = 2\n",
+        ):
+            assert _walk_invalid_lexical_scope_declarations(
+                [(ast.parse(src_shadow), frozenset(), frozenset(), True)]
+            ) is False

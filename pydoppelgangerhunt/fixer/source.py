@@ -5,21 +5,70 @@ from __future__ import annotations
 import ast
 import io
 import logging
+import re
 import textwrap
 import tokenize
 import warnings
-from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
+from typing import (
+    Any,
+    Dict,
+    Iterator,
+    List,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    TypeVar,
+    Union,
+    cast,
+)
 
-from pydoppelgangerhunt.fixer._df_cache import _get_or_parse_tree
+from pydoppelgangerhunt._ast_compat import (
+    is_cpython_parser_stack_overflow,
+    is_match_node,
+    is_trystar_node,
+    safe_parse_ast,
+)
+from pydoppelgangerhunt.fixer._df_cache import (
+    _NESTED_UNIT_KINDS,
+    _get_cached_tree_source_lines,
+    _get_or_parse_tree,
+    _get_valid_unit_bounds,
+    _register_tree_source_lines,
+)
+from pydoppelgangerhunt.fixer._df_cfg import _extract_import_bound_names
+from pydoppelgangerhunt.fixer._df_closures import (
+    _get_tree_scope_intervals,
+    _node_scope_bounds,
+)
+from pydoppelgangerhunt.fixer._unit_schema import (  # pylint: disable=useless-import-alias
+    UnitDict as UnitDict,
+    UnitSchema as UnitSchema,
+    _parse_unit_coord,
+    is_valid_unit_coordinates as is_valid_unit_coordinates,
+    validate_unit_schema as validate_unit_schema,
+)
 from pydoppelgangerhunt.source_lines import (
     count_physical_newlines,
     detect_line_ending,
+    is_non_string_sequence,
     is_sliced_unit_source_lines,
     normalize_unit_coordinates,
     parse_unit_coord,
+    read_notebook_cell_lines_cached,
+    read_python_source_text,
     resolve_safe_unit_file_path,
     resolve_unit_line_bounds,
     split_source_lines,
+)
+from pydoppelgangerhunt.unit_boundary import (
+    END_COL_KEYS as _END_COL_KEYS,
+    END_LINE_KEYS as _END_LINE_KEYS,
+    START_COL_KEYS as _START_COL_KEYS,
+    START_LINE_KEYS as _START_LINE_KEYS,
+    resolve_unit_kind,
+    resolve_unit_source_buffer,
 )
 
 logger = logging.getLogger(__name__)
@@ -27,6 +76,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "ReplacementItem",
     "UnitDict",
+    "UnitSchema",
     "UnitSpan",
     "col_offset_to_char_offset",
     "compute_line_offsets",
@@ -42,6 +92,7 @@ __all__ = [
     "is_sliced_unit_source_lines",
     "is_subroutine_unit",
     "is_valid_unit_coordinates",
+    "lines_end_with_unconditional_return",
     "parse_unit_coord",
     "replace_unit_in_source",
     "resolve_safe_unit_file_path",
@@ -49,71 +100,8 @@ __all__ = [
     "resolve_unit_replacement",
     "slice_source_by_token_range",
     "split_source_lines",
+    "validate_unit_schema",
 ]
-
-UnitDict = Dict[str, Any]
-
-_parse_unit_coord = parse_unit_coord
-_resolve_safe_unit_file_path = resolve_safe_unit_file_path
-
-
-def is_valid_unit_coordinates(u: Any, strict: bool = False) -> bool:
-    """Verifies that an AST unit dictionary has valid integer coordinates.
-
-    Note (Behavior Change): When strict=False, a positive start coordinate
-    (start > 0) is required, and inverted coordinates (end < start) are
-    rejected. In strict mode (for code refactoring and patching), both start
-    and end are required and must parse strictly to positive integers (rejecting
-    floats, colons, and blank strings) with end >= start. End, start_col (or
-    start_col_offset), and end_col (or end_col_offset) must also parse strictly
-    if present, with end_col >= start_col if on the same line.
-    """
-    if not isinstance(u, dict):
-        return False
-    if "start" not in u or u.get("start") is None:
-        return False
-    if strict and ("end" not in u or u.get("end") is None):
-        return False
-    try:
-        start_val = parse_unit_coord(u, "start", default=None, strict=strict)
-        if start_val is None or start_val <= 0:
-            return False
-
-        end_val: Optional[int] = None
-        if "end" in u and u.get("end") is not None:
-            end_val = parse_unit_coord(u, "end", default=None, strict=strict)
-            if end_val is None or end_val <= 0 or end_val < start_val:
-                return False
-        elif strict:
-            return False
-
-        def _parse_and_validate_cols(keys: Tuple[str, ...]) -> Optional[int]:
-            first_val: Optional[int] = None
-            for key in keys:
-                if u.get(key) is not None:
-                    c_val = parse_unit_coord(u, key, default=None, strict=strict)
-                    if c_val is None or c_val < 0:
-                        raise ValueError
-                    if first_val is None:
-                        first_val = c_val
-            return first_val
-
-        start_col = _parse_and_validate_cols(("start_col", "start_col_offset"))
-        end_col = _parse_and_validate_cols(("end_col", "end_col_offset"))
-
-        effective_end = end_val if end_val is not None else start_val
-        if (
-            effective_end is not None
-            and start_col is not None
-            and end_col is not None
-            and start_val == effective_end
-            and end_col < start_col
-        ):
-            return False
-
-        return True
-    except (ValueError, TypeError, KeyError):
-        return False
 
 
 _is_valid_unit_coordinates = is_valid_unit_coordinates
@@ -139,13 +127,27 @@ def _is_sliced_excerpt_for_file(unit: Dict[str, Any], lines: Sequence[str]) -> b
         return True
     if unit.get("source_lines_is_sliced") is False:
         return False
-    if is_sliced_unit_source_lines(unit, lines):
-        return True
-    return False
+    return is_sliced_unit_source_lines(unit, lines)
 
 
 _SUBROUTINE_KINDS: frozenset[str] = frozenset(
-    {"compound_block", "sliding_window", "clause_branch"}
+    {
+        "compound_block",
+        "sliding_window",
+        "clause_branch",
+        "subroutine",
+        "basic_block",
+        "linear_block",
+        "stmt_seq",
+        "statement",
+        "block",
+        "clause",
+        "for_loop",
+        "while_loop",
+        "if_block",
+        "try_block",
+        "with_block",
+    }
 )
 
 _WHOLE_UNIT_KINDS: frozenset[str] = frozenset(
@@ -185,18 +187,18 @@ def is_subroutine_unit(
         return False
     if "is_subroutine" in unit and unit.get("is_subroutine") is not None:
         return bool(unit["is_subroutine"])
-    kind = str(unit.get("kind") or "")
+    kind = resolve_unit_kind(unit)
     if kind in _SUBROUTINE_KINDS:
         return True
     if kind in _WHOLE_UNIT_KINDS:
         return False
 
     src = source_text or unit.get("source_text") or unit.get("file_source")
-    if not src and isinstance(unit.get("source_lines"), (list, tuple)):
+    if not src and is_non_string_sequence(unit.get("source_lines")):
         u_lines = unit["source_lines"]
         if not _is_sliced_excerpt_for_file(unit, u_lines):
             src = "".join(u_lines)
-    if isinstance(src, (list, tuple)):
+    if is_non_string_sequence(src):
         src = "".join(src)
     if (src and isinstance(src, str)) or tree is not None:
         try:
@@ -213,6 +215,35 @@ def is_subroutine_unit(
                     matched_node, f_start, f_end = res
                     fn_def_start = getattr(matched_node, "lineno", f_start)
                     if u_start in (fn_def_start, f_start) and u_end == f_end:
+                        u_s_col = _extract_slice_col_offset(
+                            unit, _START_COL_KEYS, default=None
+                        )
+                        u_e_col = _extract_slice_col_offset(
+                            unit, _END_COL_KEYS, default=None
+                        )
+                        fn_s_col = (
+                            getattr(matched_node, "col_offset", None)
+                            if u_start == fn_def_start
+                            else min(
+                                (
+                                    getattr(d, "col_offset", 0)
+                                    for d in getattr(matched_node, "decorator_list", ())
+                                    if getattr(d, "lineno", None) == u_start
+                                ),
+                                default=getattr(matched_node, "col_offset", None),
+                            )
+                        )
+                        fn_e_col = getattr(matched_node, "end_col_offset", None)
+                        if (
+                            u_s_col is not None
+                            and fn_s_col is not None
+                            and u_s_col > fn_s_col
+                        ) or (
+                            u_e_col is not None
+                            and fn_e_col is not None
+                            and u_e_col < fn_e_col
+                        ):
+                            return True
                         return False
                     return True
                 if not kind:
@@ -243,37 +274,43 @@ def _load_unit_file_text(
     """Reads full source text from memory or disk for AST inspection and read analysis.
 
     Buffer Resolution Priority:
-    1. Direct in-memory full source text ('source_text' or 'file_source').
-    2. In-memory line sequence ('source_lines') when not recognized as a pre-sliced excerpt.
-       When virtual/in-memory units span lines 1 through N of an N-line file, callers
-       must explicitly set 'source_lines_is_sliced': False (or provide 'source_text')
-       to prevent length ambiguity heuristics from bypassing the buffer.
-    3. Disk-based file resolution within repo_root.
+    1. In-memory line sequence (``source_lines``) when non-empty and not recognized as a
+       pre-sliced excerpt, matching ``extract_unit_source_lines_with_state``. When
+       virtual/in-memory units span lines 1 through N of an N-line file, callers must
+       explicitly set ``source_lines_is_sliced: False`` (or provide ``source_text``) to
+       prevent length ambiguity heuristics from bypassing the buffer.
+    2. Direct in-memory full source text (``source_text`` or ``file_source``).
+    3. Empty non-sliced ``source_lines`` buffers (ahead of disk lookup).
+    4. Disk-based file resolution within ``repo_root``.
     """
-    source_text = unit.get("source_text")
-    if source_text is None:
-        source_text = unit.get("file_source")
-    if source_text is not None:
-        return str(source_text)
+    buf = resolve_unit_source_buffer(
+        unit,
+        include_lines=False,
+        is_sliced_lines_fn=_is_sliced_excerpt_for_file,
+    )
+    if buf.is_invalid_notebook:
+        return None
+    if buf.full_text is not None:
+        return buf.full_text
+    if buf.blocked_by_lines:
+        return None
 
-    # In-memory full lines take precedence over disk (vital for IDE/LSP unsaved buffers)
-    unit_lines = unit.get("source_lines")
-    if unit_lines is not None and isinstance(unit_lines, (list, tuple)):
-        if not _is_sliced_excerpt_for_file(unit, unit_lines):
-            return "".join(
-                ln if ln.endswith(("\n", "\r")) else ln + "\n"
-                for ln in unit_lines
-            )
-
-    # Disk resolution: strictly only .py files within repo_root or CWD are accepted.
-    # Notebooks (.ipynb) and out-of-root files fail closed and return None.
+    # Disk resolution: accept .py files and anchored .ipynb#cell_N code cells within
+    # repo_root or CWD; unanchored/malformed/out-of-range/non-code notebook targets fail
+    # closed to None instead of exposing raw nbformat JSON.
     resolved_file = resolve_safe_unit_file_path(
-        unit, repo_root=repo_root, allowed_suffixes=(".py",)
+        unit, repo_root=repo_root, allowed_suffixes=(".py", ".ipynb")
     )
     if resolved_file is not None:
+        if resolved_file.suffix.lower() == ".ipynb":
+            if buf.notebook_anchor is None:
+                return None
+            cell_lines = read_notebook_cell_lines_cached(
+                resolved_file, buf.notebook_anchor[1]
+            )
+            return "".join(cell_lines) if cell_lines else None
         try:
-            with open(resolved_file, "r", encoding="utf-8", errors="replace") as fh:
-                return fh.read()
+            return read_python_source_text(resolved_file)
         except OSError:
             pass
 
@@ -301,13 +338,28 @@ def _extract_docstring_end_line(tree: ast.AST) -> int:
 _extract_module_docstring_end_line = _extract_docstring_end_line
 
 
-_FSTRING_START_TOK = getattr(tokenize, "FSTRING_START", None)
-_FSTRING_END_TOK = getattr(tokenize, "FSTRING_END", None)
+_INTERP_STR_START_TOKS = tuple(
+    t
+    for t in (
+        getattr(tokenize, "FSTRING_START", None),
+        getattr(tokenize, "TSTRING_START", None),
+    )
+    if t is not None
+)
+_INTERP_STR_END_TOKS = tuple(
+    t
+    for t in (
+        getattr(tokenize, "FSTRING_END", None),
+        getattr(tokenize, "TSTRING_END", None),
+    )
+    if t is not None
+)
 _MULTILINE_STR_TOKEN_TYPES = tuple(
     t
     for t in (
         tokenize.STRING,
         getattr(tokenize, "FSTRING_MIDDLE", None),
+        getattr(tokenize, "TSTRING_MIDDLE", None),
     )
     if t is not None
 )
@@ -316,7 +368,7 @@ _MULTILINE_STR_TOKEN_TYPES = tuple(
 def _find_multiline_string_continuation_lines(
     text: str, _retry_unindented: bool = True
 ) -> Set[int]:
-    """Returns 1-based line numbers that start inside a multiline string or f-string literal."""
+    """Returns 1-based line numbers that start inside a multiline string, f-string, or t-string literal."""
     cont_lines: Set[int] = set()
     if ("\n" not in text and "\r" not in text) or not (
         "'''" in text
@@ -329,14 +381,14 @@ def _find_multiline_string_continuation_lines(
     fstring_start_lines: List[Tuple[int, bool]] = []
     try:
         for tok in tokenize.generate_tokens(io.StringIO(text, newline=None).readline):
-            if _FSTRING_START_TOK is not None and tok.type == _FSTRING_START_TOK:
+            if _INTERP_STR_START_TOKS and tok.type in _INTERP_STR_START_TOKS:
                 fstring_start_lines.append(
                     (tok.start[0], tok.string.endswith(('"""', "'''")))
                 )
-            elif _FSTRING_END_TOK is not None and tok.type == _FSTRING_END_TOK:
+            elif _INTERP_STR_END_TOKS and tok.type in _INTERP_STR_END_TOKS:
                 if fstring_start_lines:
-                    start_line, is_triple = fstring_start_lines.pop()
-                    if is_triple and start_line < tok.end[0]:
+                    start_line, _is_triple = fstring_start_lines.pop()
+                    if start_line < tok.end[0]:
                         cont_lines.update(range(start_line + 1, tok.end[0] + 1))
             elif tok.type in _MULTILINE_STR_TOKEN_TYPES and tok.start[0] < tok.end[0]:
                 cont_lines.update(range(tok.start[0] + 1, tok.end[0] + 1))
@@ -352,12 +404,12 @@ def _find_multiline_string_continuation_lines(
                 )
             )
     except (tokenize.TokenError, SyntaxError) as exc:
-        triple_fstr_start = next(
+        fstr_start = next(
             (ln for ln, is_triple in fstring_start_lines if is_triple), None
         )
         err_start = (
-            triple_fstr_start
-            if triple_fstr_start is not None
+            fstr_start
+            if fstr_start is not None
             else (
                 exc.args[1][0]
                 if (
@@ -381,7 +433,7 @@ def _find_multiline_string_continuation_lines(
 def _dedent_preserving_multiline_strings(text: str) -> str:
     """Dedents source text while leaving multiline string continuation lines untouched."""
     cont_lines = _find_multiline_string_continuation_lines(text)
-    if not cont_lines:
+    if not cont_lines and "\r" not in text:
         return textwrap.dedent(text)
     raw_lines = split_source_lines(text)
     masked_lines = [
@@ -403,15 +455,25 @@ def dedent_source_text(text: str) -> str:
     lines = split_source_lines(text)
     if not any(ln.startswith("\x0c") for ln in lines):
         return _dedent_preserving_multiline_strings(text)
-    ff_mask = [ln.startswith("\x0c") for ln in lines]
-    cleaned = "".join(ln[1:] if m else ln for ln, m in zip(lines, ff_mask))
-    dedented_lines = split_source_lines(_dedent_preserving_multiline_strings(cleaned))
-    return "".join("\x0c" + ln if m else ln for ln, m in zip(dedented_lines, ff_mask))
+    ff_counts = [len(ln) - len(ln.lstrip("\x0c")) for ln in lines]
+    cleaned_lines = [ln[cnt:] for ln, cnt in zip(lines, ff_counts)]
+    dedented_lines = split_source_lines(
+        _dedent_preserving_multiline_strings("".join(cleaned_lines))
+    )
+    while len(dedented_lines) < len(lines):
+        dedented_lines.append("")
+    return "".join(
+        ("\x0c" * cnt) + ln for ln, cnt in zip(dedented_lines, ff_counts)
+    )
 
 
 def _extract_unit_body_lines(unit: Dict[str, Any], raw_lines: List[str]) -> List[str]:
     """Extracts executable body lines for a unit, stripping function headers and docstrings for whole functions."""
-    if unit.get("kind") not in (
+    kind = resolve_unit_kind(unit)
+    if not kind:
+        if unit.get("is_subroutine"):
+            return raw_lines
+    elif kind not in (
         "function",
         "closure",
         "method",
@@ -420,14 +482,16 @@ def _extract_unit_body_lines(unit: Dict[str, Any], raw_lines: List[str]) -> List
     ):
         return raw_lines
 
-    code_block = "\n".join(raw_lines)
+    code_block = "\n".join(ln.rstrip("\r\n") for ln in raw_lines)
     dedented = dedent_source_text(code_block)
+    parse_src = dedented
     try:
         wrapped = False
         try:
             tree = ast.parse(dedented)
         except IndentationError:
-            tree = ast.parse(f"if 1:\n{dedented}")
+            parse_src = f"if 1:\n{dedented}"
+            tree = ast.parse(parse_src)
             wrapped = True
         top_body = (
             tree.body[0].body
@@ -439,27 +503,64 @@ def _extract_unit_body_lines(unit: Dict[str, Any], raw_lines: List[str]) -> List
             top_body[0], (ast.FunctionDef, ast.AsyncFunctionDef)
         ):
             fn_node = top_body[0]
+            if not kind:
+                raw_name = str(unit.get("name") or "")
+                base_name = raw_name.rsplit(".", maxsplit=1)[-1]
+                if raw_name and (
+                    ":" in raw_name or fn_node.name not in (raw_name, base_name)
+                ):
+                    return raw_lines
             body_nodes = list(fn_node.body)
             if body_nodes and _is_docstring_node(body_nodes[0]):
                 body_nodes = body_nodes[1:]
             if body_nodes:
                 d_lines = [ln.rstrip("\r\n") for ln in split_source_lines(dedented)]
+                parse_lines = (
+                    [ln.rstrip("\r\n") for ln in split_source_lines(parse_src)]
+                    if wrapped
+                    else d_lines
+                )
                 first_body = body_nodes[0]
-                start_l = _node_scope_bounds(first_body)[0] - line_offset
+                start_l = _node_scope_bounds(first_body, parse_lines)[0] - line_offset
                 end_l = (
                     getattr(body_nodes[-1], "end_lineno", len(d_lines) + line_offset)
                     - line_offset
                 )
                 extracted = d_lines[start_l - 1 : end_l]
                 if extracted:
-                    if start_l == fn_node.lineno - line_offset:
-                        b_col = getattr(first_body, "col_offset", 0)
-                        extracted[0] = extracted[0][b_col:]
+                    first_line = getattr(first_body, "lineno", None)
+                    b_col = getattr(first_body, "col_offset", 0)
+                    if (
+                        isinstance(first_line, int)
+                        and start_l == first_line - line_offset
+                        and isinstance(b_col, int)
+                        and b_col > 0
+                    ):
+                        prefix = _slice_utf8_line(extracted[0], 0, b_col)
+                        if prefix.strip():
+                            tail = _slice_utf8_line(extracted[0], b_col)
+                            if len(extracted) > 1:
+                                leading_ws = extracted[0][
+                                    : len(extracted[0]) - len(extracted[0].lstrip(" \t"))
+                                ]
+                                extracted[0] = leading_ws + tail.lstrip(" \t")
+                            else:
+                                extracted[0] = tail
                     return [
                         ln.rstrip("\r\n")
                         for ln in split_source_lines(dedent_source_text("\n".join(extracted)))
                     ]
-    except Exception:
+    except MemoryError as exc:
+        if not is_cpython_parser_stack_overflow(exc, source=parse_src):
+            raise
+    except (
+        SyntaxError,
+        ValueError,
+        TypeError,
+        UnicodeDecodeError,
+        RecursionError,
+        IndexError,
+    ):
         pass
     return raw_lines
 
@@ -494,13 +595,38 @@ def _find_header_cookie_boundary(lines: List[str]) -> int:
     return boundary
 
 
+def _is_top_level_import_container(node: ast.AST) -> bool:
+    """Returns True for top-level compound blocks that may guard module-level imports."""
+    return (
+        isinstance(node, (ast.If, ast.Try, ast.With, ast.AsyncWith))
+        or is_trystar_node(node)
+        or is_match_node(node)
+    )
+
+
+def _iter_module_scope_imports(
+    root: ast.AST,
+) -> Iterator[Union[ast.Import, ast.ImportFrom]]:
+    """Yields module-scope Import/ImportFrom nodes inside root without descending into nested scopes."""
+    stack: List[ast.AST] = list(reversed(list(ast.iter_child_nodes(root))))
+    while stack:
+        curr = stack.pop()
+        if isinstance(curr, (ast.Import, ast.ImportFrom)):
+            yield curr
+        elif isinstance(
+            curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+        ):
+            continue
+        else:
+            stack.extend(reversed(list(ast.iter_child_nodes(curr))))
+
+
 def _find_module_helper_insertion_index(lines: List[str]) -> int:
     """Finds the line index after module docstring, future imports, and all module imports."""
     min_insert_idx = _find_header_cookie_boundary(lines)
 
-    try:
-        tree = ast.parse("".join(lines))
-    except (SyntaxError, ValueError, UnicodeDecodeError, RecursionError, MemoryError):
+    tree = safe_parse_ast("".join(lines))
+    if tree is None:
         return min_insert_idx
 
     last_import_line = 0
@@ -518,17 +644,13 @@ def _find_module_helper_insertion_index(lines: List[str]) -> int:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             end_l = int(getattr(node, "end_lineno", None) or getattr(node, "lineno", 0) or 0)
             last_import_line = max(last_import_line, end_l)
-        elif (
-            isinstance(node, (ast.Try, ast.If, ast.With, ast.AsyncWith))
-            or type(node).__name__ == "TryStar"
-        ):
-            for sub in ast.walk(node):
-                if isinstance(sub, (ast.Import, ast.ImportFrom)):
-                    end_l = int(
-                        getattr(node, "end_lineno", None) or getattr(node, "lineno", 0) or 0
-                    )
-                    last_import_line = max(last_import_line, end_l)
-                    break
+        elif _is_top_level_import_container(node):
+            for _ in _iter_module_scope_imports(node):
+                end_l = int(
+                    getattr(node, "end_lineno", None) or getattr(node, "lineno", 0) or 0
+                )
+                last_import_line = max(last_import_line, end_l)
+                break
 
     target_line = max(last_import_line, docstring_line, min_insert_idx)
     if first_def_line is not None:
@@ -550,63 +672,164 @@ def _extract_slice_col_offset(
     return default
 
 
-def _slice_unit_token_lines(unit: Dict[str, Any], lines: List[str]) -> List[str]:
-    """Slices source lines to the exact start_col and end_col offsets of the unit."""
-    if not lines or unit.get("kind") not in ("comprehension", "complex_expr"):
+def _slice_utf8_line(
+    line: str, s_col: int, e_col: Optional[int] = None
+) -> str:
+    """Slices a single line by UTF-8 byte column offsets.
+
+    When e_col < s_col (inverted column bounds), intentionally falls back to
+    line[s_char:] rather than collapsing the line to empty.
+    """
+    s_char = col_offset_to_char_offset(line, s_col)
+    if e_col is not None and e_col >= s_col:
+        return line[s_char : col_offset_to_char_offset(line, e_col)]
+    return line[s_char:]
+
+
+def _is_valid_eval_expr(text: str) -> bool:
+    """Returns True if text parses as a standalone Python expression."""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    return safe_parse_ast(stripped, mode="eval") is not None
+
+
+def _slice_unit_token_lines(
+    unit: Dict[str, Any],
+    lines: List[str],
+    *,
+    explicit_col_sliced: Optional[bool] = None,
+) -> Optional[List[str]]:
+    """Slices source lines to the exact start_col and end_col offsets of the unit.
+
+    Line-sliced excerpts still undergo first/last-line column clipping unless
+    ``source_lines_is_col_sliced=True`` (or ``explicit_col_sliced=True``) explicitly
+    declares that column offsets were already stripped. Out-of-bounds or invalid
+    ``start_col`` / ``end_col`` coordinates fail closed by returning ``None`` so
+    callers can distinguish column-slicing failures from legitimately empty inputs.
+    """
+    if not lines or resolve_unit_kind(unit) not in ("comprehension", "complex_expr"):
         return lines
-    s_col_opt = _extract_slice_col_offset(
-        unit, ("start_col", "start_col_offset"), default=0
+    raw_s_col = _extract_slice_col_offset(unit, _START_COL_KEYS, default=None)
+    e_col = _extract_slice_col_offset(unit, _END_COL_KEYS, default=None)
+    if (raw_s_col is not None and raw_s_col < 0) or (e_col is not None and e_col < 0):
+        return None
+    raw_col_flag = unit.get("source_lines_is_col_sliced")
+    eff_col_sliced = (
+        explicit_col_sliced
+        if explicit_col_sliced is not None
+        else (raw_col_flag if isinstance(raw_col_flag, bool) else None)
     )
-    e_col = _extract_slice_col_offset(
-        unit, ("end_col", "end_col_offset"), default=None
-    )
-    if s_col_opt is None or s_col_opt < 0 or e_col == -1:
-        return lines
-    s_col = s_col_opt
+    if eff_col_sliced is True:
+        return list(lines)
+    s_col = 0 if raw_s_col is None else raw_s_col
     res = list(lines)
+    first_byte_len = len(res[0].rstrip("\r\n").encode("utf-8"))
     if len(res) == 1:
-        res[0] = res[0][s_col:e_col] if (e_col is not None and e_col >= s_col) else res[0][s_col:]
-    else:
-        res[0] = res[0][s_col:]
-        if e_col is not None:
-            res[-1] = res[-1][:e_col]
-    return res
+        if (
+            s_col > first_byte_len
+            or (raw_s_col is not None and s_col >= first_byte_len)
+            or (e_col is not None and (e_col > first_byte_len or e_col <= s_col))
+        ):
+            return None
+        res[0] = _slice_utf8_line(res[0], s_col, e_col)
+        return res
+    last_byte_len = len(res[-1].rstrip("\r\n").encode("utf-8"))
+    if (
+        s_col > first_byte_len
+        or 0 < first_byte_len == s_col
+        or (e_col is not None and e_col > last_byte_len)
+    ):
+        return None
+    clipped = list(res)
+    if 0 < s_col < first_byte_len:
+        clipped[0] = _slice_utf8_line(clipped[0], s_col, None)
+    if e_col is not None:
+        clipped[-1] = _slice_utf8_line(clipped[-1], 0, e_col)
+    return clipped
+
+
+class _UnitTokenLinesResult(NamedTuple):
+    """Column-sliced unit body lines paired with placeholder-origin status."""
+
+    lines: Optional[List[str]]
+    is_placeholder: bool
+
+
+def _extract_unit_token_lines_with_state(
+    unit: Dict[str, Any], *, repo_root: Optional[str] = None
+) -> _UnitTokenLinesResult:
+    """Extracts body and column-sliced lines with placeholder status, falling back to ``source_code``."""
+    buf = resolve_unit_source_buffer(unit, repo_root=repo_root)
+    raw_lines = buf.lines
+    origin = buf.origin
+    if buf.is_invalid_notebook or (origin.is_placeholder and not raw_lines):
+        return _UnitTokenLinesResult(None, True)
+    used_source_code_fallback = False
+    if origin.is_placeholder:
+        src_code = unit.get("source_code")
+        if isinstance(src_code, str) and src_code.strip():
+            raw_lines = split_source_lines(src_code)
+            used_source_code_fallback = True
+    sliced = _slice_unit_token_lines(
+        unit,
+        _extract_unit_body_lines(
+            unit, [ln.rstrip("\r\n") for ln in raw_lines]
+        ),
+        explicit_col_sliced=True if used_source_code_fallback else None,
+    )
+    return _UnitTokenLinesResult(
+        sliced,
+        origin.is_placeholder and not used_source_code_fallback,
+    )
+
+
+def _extract_unit_token_lines(
+    unit: Dict[str, Any], *, repo_root: Optional[str] = None
+) -> Optional[List[str]]:
+    """Extracts body and column-sliced lines for a unit, falling back to ``source_code`` on non-empty placeholder origins."""
+    return _extract_unit_token_lines_with_state(unit, repo_root=repo_root).lines
+
+
+def _record_module_import_names(
+    stmt: Union[ast.Import, ast.ImportFrom],
+    imported: Set[str],
+) -> None:
+    """Records bound names (plus full dotted names for unaliased Import) into imported."""
+    imported.update(_extract_import_bound_names(stmt))
+    if isinstance(stmt, ast.Import):
+        for alias in stmt.names:
+            if not alias.asname and "." in alias.name:
+                imported.add(alias.name)
+    elif isinstance(stmt, ast.ImportFrom):
+        for alias in stmt.names:
+            if alias.name == "*" and not alias.asname:
+                imported.add("*")
 
 
 def _get_module_imported_names(
     source: str, include_conditional: bool = True
 ) -> Set[str]:
     """Extracts top-level imported module and symbol names from source code."""
-    try:
-        tree = ast.parse(source)
-    except (SyntaxError, ValueError, UnicodeDecodeError, RecursionError, MemoryError):
+    tree = safe_parse_ast(source)
+    if tree is None:
         return set()
     imported: Set[str] = set()
     for stmt in tree.body:
-        if isinstance(stmt, ast.Import):
-            for alias in stmt.names:
-                imported.add(alias.asname or alias.name.split(".", maxsplit=1)[0])
-                if not alias.asname and "." in alias.name:
-                    imported.add(alias.name)
-        elif isinstance(stmt, ast.ImportFrom):
-            for alias in stmt.names:
-                imported.add(alias.asname or alias.name)
-        elif include_conditional and (
-            isinstance(stmt, (ast.If, ast.Try, ast.With, ast.AsyncWith))
-            or type(stmt).__name__ == "TryStar"
-        ):
-            for sub in ast.walk(stmt):
-                if isinstance(sub, ast.Import):
-                    for alias in sub.names:
-                        imported.add(
-                            alias.asname or alias.name.split(".", maxsplit=1)[0]
-                        )
-                        if not alias.asname and "." in alias.name:
-                            imported.add(alias.name)
-                elif isinstance(sub, ast.ImportFrom):
-                    for alias in sub.names:
-                        imported.add(alias.asname or alias.name)
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            _record_module_import_names(stmt, imported)
+        elif include_conditional and _is_top_level_import_container(stmt):
+            for sub in _iter_module_scope_imports(stmt):
+                _record_module_import_names(sub, imported)
     return imported
+
+
+_FUTURE_IMPORT_LINE_RE = re.compile(r"^from\s+__future__\s+import\b")
+
+
+def _is_future_import_line(line: str) -> bool:
+    """Returns True when a single import statement line is a genuine `from __future__ import ...`."""
+    return _FUTURE_IMPORT_LINE_RE.match(line.strip()) is not None
 
 
 def _insert_imports_into_module(
@@ -627,12 +850,8 @@ def _insert_imports_into_module(
         if s not in existing_stripped and s not in seen:
             seen.add(s)
             deduped_imports.append(imp)
-    future_imps = [
-        imp for imp in deduped_imports if imp.strip().startswith("from __future__")
-    ]
-    other_imps = [
-        imp for imp in deduped_imports if not imp.strip().startswith("from __future__")
-    ]
+    future_imps = [imp for imp in deduped_imports if _is_future_import_line(imp)]
+    other_imps = [imp for imp in deduped_imports if not _is_future_import_line(imp)]
     deduped_imports = future_imps + other_imps
     if not deduped_imports:
         return orig_lines
@@ -640,8 +859,8 @@ def _insert_imports_into_module(
     insert_idx = _find_header_cookie_boundary(orig_lines)
 
     parsed_with_ast = False
-    try:
-        tree = ast.parse("".join(orig_lines))
+    tree = safe_parse_ast("".join(orig_lines))
+    if tree is not None:
         doc_end = _extract_module_docstring_end_line(tree)
         future_end = max(
             (
@@ -659,8 +878,6 @@ def _insert_imports_into_module(
         while insert_idx < len(orig_lines) and not orig_lines[insert_idx].strip():
             insert_idx += 1
         parsed_with_ast = True
-    except (SyntaxError, ValueError, UnicodeDecodeError, RecursionError, MemoryError):
-        pass
 
     if not parsed_with_ast:
         in_docstring = False
@@ -688,7 +905,7 @@ def _insert_imports_into_module(
         last_future_idx = -1
         for idx in range(insert_idx, len(orig_lines)):
             line = orig_lines[idx].strip()
-            if line.startswith("from __future__"):
+            if _is_future_import_line(line):
                 last_future_idx = idx
             elif line.startswith("#") or not line:
                 continue
@@ -702,7 +919,10 @@ def _insert_imports_into_module(
 
     nl = detect_line_ending(orig_lines)
     formatted = [imp.rstrip("\r\n") + nl for imp in deduped_imports]
-    return orig_lines[:insert_idx] + formatted + [nl] + orig_lines[insert_idx:]
+    prefix = list(orig_lines[:insert_idx])
+    if prefix and not prefix[-1].endswith(("\n", "\r")):
+        prefix[-1] = prefix[-1] + nl
+    return prefix + formatted + [nl] + orig_lines[insert_idx:]
 
 
 def slice_source_by_token_range(
@@ -754,6 +974,8 @@ def extract_unit_comments_and_pragmas(
     start_col: int = 0,
     end_col: Optional[int] = None,
     include_leading: bool = False,
+    *,
+    raise_on_error: bool = False,
 ) -> List[Dict[str, Any]]:
     """Extracts comments and pragmas within or attached to a unit's coordinate bounds.
 
@@ -785,7 +1007,7 @@ def extract_unit_comments_and_pragmas(
 
     lines = split_source_lines(source_text)
     min_check_line = start_line
-    if include_leading and start_line > 1:
+    if include_leading and 1 < start_line <= len(lines) + 1:
         curr = start_line - 1
         while curr >= 1:
             stripped = lines[curr - 1].strip()
@@ -832,6 +1054,8 @@ def extract_unit_comments_and_pragmas(
                     })
     except (tokenize.TokenError, IndentationError) as exc:
         logger.debug("Failed to tokenize source for comments: %s", exc)
+        if raise_on_error:
+            raise
 
     return results
 
@@ -1020,16 +1244,8 @@ def compute_unit_spans(
 
     first_line = lines[start - 1]
     last_line = lines[end - 1]
-    raw_sc = (
-        unit.get("start_col")
-        if unit.get("start_col") is not None
-        else unit.get("start_col_offset")
-    )
-    raw_ec = (
-        unit.get("end_col")
-        if unit.get("end_col") is not None
-        else unit.get("end_col_offset")
-    )
+    raw_sc = next((unit.get(k) for k in _START_COL_KEYS if unit.get(k) is not None), None)
+    raw_ec = next((unit.get(k) for k in _END_COL_KEYS if unit.get(k) is not None), None)
 
     try:
         start_col = _parse_unit_coord(unit, "start_col", default=None)
@@ -1050,7 +1266,7 @@ def compute_unit_spans(
     prefix_is_whitespace = not first_line[:start_c].strip()
     suffix_code = last_line[end_c:line_code_len].strip()
     suffix_is_boundary_only = not suffix_code or suffix_code.startswith("#")
-    is_expr_kind = unit.get("kind") in ("comprehension", "complex_expr")
+    is_expr_kind = resolve_unit_kind(unit) in ("comprehension", "complex_expr")
     is_column_bounded = bool(
         (start_col is not None or end_col is not None)
         and (is_expr_kind or not (prefix_is_whitespace and suffix_is_boundary_only))
@@ -1132,6 +1348,39 @@ def compute_unit_char_offsets(source_text: str, unit: Dict[str, Any]) -> Tuple[i
     """Computes exact 0-indexed character offsets (start_char, end_char) for an AST unit."""
     span = compute_unit_spans(source_text, unit)
     return span.start_char, span.end_char
+
+
+def _line_ends_in_comment(full_text: str, line_num: int) -> bool:
+    """Returns True if line_num in full_text terminates in a tokenize.COMMENT token."""
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(full_text, newline=None).readline):
+            if tok.start[0] > line_num:
+                return False
+            if tok.type == tokenize.COMMENT and tok.start[0] == line_num:
+                return True
+    except (tokenize.TokenError, IndentationError):
+        return False
+    return False
+
+
+def _is_safe_pragma_tail_line(
+    target_line: str,
+    *,
+    full_text: Optional[str] = None,
+    next_line_num: Optional[int] = None,
+) -> bool:
+    """Returns True when appending a trailing comment to target_line will not corrupt syntax or literals."""
+    if target_line.rstrip("\r\n").endswith("\\"):
+        if (
+            full_text is None
+            or next_line_num is None
+            or not _line_ends_in_comment(full_text, next_line_num - 1)
+        ):
+            return False
+    if full_text is not None and next_line_num is not None:
+        if next_line_num in _find_multiline_string_continuation_lines(full_text):
+            return False
+    return True
 
 
 def resolve_unit_replacement(
@@ -1230,7 +1479,7 @@ def resolve_unit_replacement(
             start_col=unit_span.start_col_char,
             end_col=unit_span.end_col_char,
         )
-        is_expr_rep = is_column_bounded or unit.get("kind") in (
+        is_expr_rep = is_column_bounded or resolve_unit_kind(unit) in (
             "comprehension",
             "complex_expr",
         )
@@ -1257,9 +1506,20 @@ def resolve_unit_replacement(
         nl = detect_line_ending(suffix_line, final_rep, source_text)
         if not suffix_stripped and (missing_pragmas or final_rep.endswith(("\r", "\n"))):
             # Clean line end: consume line suffix cleanly to prevent duplicate \n
+            rep_lines_col = split_source_lines(final_rep) if final_rep else []
+            can_attach_col = (
+                bool(pragma_suffix)
+                and bool(rep_lines_col)
+                and _is_safe_pragma_tail_line(
+                    rep_lines_col[-1],
+                    full_text=final_rep + ("\n" if final_rep.endswith("\n") else "\n\n"),
+                    next_line_num=len(rep_lines_col) + 1,
+                )
+            )
+            eff_pragma = pragma_suffix if can_attach_col else ""
             consumes_line_suffix = True
             has_nl = suffix_line.endswith(("\r", "\n")) or final_rep.endswith(("\r", "\n"))
-            final_rep = final_rep.rstrip("\r\n") + pragma_suffix + (nl if has_nl else "")
+            final_rep = final_rep.rstrip("\r\n") + eff_pragma + (nl if has_nl else "")
             end_char = (
                 line_char_offsets[end]
                 if end < len(line_char_offsets)
@@ -1270,7 +1530,9 @@ def resolve_unit_replacement(
                 if end < len(line_byte_offsets)
                 else line_byte_offsets[-1]
             )
-        elif missing_pragmas:
+        elif missing_pragmas and _is_safe_pragma_tail_line(
+            suffix_line, full_text=source_text, next_line_num=end + 1
+        ):
             # Non-comment code or existing trailing comments follow on the same line:
             # consume line suffix to end of line, preserving suffix_line content
             # and appending pragma to the line end.
@@ -1306,7 +1568,11 @@ def resolve_unit_replacement(
     if attached_pragmas and final_rep:
         pragma_suffix = "  " + "  ".join(attached_pragmas)
         rep_lines = split_source_lines(final_rep)
-        if rep_lines:
+        if rep_lines and _is_safe_pragma_tail_line(
+            rep_lines[-1],
+            full_text=final_rep + ("\n" if final_rep.endswith("\n") else "\n\n"),
+            next_line_num=len(rep_lines) + 1,
+        ):
             last_rep = rep_lines[-1]
             nl = detect_line_ending(last_rep, source_text)
             has_nl = last_rep.endswith(("\r", "\n"))
@@ -1398,23 +1664,38 @@ def replace_unit_in_source(
     return source_text[:start_char] + final_rep + source_text[end_char:]
 
 
-def _scan_sig_line(line: str, initial_paren_depth: int = 0) -> Tuple[int, int]:
-    """Scans a line for the function header terminating colon and computes resulting paren depth."""
+def _scan_sig_line_with_state(
+    line: str,
+    initial_paren_depth: int = 0,
+    initial_quote: Optional[str] = None,
+) -> Tuple[int, int, Optional[str]]:
+    """Scans a signature line for its terminating colon while tracking parens and quotes."""
     paren_depth = initial_paren_depth
-    in_quote: Optional[str] = None
-    for i, ch in enumerate(line):
+    in_quote: Optional[str] = initial_quote
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
         if in_quote:
-            if ch == in_quote:
-                num_bs = 0
-                k = i - 1
-                while k >= 0 and line[k] == "\\":
-                    num_bs += 1
-                    k -= 1
-                if num_bs % 2 == 0:
+            if ch == "\\":
+                i += 2
+                continue
+            if len(in_quote) == 3:
+                if line[i : i + 3] == in_quote:
                     in_quote = None
+                    i += 3
+                    continue
+            elif ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if line[i : i + 3] in ('"""', "'''"):
+            in_quote = line[i : i + 3]
+            i += 3
             continue
         if ch in ('"', "'"):
             in_quote = ch
+            i += 1
             continue
         if ch == "#":
             break
@@ -1423,8 +1704,24 @@ def _scan_sig_line(line: str, initial_paren_depth: int = 0) -> Tuple[int, int]:
         elif ch in ")]}":
             paren_depth = max(0, paren_depth - 1)
         elif ch == ":" and paren_depth == 0:
-            return i, paren_depth
-    return -1, paren_depth
+            return i, paren_depth, None
+        i += 1
+    if in_quote and len(in_quote) == 1:
+        stripped = line.rstrip("\r\n")
+        num_bs = 0
+        k = len(stripped) - 1
+        while k >= 0 and stripped[k] == "\\":
+            num_bs += 1
+            k -= 1
+        if num_bs % 2 == 0:
+            in_quote = None
+    return -1, paren_depth, in_quote
+
+
+def _scan_sig_line(line: str, initial_paren_depth: int = 0) -> Tuple[int, int]:
+    """Scans a line for the function header terminating colon and computes resulting paren depth."""
+    colon_idx, paren_depth, _ = _scan_sig_line_with_state(line, initial_paren_depth)
+    return colon_idx, paren_depth
 
 
 def _find_sig_colon(line: str) -> int:
@@ -1435,69 +1732,6 @@ def _find_sig_colon(line: str) -> int:
     return line.rfind(":")
 
 
-def _node_scope_bounds(node: ast.AST) -> Tuple[int, int]:
-    """Computes (earliest_start, n_end) line bounds for a scope AST node."""
-    n_start = getattr(node, "lineno", 0) or 0
-    n_end = getattr(node, "end_lineno", None) or n_start
-    decorators = getattr(node, "decorator_list", [])
-    dec_start = (
-        min((getattr(d, "lineno", None) or n_start) for d in decorators)
-        if decorators
-        else n_start
-    )
-    return min(dec_start, n_start), n_end
-
-
-def _compute_scope_intervals_sig(
-    tree: ast.AST, intervals: Sequence[Tuple[int, int, int, ast.AST]]
-) -> Tuple[Any, ...]:
-    """Computes a lightweight O(K) structural signature for scope interval cache validation."""
-    return (
-        tuple(id(s) for s in getattr(tree, "body", ())),
-        *(
-            (
-                id(node),
-                _node_scope_bounds(node),
-                getattr(node, "col_offset", 0),
-                tuple(id(s) for s in getattr(node, "body", ())),
-            )
-            for _, _, _, node in intervals
-        ),
-    )
-
-
-def _get_tree_scope_intervals(
-    tree: ast.AST,
-) -> List[Tuple[int, int, int, ast.AST]]:
-    """Builds and caches sorted intervals (earliest_start, n_end, span, node) on the tree."""
-    cached = getattr(tree, "_scope_intervals", None)
-    if (
-        isinstance(cached, list)
-        and getattr(tree, "_scope_intervals_sig", None)
-        == _compute_scope_intervals_sig(tree, cached)
-    ):
-        return cached
-    intervals: List[Tuple[int, int, int, ast.AST]] = []
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            earliest_start, n_end = _node_scope_bounds(node)
-            intervals.append((earliest_start, n_end, n_end - earliest_start, node))
-    intervals.sort(
-        key=lambda item: (item[2], -item[0], -getattr(item[3], "col_offset", 0))
-    )
-    try:
-        setattr(tree, "_scope_intervals", intervals)
-        setattr(
-            tree,
-            "_scope_intervals_sig",
-            _compute_scope_intervals_sig(tree, intervals),
-        )
-    except (AttributeError, TypeError):
-        pass
-    return intervals
-
-
-
 def _find_innermost_enclosing_node(
     source_text: str,
     unit: Dict[str, Any],
@@ -1505,17 +1739,12 @@ def _find_innermost_enclosing_node(
     tree: Optional[ast.AST] = None,
 ) -> Optional[Tuple[ast.AST, int, int]]:
     """Locates the innermost AST node of matching types enclosing the given unit."""
-    if not isinstance(unit, dict):
+    bounds = _get_valid_unit_bounds(unit)
+    if bounds is None:
         return None
-    try:
-        u_start = parse_unit_coord(unit, "start", default=0)
-        u_end = parse_unit_coord(unit, "end", default=u_start)
-    except (ValueError, TypeError):
-        return None
-    if u_start <= 0 or u_end <= 0 or u_start > u_end:
-        return None
+    u_start, u_end = bounds
 
-    if isinstance(source_text, (list, tuple)):
+    if is_non_string_sequence(source_text):
         source_text = "".join(source_text)
     elif not isinstance(source_text, str):
         return None
@@ -1527,8 +1756,16 @@ def _find_innermost_enclosing_node(
         if tree is None:
             return None
 
+    src_lines: Optional[Tuple[str, ...]] = _get_cached_tree_source_lines(tree)
+    if src_lines is None and source_text:
+        src_lines = _register_tree_source_lines(tree, source_text=source_text)
+        if src_lines is None:
+            src_lines = tuple(
+                ln.rstrip("\r\n") for ln in split_source_lines(source_text)
+            )
+
     candidates: List[Tuple[int, ast.AST, int, int]] = []
-    intervals = _get_tree_scope_intervals(tree)
+    intervals = _get_tree_scope_intervals(tree, source_lines=src_lines)
     for earliest_start, n_end, span, node in intervals:
         if isinstance(node, node_types):
             if earliest_start <= u_start <= u_end <= n_end:
@@ -1541,30 +1778,15 @@ def _find_innermost_enclosing_node(
     ):
         for node in ast.walk(tree):
             if isinstance(node, node_types):
-                n_start = getattr(node, "lineno", 0) or 0
-                n_end = getattr(node, "end_lineno", None) or n_start
-                decorators = getattr(node, "decorator_list", [])
-                dec_start = (
-                    min((getattr(d, "lineno", None) or n_start) for d in decorators)
-                    if decorators
-                    else n_start
-                )
-                earliest_start = min(dec_start, n_start)
+                earliest_start, n_end = _node_scope_bounds(node, src_lines)
                 if earliest_start <= u_start <= u_end <= n_end:
                     candidates.append((n_end - earliest_start, node, earliest_start, n_end))
 
-    is_sub_kind = bool(unit.get("is_subroutine")) or unit.get("kind") in (
-        "compound_block",
-        "sliding_window",
-        "clause_branch",
-        "comprehension",
-        "complex_expr",
-        "data_table",
+    is_sub_kind = (
+        bool(unit.get("is_subroutine")) or resolve_unit_kind(unit) in _NESTED_UNIT_KINDS
     )
     if is_sub_kind and candidates:
-        u_start_col = _extract_slice_col_offset(
-            unit, ("start_col", "start_col_offset"), default=None
-        )
+        u_start_col = _extract_slice_col_offset(unit, _START_COL_KEYS, default=None)
         has_outer_fn = any(
             isinstance(c_node, (ast.FunctionDef, ast.AsyncFunctionDef))
             and not (
@@ -1614,3 +1836,58 @@ def find_enclosing_function_is_async(
     if res is None:
         return False
     return isinstance(res[0], ast.AsyncFunctionDef)
+
+
+def lines_end_with_unconditional_return(cand_lines: Sequence[str]) -> bool:
+    """Returns True when dedented candidate lines end with an unconditional top-level return statement."""
+    if not cand_lines:
+        return False
+    joined = "".join(
+        ln if ln.endswith(("\n", "\r")) else f"{ln}\n" for ln in cand_lines
+    )
+    dedented = dedent_source_text(joined)
+    if not dedented.strip():
+        return False
+    for wrapper in (None, "async def _w():\n"):
+        src = (
+            dedented
+            if wrapper is None
+            else wrapper + textwrap.indent(dedented, "    ")
+        )
+        mod = safe_parse_ast(src)
+        if mod is None:
+            continue
+        body = (
+            mod.body[0].body
+            if wrapper is not None
+            and len(mod.body) == 1
+            and isinstance(mod.body[0], ast.AsyncFunctionDef)
+            else mod.body
+        )
+        return bool(body) and isinstance(body[-1], ast.Return)
+    return False
+
+
+_ScopeValT = TypeVar("_ScopeValT")
+
+
+def _copy_scope_value(val: _ScopeValT) -> _ScopeValT:
+    """Recursively copies plain container values in a unit scope dictionary, preserving NamedTuples."""
+    if isinstance(val, dict):
+        return cast(_ScopeValT, {k: _copy_scope_value(v) for k, v in val.items()})
+    if isinstance(val, list):
+        return cast(_ScopeValT, [_copy_scope_value(item) for item in val])
+    if isinstance(val, tuple):
+        copied_items = [_copy_scope_value(item) for item in val]
+        make_fn = getattr(type(val), "_make", None)
+        if hasattr(val, "_fields") and callable(make_fn):
+            return cast(_ScopeValT, make_fn(copied_items))
+        return cast(_ScopeValT, tuple(copied_items))
+    if isinstance(val, set):
+        return cast(_ScopeValT, {_copy_scope_value(item) for item in val})
+    return val
+
+
+def _copy_scope_dict(scope: Dict[str, Any]) -> Dict[str, Any]:
+    """Returns a recursive copy of a unit scope dictionary."""
+    return {k: _copy_scope_value(v) for k, v in scope.items()}

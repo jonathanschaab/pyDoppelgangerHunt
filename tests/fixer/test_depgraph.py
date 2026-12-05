@@ -1501,3 +1501,222 @@ def test_has_symlink_component_rejects_symlink_root_alias(
     res_path, is_rejected = _is_safe_repo_python_path(file_via_alias, root=repo)
     assert is_rejected
     assert res_path is None
+
+
+def test_check_cycle_if_added_detects_sibling_submodule_cycle_through_package(tmp_path: Path) -> None:
+    """Verifies sibling submodule ancestor edges are not ignored when checking pkg -> pkg._common."""
+    root = tmp_path / "repo"
+    pkg = root / "pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "sub.py").write_text("X = 1\n", encoding="utf-8")
+    (pkg / "_common.py").write_text("import other\n", encoding="utf-8")
+    (root / "other.py").write_text("import pkg.sub\n", encoding="utf-8")
+
+    graph = build_module_graph(root)
+    cycle = graph.check_cycle_if_added("pkg", "pkg._common")
+    assert cycle is not None
+    assert "pkg._common" in cycle
+    assert "other" in cycle
+    assert "pkg.sub" in cycle
+
+
+def test_has_symlink_component_ignores_symlink_ancestors_above_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies symlinked directories above repo_root (such as /var -> /private/var) are permitted."""
+    from pydoppelgangerhunt.fixer.depgraph import (  # pylint: disable=import-outside-toplevel
+        _has_symlink_component,
+    )
+
+    repo = tmp_path / "repo"
+    sub = repo / "pkg"
+    sub.mkdir(parents=True)
+    mod = sub / "worker.py"
+    mod.write_text("x = 1\n", encoding="utf-8")
+
+    orig_is_symlink = Path.is_symlink
+
+    def mock_above_root_symlink(self: Path) -> bool:
+        if self == tmp_path or self == tmp_path.resolve():
+            return True
+        return orig_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", mock_above_root_symlink)
+    assert _has_symlink_component(mod, root=repo) is False
+
+
+def test_build_module_graph_retains_import_root_init_and_preserves_normcase_keys(
+    tmp_path: Path,
+) -> None:
+    """Verifies build_module_graph registers import_root/__init__.py via alias_name and uses os.path.normcase."""
+    import os
+
+    root = tmp_path / "repo"
+    imp_root = root / "pkgroot"
+    imp_root.mkdir(parents=True)
+    init_file = imp_root / "__init__.py"
+    init_file.write_text("from . import sub\n", encoding="utf-8")
+    sub_file = imp_root / "SubMod.py"
+    sub_file.write_text("x = 1\n", encoding="utf-8")
+
+    graph = build_module_graph(root, import_root=imp_root)
+    assert "pkgroot" in graph.mod_to_file
+    expected_key = os.path.normcase(str(sub_file.resolve())).replace("\\", "/")
+    assert expected_key in graph.file_to_mod
+
+
+def test_sibling_common_extraction_and_relative_submodule_import_avoid_false_cycles(
+    tmp_path: Path,
+) -> None:
+    """Verifies sibling _common extraction and `from . import sub` avoid false cycles while keeping real cycles."""
+    root = tmp_path / "repo"
+    pkg = root / "pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("from .mod_a import compute_a\n", encoding="utf-8")
+    (pkg / "mod_a.py").write_text("from . import sub\ndef compute_a(x): return x + 1\n", encoding="utf-8")
+    (pkg / "sub.py").write_text("X = 1\n", encoding="utf-8")
+    (root / "outside.py").write_text("VAL = 1\n", encoding="utf-8")
+
+    graph = build_module_graph(root)
+    graph.add_module("pkg._common", pkg / "_common.py")
+    assert graph.check_cycle_if_added("pkg.mod_a", "pkg._common") is None
+    assert (
+        graph.check_cycle_if_imports_added(
+            "pkg", ["from . import sub"], file_path=pkg / "__init__.py", is_package=True
+        )
+        is None
+    )
+    assert (
+        graph.check_cycle_if_imports_added(
+            "pkg", ["from . import *"], file_path=pkg / "__init__.py", is_package=True
+        )
+        is not None
+    )
+    assert graph.check_cycle_if_added("pkg", "pkg.sub") is None
+
+    # Negative control: explicit import of pkg inside pkg._common IS a real cycle
+    graph.add_dependency("pkg._common", "pkg")
+    assert graph.check_cycle_if_added("pkg.mod_a", "pkg._common") is not None
+
+
+def test_sibling_common_importing_sibling_submodule_avoids_false_cycle(
+    tmp_path: Path,
+) -> None:
+    """Verifies pkg.mod_a -> pkg._common -> pkg.sub does not false-cycle while external detours still do."""
+    root = tmp_path / "repo"
+    pkg = root / "pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("from .mod_a import compute_a\n", encoding="utf-8")
+    (pkg / "mod_a.py").write_text("def compute_a(x): return x + 1\n", encoding="utf-8")
+    (pkg / "sub.py").write_text("X = 1\n", encoding="utf-8")
+    (pkg / "_common.py").write_text(
+        "from . import sub\ndef shared(x): return x + sub.X\n",
+        encoding="utf-8",
+    )
+
+    graph = build_module_graph(root)
+    assert graph.check_cycle_if_added("pkg.mod_a", "pkg._common") is None
+
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    graph_init = build_module_graph(root)
+    assert graph_init.check_cycle_if_added("pkg", "pkg._common") is None
+
+    # Negative control: detouring outside pkg before re-entering pkg.sub IS a real cycle
+    (pkg / "_common.py").write_text("import ext\n", encoding="utf-8")
+    (root / "ext.py").write_text("import pkg.sub\n", encoding="utf-8")
+    graph_cycle = build_module_graph(root)
+    assert graph_cycle.check_cycle_if_added("pkg", "pkg._common") is not None
+
+
+@pytest.mark.parametrize(
+    ("init_export_stmt", "expect_cycle"),
+    [
+        ("from .sub import sub\n", True),
+        ("def sub(x):\n    return x * 10\n", True),
+        ("sub = lambda x: x * 10\n", True),
+        ("sub: int = 1\n", True),
+        ("from . import other as sub\n", True),
+        ("from .other import *\n", True),
+        ("def __getattr__(name):\n    return name\n", True),
+        ("globals()['sub'] = 1\n", True),
+        ("from . import sub\n", False),
+        ("from . import sub as sub\n", False),
+        ("import pkg.sub\n", False),
+        ("sub: int\n", False),
+        ("from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from .sub import sub\n", False),
+    ],
+)
+def test_package_initializer_exported_attribute_shadowing_submodule_cycle_detection(
+    tmp_path: Path, init_export_stmt: str, expect_cycle: bool
+) -> None:
+    """Retains explicit pkg initializer edges when __init__.py binds/re-exports a submodule name."""
+    root = tmp_path / "repo"
+    pkg = root / "pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text(
+        f"from .a import run_a\n{init_export_stmt}",
+        encoding="utf-8",
+    )
+    (pkg / "sub.py").write_text("def sub(x):\n    return x * 10\n", encoding="utf-8")
+    (pkg / "other.py").write_text("VAL = 1\n", encoding="utf-8")
+    (pkg / "a.py").write_text("def run_a(x):\n    return x + 1\n", encoding="utf-8")
+    # Capitalized filename sorts before __init__.py to verify pass ordering independence.
+    (pkg / "Alpha.py").write_text("from pkg import sub\n", encoding="utf-8")
+    (pkg / "direct.py").write_text("from pkg.sub import sub\n", encoding="utf-8")
+
+    graph = build_module_graph(root)
+    assert (graph.check_cycle_if_added("pkg.a", "pkg.Alpha") is not None) is expect_cycle
+    assert graph.check_cycle_if_added("pkg.a", "pkg.direct") is None
+    assert graph.check_cycle_if_imports_added(
+        "pkg", ["from . import sub"], file_path=pkg / "__init__.py", is_package=True
+    ) is None
+
+    graph.add_module("pkg._common", pkg / "_common.py")
+    graph.add_dependency("pkg.a", "pkg._common")
+    common_cycle = graph.check_cycle_if_imports_added(
+        "pkg._common", ["from pkg import sub"], file_path=pkg / "_common.py"
+    )
+    assert (common_cycle is not None) is expect_cycle
+
+
+def test_host_module_patch_skips_shadowed_init_attribute_cycle_and_unreadable_init(
+    tmp_path: Path,
+) -> None:
+    """Prevents host_module extraction from introducing a cycle that binds <module> instead of a function."""
+    from pydoppelgangerhunt.fixer import generate_refactoring_patch  # pylint: disable=import-outside-toplevel
+
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text(
+        "from .a import run_a\nfrom .sub import sub\n", encoding="utf-8"
+    )
+    (pkg / "sub.py").write_text("def sub(x):\n    return x * 10\n", encoding="utf-8")
+    (pkg / "a.py").write_text(
+        "def run_a(x):\n    a = x + 1\n    b = a * 2\n    return b\n",
+        encoding="utf-8",
+    )
+    (pkg / "b.py").write_text(
+        "from pkg import sub\n"
+        "def run_b(x):\n    a = x + 1\n    b = a * 2\n    return b\n"
+        "def call_sub(x):\n    return sub(x)\n",
+        encoding="utf-8",
+    )
+    u_b = {"file": "pkg/b.py", "name": "run_b", "kind": "function", "start": 2, "end": 5}
+    u_a = {"file": "pkg/a.py", "name": "run_a", "kind": "function", "start": 1, "end": 4}
+    patch = generate_refactoring_patch(
+        [(1.0, u_b, u_a)],
+        repo_root=str(tmp_path),
+        cross_file_strategy="host_module",
+        replace_clones=True,
+    )
+    assert "from pkg.b import" not in patch
+
+    # Unparseable __init__.py fails closed as dynamic exports
+    broken_root = tmp_path / "broken_repo"
+    bpkg = broken_root / "bpkg"
+    bpkg.mkdir(parents=True)
+    (bpkg / "__init__.py").write_text("def broken(:\n", encoding="utf-8")
+    (bpkg / "sub.py").write_text("X = 1\n", encoding="utf-8")
+    bgraph = build_module_graph(broken_root)
+    assert bgraph.package_exports_attribute("bpkg", "sub") is True

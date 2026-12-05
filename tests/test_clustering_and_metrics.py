@@ -10,14 +10,8 @@ import pytest
 
 from pydoppelgangerhunt import (
     UnionFind,
-    analyze_unit_variable_scope,
     cluster_clone_families,
     compute_repository_dry_stats,
-    compute_unit_coverage,
-)
-from pydoppelgangerhunt.fixer import (  # pylint: disable=protected-access
-    _detect_indent_step,
-    _inspect_unit_scope,
 )
 
 
@@ -171,8 +165,8 @@ def test_complete_linkage_sensitivity_and_quasi_complete(tmp_path: Path) -> None
     ])
     assert exit_code == 1
 
-def test_batch_37_directory_boundary_path_matching_and_exclude_filtering(tmp_path: Any) -> None:
-    """Tests Batch 37: directory-boundary path matching and exclude filter safety."""
+def test_directory_boundary_path_matching_and_exclude_filtering(tmp_path: Any) -> None:
+    """Verifies directory-boundary path matching and exclude filter safety."""
     from pydoppelgangerhunt.clustering import unit_key
     from pydoppelgangerhunt.config import find_python_files
     from pydoppelgangerhunt.coverage import compute_unit_coverage
@@ -226,10 +220,10 @@ def test_batch_37_directory_boundary_path_matching_and_exclude_filtering(tmp_pat
     stats = compute_repository_dry_stats(str(tmp_path), [(1.0, u_mod1, u_mod2)])
     assert stats["dloc"] == 10
 
-def test_batch_39_notebook_cell_clustering_and_metrics_isolation(tmp_path: Any) -> None:
-    """Tests Batch 39: notebook cell clustering isolation, notebook SLOC/DLOC metrics, and indent step detection."""
+def test_notebook_cell_clustering_and_metrics_isolation(tmp_path: Any) -> None:
+    """Verifies notebook cell clustering isolation, notebook SLOC/DLOC metrics, and indent step detection."""
     from pydoppelgangerhunt.clustering import cluster_clone_families
-    from pydoppelgangerhunt.fixer import _detect_indent_step
+    from pydoppelgangerhunt.fixer.source import _detect_indent_step
     from pydoppelgangerhunt.metrics import compute_repository_dry_stats
 
     # 1. Notebook clone pairs across different cells form distinct members and families
@@ -285,10 +279,11 @@ def test_batch_39_notebook_cell_clustering_and_metrics_isolation(tmp_path: Any) 
     assert _detect_indent_step("   ") == "    "
     assert _detect_indent_step("") == "    "
 
-def test_batch_57_empty_res_has_receiver_access_and_metrics_package_sloc(tmp_path: Path) -> None:
-    """Batch 57: Test empty_res has_receiver_access key parity and cross-platform package SLOC."""
+def test_empty_res_has_receiver_access_and_metrics_package_sloc(tmp_path: Path) -> None:
+    """Verifies empty_res has_receiver_access key parity and cross-platform package SLOC."""
     # pylint: disable=import-outside-toplevel
-    from pydoppelgangerhunt.fixer import _inspect_unit_scope, analyze_unit_variable_scope
+    from pydoppelgangerhunt.fixer import analyze_unit_variable_scope
+    from pydoppelgangerhunt.fixer.scope import _inspect_unit_scope
     from pydoppelgangerhunt.metrics import compute_repository_dry_stats
 
     # 1. Test _inspect_unit_scope on empty / whitespace units
@@ -326,3 +321,224 @@ def test_batch_57_empty_res_has_receiver_access_and_metrics_package_sloc(tmp_pat
     stats = compute_repository_dry_stats(str(tmp_path), [])
     assert "core_pkg" in stats["package_sloc"]
     assert stats["package_sloc"]["core_pkg"] == 2
+
+
+@pytest.mark.parametrize(
+    ("cell_source", "expected_sloc"),
+    [
+        pytest.param("x = 'a\x0cb'\n", 1, id="form_feed_inside_string_not_split"),
+        pytest.param("x = 'a\x0bb'\n", 1, id="vtab_inside_string_not_split"),
+        pytest.param("x = 1\ny = 2\n# comment\n", 2, id="control_physical_newlines_counted"),
+    ],
+)
+def test_compute_repository_dry_stats_notebook_uses_physical_line_splitting(
+    tmp_path: Path,
+    cell_source: str,
+    expected_sloc: int,
+) -> None:
+    """Verifies compute_repository_dry_stats splits notebook cell lines on physical newlines rather than \\x0c/\\x0b."""
+    import json
+
+    nb_file = tmp_path / "metrics_cell.ipynb"
+    nb_payload = {
+        "cells": [
+            {
+                "cell_type": "code",
+                "metadata": {},
+                "source": [cell_source],
+                "outputs": [],
+                "execution_count": None,
+            }
+        ],
+        "metadata": {},
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
+    nb_file.write_text(json.dumps(nb_payload), encoding="utf-8")
+    stats = compute_repository_dry_stats(
+        str(tmp_path), [], include_notebooks=True
+    )
+    assert stats["sloc"] == expected_sloc
+
+
+def test_parser_matcher_clustering_and_baseline_invariants(tmp_path: Path) -> None:
+    """Verifies notebook_cell 1-based bounds, Set-Jaccard/TF-IDF pruning, single-linkage floor, and baseline fixes."""
+    from pydoppelgangerhunt.baseline import (  # pylint: disable=import-outside-toplevel
+        BaselineFingerprints,
+        _parse_legacy_fingerprint_record,
+        compute_corpus_calibration,
+        filter_clones_by_baseline,
+        load_baseline,
+        record_baseline,
+    )
+    from pydoppelgangerhunt.clustering import (  # pylint: disable=import-outside-toplevel
+        cluster_clone_families,
+        unit_key,
+    )
+    from pydoppelgangerhunt.matcher import (  # pylint: disable=import-outside-toplevel
+        _find_calibration_mode_mismatch,
+        _split_exemption_endpoint,
+        compute_pair_similarity,
+        merge_adjacent_clones,
+    )
+    from pydoppelgangerhunt.parser import (  # pylint: disable=import-outside-toplevel
+        harvest_file_units,
+        harvest_notebook_units,
+    )
+
+    # 1. notebook_cell harvests with 1-based bounds and harvest_file_units accepts Path
+    nb_path = tmp_path / "script.ipynb"
+    nb_path.write_text(
+        json.dumps(
+            {
+                "cells": [
+                    {
+                        "cell_type": "code",
+                        "source": [f"val_{i} = {i} + 1\n" for i in range(10)],
+                    }
+                ],
+                "nbformat": 4,
+            }
+        ),
+        encoding="utf-8",
+    )
+    nb_units = harvest_notebook_units(str(nb_path), str(tmp_path), min_lines=8, min_tokens=5)
+    cells = [u for u in nb_units if u.get("kind") == "notebook_cell"]
+    assert len(cells) == 1
+    assert cells[0]["start"] == 1
+    assert cells[0]["end"] == 10
+    assert harvest_file_units(nb_path, tmp_path, min_lines=8, min_tokens=5)
+
+    # 2. Set-Jaccard and TF-IDF upper-bound pruning do not drop 1.0/high-sim pairs
+    sh = {("A", "B", "C"), ("B", "C", "A"), ("C", "A", "B")}
+    u_a = {"tokens": ["A", "B", "C"] * 4, "token_count": 12, "shingles": sh}
+    u_b = {"tokens": ["A", "B", "C"] * 2, "token_count": 6, "shingles": sh}
+    assert compute_pair_similarity(u_a, u_b, threshold=0.90) == 1.0
+
+    weights = {"R": 10.0, "C": 0.01}
+    v1 = {"vector": {"R": 1, "C": 20}, "token_count": 21}
+    v2 = {"vector": {"R": 1, "C": 5}, "token_count": 6}
+    assert compute_pair_similarity(v1, v2, bag_of_tokens=True, tfidf=True, idf_weights=weights, threshold=0.90) > 0.95
+
+    # 3. Calibration mode mismatch respects semantic compatibility and max_index_frequency=0.0
+    calib = compute_corpus_calibration(
+        [{"shingles": {("a", "b")}, "token_count": 5}],
+        filter_stop_shingles=False,
+        max_index_frequency=0.0,
+    )
+    assert _find_calibration_mode_mismatch(calib, filter_stop_shingles=True, max_index_frequency=None) is None
+    assert _find_calibration_mode_mismatch(calib, filter_stop_shingles=False, max_index_frequency=0.0) is None
+
+    # 4. Colon-containing unit names split on first colon after Windows drive letter
+    assert _split_exemption_endpoint("C:/repo/a.py:class:MyClass") == ("C:/repo/a.py", "class:MyClass")
+    legacy_rec = _parse_legacy_fingerprint_record("a.py:foo:If <===> b.py:bar:If")
+    assert legacy_rec["file_a"] == "a.py" and legacy_rec["name_a"] == "foo:If"
+
+    # 5. merge_adjacent_clones forwards call_sequences and updates token_count
+    mc1 = {"file": "a.py", "name": "f:s1", "start": 1, "end": 3, "tokens": ["a", "b"], "token_count": 2, "calls": ["c1", "c2"], "shingles": {"s1"}}
+    mc2 = {"file": "a.py", "name": "f:s2", "start": 4, "end": 6, "tokens": ["c", "d"], "token_count": 2, "calls": ["c3"], "shingles": {"s2"}}
+    md1 = {"file": "b.py", "name": "g:s1", "start": 1, "end": 3, "tokens": ["a", "b"], "token_count": 2, "calls": ["c1", "c2"], "shingles": {"x1"}}
+    md2 = {"file": "b.py", "name": "g:s2", "start": 4, "end": 6, "tokens": ["c", "d"], "token_count": 2, "calls": ["c3"], "shingles": {"x2"}}
+    merged = merge_adjacent_clones([(1.0, mc1, md1), (1.0, mc2, md2)], threshold=0.9, call_sequences=True)
+    assert len(merged) == 1
+    assert merged[0][0] == 1.0
+    assert merged[0][1]["token_count"] == 4
+
+    # 6. Clustering single-linkage honors min_similarity_floor and sub-line unit_key includes columns
+    fams = cluster_clone_families(
+        [(0.70, {"file": "a.py", "start": 1, "end": 5, "name": "f1"}, {"file": "b.py", "start": 1, "end": 5, "name": "f2"})],
+        linkage="single",
+        min_similarity_floor=0.90,
+    )
+    assert fams == []
+    assert unit_key({"file": "a.py", "start": 10, "end": 10, "start_col": 1, "end_col": 10, "name": "f:listcomp_L10", "kind": "comprehension"}) != unit_key(
+        {"file": "a.py", "start": 10, "end": 10, "start_col": 15, "end_col": 25, "name": "f:listcomp_L10", "kind": "comprehension"}
+    )
+
+    # 7. Baseline PathLike target serialization, finite float guard, and case-folded Pass 1 matching
+    bf_nan = BaselineFingerprints(corpus_calibration={"shingle_reduction_ratio": float("nan"), "shingle_compression_ratio": True})
+    assert bf_nan.calibration_reduction_ratio is None
+    assert bf_nan.calibration_compression_ratio is None
+
+    base_file = tmp_path / "base.json"
+    u1 = {"file": "MyPkg/Foo.py", "name": "alpha", "tokens": ["A"] * 10}
+    u2 = {"file": "MyPkg/Bar.py", "name": "beta", "tokens": ["A"] * 10}
+    record_baseline([(1.0, u1, u2)], str(base_file), target=tmp_path, threshold=0.9)
+    loaded = load_baseline(str(base_file))
+    u1_edited = {**u1, "tokens": ["A"] * 9 + ["B"]}
+    rem, suppressed = filter_clones_by_baseline([(0.95, u1_edited, u2)], loaded, target=str(tmp_path))
+    assert suppressed == 1
+    assert rem == []
+
+
+def test_complete_linkage_does_not_merge_absent_edges_at_zero_floor() -> None:
+    """Verifies complete-linkage clustering rejects pairs without an observed similarity edge."""
+    from pydoppelgangerhunt.clustering import cluster_clone_families  # pylint: disable=import-outside-toplevel
+
+    u1 = {"file": "a.py", "start": 1, "end": 5, "name": "f1"}
+    u2 = {"file": "b.py", "start": 1, "end": 5, "name": "f2"}
+    u3 = {"file": "c.py", "start": 1, "end": 5, "name": "f3"}
+    families = cluster_clone_families(
+        [(0.9, u1, u2), (0.9, u2, u3)],
+        linkage="complete",
+        min_similarity_floor=0.0,
+    )
+    assert all(fam["member_count"] <= 2 for fam in families)
+
+
+def test_clustering_nan_validation_self_pair_floor_cell_sort_and_unit_key_cols() -> None:
+    """Verifies finite parameter validation, deduped default floor, #cell_N sorting, and column keys."""
+    from pydoppelgangerhunt.clustering import (  # pylint: disable=import-outside-toplevel
+        cluster_clone_families,
+        unit_key,
+    )
+
+    u1 = {"file": "a.py", "start": 1, "end": 5, "name": "f1"}
+    u2 = {"file": "b.py", "start": 1, "end": 5, "name": "f2"}
+    u3 = {"file": "c.py", "start": 1, "end": 5, "name": "f3"}
+
+    with pytest.raises(ValueError):
+        cluster_clone_families([(0.9, u1, u2)], linkage="complete", min_similarity_floor=float("nan"))
+    with pytest.raises(ValueError):
+        cluster_clone_families([(0.9, u1, u2)], linkage="complete", linkage_tolerance=float("nan"))
+
+    # Ignored self-pair with low similarity must not pull down default floor for valid edges
+    fams_floor = cluster_clone_families(
+        [(0.1, u1, u1), (0.95, u1, u2), (0.80, u2, u3)],
+        linkage="average",
+    )
+    assert len(fams_floor) == 1
+    assert fams_floor[0]["member_count"] == 2
+
+    # Notebook #cell_N anchors are preserved in family sort tie-breaking
+    nb_a1 = {"file": "nb.ipynb#cell_1", "start": 1, "end": 5, "name": "f"}
+    nb_a2 = {"file": "nb.ipynb#cell_2", "start": 1, "end": 5, "name": "f"}
+    nb_b1 = {"file": "nb.ipynb#cell_3", "start": 1, "end": 5, "name": "f"}
+    nb_b2 = {"file": "nb.ipynb#cell_4", "start": 1, "end": 5, "name": "f"}
+    fams_nb = cluster_clone_families([(0.9, nb_b1, nb_b2), (0.9, nb_a1, nb_a2)])
+    assert fams_nb[0]["members"][0]["file"] == "nb.ipynb#cell_1"
+    assert fams_nb[1]["members"][0]["file"] == "nb.ipynb#cell_3"
+
+    # unit_key includes column bounds on any unit kind when present
+    s1 = {"file": "m.py", "start": 1, "end": 1, "start_col": 0, "end_col": 5, "kind": "statement", "name": "s"}
+    s2 = {"file": "m.py", "start": 1, "end": 1, "start_col": 7, "end_col": 12, "kind": "statement", "name": "s"}
+    assert unit_key(s1) != unit_key(s2)
+
+
+def test_metrics_canonicalizes_notebook_cell_aliases_in_dloc(tmp_path: Path) -> None:
+    """Verifies compute_repository_dry_stats deduplicates #cell1 and #cell_1 aliases in DLOC."""
+    nb = tmp_path / "work.ipynb"
+    nb.write_text(
+        json.dumps(
+            {
+                "cells": [
+                    {"cell_type": "code", "source": ["a = 1\n", "b = 2\n", "c = 3\n"]},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    u_a = {"file": "work.ipynb#cell1", "start": 1, "end": 3, "name": "c1"}
+    u_b = {"file": "work.ipynb#cell_1", "start": 1, "end": 3, "name": "c1"}
+    stats = compute_repository_dry_stats(tmp_path, [(1.0, u_a, u_b)], include_notebooks=True)
+    assert stats["dloc"] == 3
