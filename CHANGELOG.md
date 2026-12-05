@@ -55,7 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BREAKING** - **Precomputed Scope Schema & Mode Compatibility Checking (`SCOPE_SCHEMA_VERSION == 2`) & Placeholder Safety**:
   In `analyze_unit_variable_scope`, `synthesize_shared_helper_code`, and `generate_refactoring_patch`, caller-supplied `scope`, `scope1`, `scope2`, and `unit["scope"]` dictionaries missing `scope_schema_version == 2` or mismatching active closure flags emit a once-per-run `WARNING`, discard manual overrides, and recompute from backing module source (or fail closed with `"unavailable_source_for_closure_mode"` when source is unavailable). Snippet-only subroutine/expression units without backing module context fail closed unless `allow_snippet_only=True` is set, tree-only units lacking inline/file source emit `"unavailable_source_placeholder"`, and placeholder `u1` units are unconditionally rejected (while placeholder `u2` units are rejected for subroutines, `replace_clones=True`, explicit `source_text2`, inline `u2` source buffers, readable `u2` disk files, or invalid notebook anchors/buffers, and permitted only in whole-unit preview mode for genuinely missing `u2` files where `u1`'s verified AST supplies the helper).
 - **CLI Diagnostic Stream Routing, Exit Codes, & Report-Boundary Error Isolation**:
-  Consolidated heuristic and wildcard context-manager summaries log exclusively to `stderr` / logging (`WARNING` by default, or `INFO` when `warn=False` is passed explicitly) rather than `stdout` or `--output` files (recording only accepted/committed pairs across `--suggest`, `--html`, and `--patch` so rejected or skipped pairs do not emit summary warnings), while `--suggest`, `--html`, and `--patch` synthesized outputs record inline `# Note:` comments for both heuristic and wildcard context-manager acceptances. At the CLI (`--suggest`, `--diff`) and `generate_html_report` boundaries, unexpected per-pair exceptions (other than `MemoryError`) log a warning with traceback, increment the diagnostic error counter (emitting a summary warning to `stderr`), and emit an inline diagnostic fallback without aborting the batch. In `generate_refactoring_patch` (`--patch`), upfront `validate_unit_schema` checks fail fast on malformed caller unit schemas, internal/environment errors (`AttributeError`, `NameError`, `RecursionError`, `ImportError`, `MemoryError`) propagate loudly, expected per-pair collision/delegation/syntax rejections (`UnitCollisionError`, delegation-call build errors, `SyntaxError`) roll back and skip at `DEBUG`, and other unexpected per-pair exceptions (including internal `TypeError` and `ValueError`) roll back the failing pair, log a warning with traceback, and invoke `on_diagnostic_error`. Direct calls to `synthesize_refactoring_suggestion` propagate `ValueError`, `TypeError`, and `MemoryError` (with genuine heap-OOM `MemoryError` propagating consistently across AST parsing, scope inspection, synthesis, and patch layers while CPython parser nesting-limit overflows fail closed). CLI exit codes distinguish clean runs (`0`), clean clone findings (`1`), `argparse`/configuration usage errors (`2`), internal diagnostic errors without clones (`3`), and clone findings with internal diagnostic errors (`4`).
+  Consolidated heuristic and wildcard context-manager summaries log exclusively to `stderr` / logging (`WARNING` by default, or `INFO` when `warn=False` is passed explicitly) rather than `stdout` or `--output` files (recording only accepted/committed pairs across `--suggest`, `--html`, and `--patch` so rejected or skipped pairs do not emit summary warnings), while `--suggest`, `--html`, and `--patch` synthesized outputs record inline `# Note:` comments for both heuristic and wildcard context-manager acceptances. At the CLI (`--suggest`, `--diff`) and `generate_html_report` boundaries, unexpected per-pair exceptions (other than `MemoryError`) log a warning with traceback, increment the diagnostic error counter (emitting a summary warning to `stderr`), and emit an inline diagnostic fallback without aborting the batch. In `generate_refactoring_patch` (`--patch`), upfront `validate_unit_schema` checks fail fast on malformed caller unit schemas, internal/environment errors (`AttributeError`, `NameError`, `RecursionError`, `ImportError`, `MemoryError`) propagate loudly, expected per-pair collision/delegation/syntax rejections (`UnitCollisionError`, delegation-call build errors, `SyntaxError`) roll back and skip at `DEBUG`, and other unexpected per-pair exceptions (including internal `TypeError` and `ValueError`) roll back the failing pair, log a warning with traceback, and invoke `on_diagnostic_error`. Direct calls to `synthesize_refactoring_suggestion` propagate `ValueError`, `TypeError`, and `MemoryError` (with genuine heap-OOM `MemoryError` propagating consistently across AST parsing, scope inspection, synthesis, and patch layers while CPython parser nesting-limit overflows fail closed). CLI exit codes distinguish clean runs (`0`), clean clone findings / `--strict-type4` violations / missing `--prune-baseline` file errors (`1`), `argparse`/configuration usage errors (`2`), internal diagnostic errors without clones (`3`), and clone findings with internal diagnostic errors (`4`).
 - **Run-Scoped AST Memoization & Mutation Safety (`AnalysisSession`)**:
   Replaced process-global AST-identity caches with run-scoped `AnalysisSession` instances entered automatically by top-level entrypoints (`cli.main`, `generate_refactoring_patch`, `generate_html_report`, `synthesize_refactoring_suggestion`, `synthesize_shared_helper_code`, `inspect_single_unit_scope`, `analyze_unit_variable_scope`, and `collect_downstream_read_names`). Caller-supplied `ast.AST` objects passed via `tree=` / `tree1=` / `tree2=` are never stored in process-global caches, so in-place AST mutations between calls are observed immediately without manual eviction and never poison the immutable SHA-256 source-hash caches.
 - **BREAKING** - **`--suggest` & `--html` Helper Synthesis Delegation & Unified Pair Evaluation**:
@@ -121,8 +121,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   synthesis and patch generation.
 - **Receiver Metadata Path Restriction**: Receiver metadata disk inspection is confined
   strictly to `.py` files inside the repository root or current working directory.
-- **Line-Splitting Public API**: Exposed `split_source_lines` and `count_physical_newlines`
-  as the public line-splitting helpers in `source_lines`.
+- **Line-Splitting & Source-Decoding Public API**: Exposed `split_source_lines`,
+  `count_physical_newlines`, and `read_python_source_text` (single-open UTF-8 BOM and PEP 263
+  coding-cookie decoding with optional `strict=True` fail-closed mode) in `source_lines`.
+- **CLI Baseline Guardrails, Config Resolution, & `compute_repository_dry_stats(audit_tests=...)`**:
+  - Rejected `--diff-only` combined with `--record-baseline` or `--prune-baseline` via CLI usage error (exit code `2`) to prevent differential scans from truncating or wiping grandfathered baseline records, and prevented `--top` from truncating clones saved by `--record-baseline`.
+  - Resolved and validated `format`, `sort_by`, and `linkage` from `pyproject.toml` / `.pydoppelgangerhunt.toml` consistently with CLI flags (exiting `2` on invalid values, and accepting `"centroid"` as a `"medoid"` alias on both `--linkage` and config), while aligning differential calibration mismatch warnings with the active calibration matcher.
+  - Added `audit_tests: bool = False` to `compute_repository_dry_stats()` and forwarded `audit_tests` and `include_notebooks` from CLI runs.
+  - Preserved out-of-scope baseline records during subdirectory `prune_baseline()` runs (while relativizing absolute in-scope endpoints so dead in-scope records are pruned) and recomputed record fingerprints from explicit `file_a`/`file_b` endpoints across Passes 1–4 for Windows↔POSIX baseline portability.
 
 ### Removed
 - **Legacy Scope Dispatcher (`dispatch_analyze_unit_variable_scope`) & Internal Package Re-Exports**: Removed legacy `dispatch_analyze_unit_variable_scope` dispatcher and removed private helper re-exports from `pydoppelgangerhunt.fixer` and top-level package exports (keeping all public API exports including `is_subroutine_unit`).
@@ -278,13 +284,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **PEP 695 Generic Function & Class `type_params` Handling**: Preserved top-level generic function
   `type_params` onto synthesized helper headers during helper synthesis (pruning unreferenced non-common
   type parameters), evaluated decorators and parameter defaults outside `type_params` scope,
-  prevented recursive `TypeAlias` names from leaking into outer loads, and failed closed with
+  prevented recursive `TypeAlias` names from leaking into outer loads, permitted `global T` inside
+  `def f[T]` while rejecting `nonlocal T` targeting type parameters across direct and nested scopes
+  unless shadowed by a real parameter or local binding, scanned `type_params` bounds/defaults and
+  runtime annotations for class-private mangled names, and failed closed with
   `type_param_closure_capture` when hoisting local or class-scoped type parameter bounds to module
   scope.
-- **Multiline String & PEP 701 F-String Continuation Preservation**: Preserved continuation lines
-  inside multiline string and f-string literals (including multi-line `{...}` interpolations and
-  lone-`\r` buffers) without zeroing block margins or injecting indentation
-  prefixes during helper synthesis.
+- **Multiline String, PEP 701 F-String, & PEP 750 T-String Continuation Preservation**: Preserved
+  continuation lines inside multiline string, f-string, and Python 3.14 t-string literals (including
+  multi-line `{...}` interpolations and lone-`\r` buffers) without zeroing block margins or injecting
+  indentation prefixes during helper synthesis, and guarded inline pragma attachment against
+  line-continuation backslashes and multiline string openings while preserving pragmas on
+  comment-ending backslashes.
+- **UTF-8 BOM & PEP 263 Decoding Parity, Receiver/Import/Ordering Safety, & Provenance Fixes**:
+  Decoded UTF-8 BOM and PEP 263 Python files consistently across harvesting, source extraction, DRY
+  metrics, dependency-graph analysis, and unified-diff patching (preserving leading UTF-8 BOM bytes
+  on patched line 1 without lossy replacement), decoded `.ipynb` and `baseline.json` files with
+  `utf-8-sig`, forwarded `repo_root` in rejected refactoring suggestions, rejected empty-normalized
+  paths in `CanonicalPathResolver.equivalent()`, backfilled blank `receiver_kind=""` while honoring
+  explicit `None` opt-out, preserved non-attribute custom receiver loads, ordered module helpers
+  after pre-clone top-level attribute/subscript and decorator/default setup without pushing helpers
+  past clones on unshadowed builtins, treated quoted forward-reference typing names separately from
+  unquoted runtime annotations, honored explicit `non_suppressing_ctx_managers` for suspicious-stem
+  `from`-imports after suppressor/exit-patch/rebind checks, downgraded rebound stdlib factories
+  during provenance binding, preserved loop fixpoint provenance for loop-enclosed deferred
+  callables, and inspected `ast.YieldFrom` in `@contextmanager` classification.
 
 ## [1.0.0] - 2026-09-20
 ### Added

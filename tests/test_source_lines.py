@@ -3647,5 +3647,8 @@ def test_utf8_bom_and_pep263_encoding_parity_across_readers(tmp_path: Path) -> N
 
     undef_enc = tmp_path / "undef_enc.py"
     undef_enc.write_bytes(b"# -*- coding: undefined -*-\nx = 1\n")
+    assert "read_python_source_text" in pdh.source_lines.__all__
     assert "x = 1" in pdh.source_lines.read_python_source_text(undef_enc)
+    with pytest.raises((SyntaxError, LookupError, UnicodeError, ValueError)):
+        pdh.source_lines.read_python_source_text(undef_enc, strict=True)
     assert pdh.compute_repository_dry_stats(undef_enc, [])["sloc"] == 1

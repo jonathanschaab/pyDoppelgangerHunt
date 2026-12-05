@@ -3236,8 +3236,8 @@ def test_generate_refactoring_patch_expression_unit_avoids_redundant_disk_reads(
         replace_clones=True,
     )
     assert "def _shared_" in patch_out
-    assert read_text_count == 1
-    assert open_count == 0
+    assert open_count == 1
+    assert read_text_count == 0
     assert col_bounds_used_preloaded == [True, True]
 
 
@@ -3758,12 +3758,39 @@ def test_module_helper_insertion_follows_top_level_attribute_and_subscript_setup
     )
     assert 0 <= diff_sub.find(" CFG['default'] = 42") < diff_sub.find("+def _shared_")
 
-    # Negative controls: builtin annotations and downstream calls never push module helpers past clones/callers
+    # Pre-clone top-level decorator and parameter-default setup on FunctionDef stay ahead of helper
     from pydoppelgangerhunt.fixer._patch_delegation import (
         _find_safe_module_helper_insertion_index,
     )
 
+    dec_lines = [
+        "CFG = {}\n",
+        "def register(cfg):\n",
+        "    cfg['default'] = 42\n",
+        "    return lambda fn: fn\n",
+        "@register(CFG)\n",
+        "def setup():\n",
+        "    pass\n",
+        "def f(x=CFG['default']):\n",
+        "    return x + 1\n",
+        "def g(x=CFG['default']):\n",
+        "    return x + 1\n",
+    ]
+    cfg_helper = ["def _shared_f_g(x=CFG['default']):\n    return x + 1\n"]
+    assert _find_safe_module_helper_insertion_index(dec_lines, cfg_helper, max_line=8) == 7
+
+    default_setup_lines = [
+        "CFG = {}\n",
+        "def seed(v=CFG.setdefault('default', 42)):\n",
+        "    return v\n",
+        "def f(x=CFG['default']):\n",
+        "    return x + 1\n",
+    ]
+    assert _find_safe_module_helper_insertion_index(default_setup_lines, cfg_helper, max_line=4) == 3
+
+    # Negative controls: unshadowed builtins and downstream non-builtin uses never push helpers past clones/callers
     builtin_lines = [
+        'PRE = int("1")\n',
         "def f(x: int) -> int:\n",
         "    y = x + 1\n",
         "    return y * 2\n",
@@ -3773,14 +3800,25 @@ def test_module_helper_insertion_follows_top_level_attribute_and_subscript_setup
         'RESULT = f(int("5"))\n',
     ]
     helper_code = ["def _shared_f_g(x: int) -> int:\n    y = x + 1\n    return y * 2\n"]
-    assert _find_safe_module_helper_insertion_index(builtin_lines, helper_code, max_line=1) == 0
+    assert _find_safe_module_helper_insertion_index(builtin_lines, helper_code, max_line=2) == 0
+    assert _find_safe_module_helper_insertion_index(builtin_lines, helper_code, max_line=None) == 0
+
+    custom_helper = ["def _shared_f_g(x: CustomT) -> CustomT:\n    return x\n"]
+    downstream_custom_lines = [
+        "def f(x: CustomT) -> CustomT:\n",
+        "    return x\n",
+        "def g(x: CustomT) -> CustomT:\n",
+        "    return x\n",
+        "RESULT = f(CustomT())\n",
+    ]
+    assert _find_safe_module_helper_insertion_index(downstream_custom_lines, custom_helper, max_line=1) == 0
 
     cls_lines = [
         "class A:\n",
-        "    def f(self, x: int) -> int:\n",
-        "        return x + 1\n",
-        "    def g(self, x: int) -> int:\n",
-        "        return x + 1\n",
-        "    VAL = f(None, 1)\n",
+        "    def f(self, x: CustomT) -> CustomT:\n",
+        "        return x\n",
+        "    def g(self, x: CustomT) -> CustomT:\n",
+        "        return x\n",
+        "    VAL = f(None, CustomT())\n",
     ]
-    assert _find_safe_module_helper_insertion_index(cls_lines, helper_code, max_line=2) == 0
+    assert _find_safe_module_helper_insertion_index(cls_lines, custom_helper, max_line=2) == 0

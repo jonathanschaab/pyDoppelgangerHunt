@@ -74,6 +74,7 @@ __all__ = [
     "normalize_unit_coordinates",
     "parse_unit_coord",
     "read_notebook_cell_lines_cached",
+    "read_python_source_text",
     "resolve_safe_unit_file_path",
     "resolve_unit_line_bounds",
     "safe_parse_ast",
@@ -817,24 +818,43 @@ def _extract_notebook_cell_lines(nb_data: Any, cell_idx: int) -> Optional[List[s
     return list(cell_lines) if cell_lines is not None else None
 
 
-def read_python_source_text(path: Union[str, os.PathLike[str]]) -> str:
+class _DecodedPythonSource(NamedTuple):
+    """Decoded Python source text and whether the raw file began with a UTF-8 BOM."""
+
+    text: str
+    has_utf8_bom: bool
+
+
+def _read_python_source_text_with_bom(
+    path: Union[str, os.PathLike[str]], *, strict: bool = False
+) -> _DecodedPythonSource:
     """Reads a Python source file honoring UTF-8 BOM and PEP 263 coding cookies."""
     with open(path, "rb") as fh:
         raw_bytes = fh.read()
+    has_utf8_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
     try:
         encoding, _ = tokenize.detect_encoding(io.BytesIO(raw_bytes).readline)
         with io.TextIOWrapper(
             io.BytesIO(raw_bytes), encoding=encoding, newline=None
         ) as text_fh:
-            return text_fh.read()
+            return _DecodedPythonSource(text_fh.read(), has_utf8_bom)
     except (SyntaxError, LookupError, UnicodeError, ValueError):
+        if strict:
+            raise
         with io.TextIOWrapper(
             io.BytesIO(raw_bytes),
             encoding="utf-8-sig",
             errors="replace",
             newline=None,
         ) as text_fh:
-            return text_fh.read()
+            return _DecodedPythonSource(text_fh.read(), has_utf8_bom)
+
+
+def read_python_source_text(
+    path: Union[str, os.PathLike[str]], *, strict: bool = False
+) -> str:
+    """Reads a Python source file honoring UTF-8 BOM and PEP 263 coding cookies."""
+    return _read_python_source_text_with_bom(path, strict=strict).text
 
 
 def read_notebook_cell_lines_cached(

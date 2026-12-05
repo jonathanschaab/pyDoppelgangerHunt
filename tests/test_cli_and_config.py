@@ -4198,6 +4198,7 @@ def test_cli_baseline_guardrails_config_format_sort_audit_tests_and_diff_calibra
         == "single"
     )
     assert (getattr(mock_ns, "format"), getattr(mock_ns, "sort_by")) == ("json", "priority")
+    assert cli.build_arg_parser().parse_args([str(cfg_repo), "--linkage", "centroid"]).linkage == "centroid"
 
     # 4. compute_repository_dry_stats honors audit_tests=True (negative control: False omits tests/)
     tests_repo = tmp_path / "tests_only"

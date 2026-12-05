@@ -27,7 +27,11 @@ def compute_repository_dry_stats(
     include_notebooks: bool = False,
     audit_tests: bool = False,
 ) -> Dict[str, Any]:
-    """Calculates repository-wide DRY metrics: SLOC, DLOC, Duplication %, and DRY Grade."""
+    """Calculates repository-wide DRY metrics: SLOC, DLOC, Duplication %, and DRY Grade.
+
+    Honors ``excludes``, ``include_notebooks``, and ``audit_tests`` when counting SLOC so
+    metrics match the active scan scope.
+    """
     total_sloc = 0
     package_sloc: Dict[str, int] = {}
     target_raw = Path(coerce_unit_file_str(target_dir))

@@ -5,12 +5,12 @@
 
 [gates.1]
 id = "type-safety"
-name = "Static Type Safety (Mypy) & Python 3.9 Syntax Floor"
+name = "Static Type Safety (Mypy) & Python 3.9 Compatibility Floor"
 commands = [
     "python -m mypy pydoppelgangerhunt tests scripts",
     "python scripts/check_py39_compat.py",
 ]
-description = "Verify static type correctness across package, tests, and scripts and enforce Python 3.9 syntax compatibility."
+description = "Verify static type correctness across package, tests, and scripts and enforce Python 3.9 syntax and runtime-API compatibility."
 
 [gates.2]
 id = "linting"

@@ -1200,12 +1200,14 @@ class _FilePatchPlan:
         rel_path: str,
         orig_text: str,
         is_new_file: bool = False,
+        has_utf8_bom: bool = False,
     ) -> None:
         self.path = file_path
         self.rel_path = rel_path
         self.orig_text = orig_text
         self.orig_lines = [] if is_new_file else split_source_lines(orig_text)
         self.is_new_file = is_new_file
+        self.has_utf8_bom = has_utf8_bom
         if is_new_file:
             self.line_char_offsets: Sequence[int] = [0]
             self.line_byte_offsets: Sequence[int] = [0]
@@ -1664,13 +1666,23 @@ def _collect_stmt_eager_ref_matches(
     direct = _collect_scope_direct_bindings([stmt])
     bound_matches = set(direct.locals) & eager_refs
     expr_matches: Set[str] = set()
-    if expr_eligible_refs and not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        try:
-            visitor = _OuterExprVisitor()
+    if not expr_eligible_refs:
+        return bound_matches, expr_matches
+    try:
+        visitor = _OuterExprVisitor()
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in stmt.decorator_list:
+                visitor.visit(dec)
+            for default_expr in stmt.args.defaults:
+                visitor.visit(default_expr)
+            for kw_default in stmt.args.kw_defaults:
+                if kw_default is not None:
+                    visitor.visit(kw_default)
+        else:
             visitor.visit(stmt)
-            expr_matches = (visitor.names & expr_eligible_refs) - bound_matches
-        except RecursionError:
-            pass
+        expr_matches = (visitor.names & expr_eligible_refs) - bound_matches
+    except RecursionError:
+        pass
     return bound_matches, expr_matches
 
 
@@ -2014,9 +2026,16 @@ def _render_file_patch_plan(
         deduped_comments = list(dict.fromkeys(plan.comments))
         return "".join(deduped_comments) + git_header + diff_str
 
+    orig_diff_lines = list(plan.orig_lines)
+    mod_diff_lines = list(modified_lines)
+    if plan.has_utf8_bom:
+        if orig_diff_lines:
+            orig_diff_lines[0] = "\ufeff" + orig_diff_lines[0]
+        if mod_diff_lines:
+            mod_diff_lines[0] = "\ufeff" + mod_diff_lines[0]
     diff = difflib.unified_diff(
-        plan.orig_lines,
-        modified_lines,
+        orig_diff_lines,
+        mod_diff_lines,
         fromfile=f"a/{plan.rel_path}",
         tofile=f"b/{plan.rel_path}",
         n=3,

@@ -319,7 +319,7 @@ def cluster_clone_families(
 
     else:
         raise ValueError(
-            f"Unsupported linkage strategy '{linkage}'. Expected 'single', 'complete', 'quasi_complete', 'average', or 'medoid'."
+            f"Unsupported linkage strategy '{linkage}'. Expected 'single', 'complete', 'quasi_complete', 'average', 'medoid', or 'centroid'."
         )
 
     clusters = [m for m in raw_clusters if len(m) >= 2]

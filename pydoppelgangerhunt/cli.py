@@ -147,9 +147,9 @@ def build_arg_parser() -> argparse.ArgumentParser:  # pydoppelgangerhunt: ignore
     parser.add_argument(
         "--linkage",
         type=str,
-        choices=["single", "complete", "quasi_complete", "average", "medoid"],
+        choices=["single", "complete", "quasi_complete", "average", "medoid", "centroid"],
         default=None,
-        help="Clustering linkage strategy for clone families ('single', 'complete', 'quasi_complete', 'average', 'medoid'; default: 'single')",
+        help="Clustering linkage strategy for clone families ('single', 'complete', 'quasi_complete', 'average', 'medoid', or 'centroid' alias; default: 'single')",
     )
     parser.add_argument(
         "--min-cluster-similarity",
@@ -1696,7 +1696,7 @@ def _resolve_cli_choice_options(
             "linkage strategy",
             "single",
             ("single", "complete", "quasi_complete", "average", "medoid", "centroid"),
-            "'single', 'complete', 'quasi_complete', 'average', or 'medoid'",
+            "'single', 'complete', 'quasi_complete', 'average', 'medoid', or 'centroid'",
         ),
     )
     resolved: Dict[str, str] = {}

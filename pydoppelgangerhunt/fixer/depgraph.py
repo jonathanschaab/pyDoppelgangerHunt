@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Uni
 
 from pydoppelgangerhunt._ast_compat import safe_parse_ast
 from pydoppelgangerhunt.fixer._df_cfg import _lower_compound_clauses
+from pydoppelgangerhunt.source_lines import read_python_source_text
 
 EXCLUDED_GRAPH_DIRS: Set[str] = {
     ".git",
@@ -1108,8 +1109,8 @@ class ModuleDependencyGraph:
         # Second pass: parse imports and wire edges
         for p_file, mod_name, alias_name in file_to_names:
             try:
-                content = p_file.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
+                content = read_python_source_text(p_file, strict=True)
+            except (OSError, SyntaxError, LookupError, UnicodeError, ValueError):
                 continue
             raw_imports = _parse_source_imports(
                 content, mod_name, is_package=(p_file.name == "__init__.py")

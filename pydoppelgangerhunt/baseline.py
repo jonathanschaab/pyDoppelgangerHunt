@@ -1745,8 +1745,12 @@ def prune_baseline(
 ) -> PruneResult:
     """Prunes dead or refactored clone fingerprints from an existing baseline file.
 
+    On subdirectory scans (when ``target`` lies beneath ``repo_root``), records with any
+    endpoint outside the active scan offset are preserved rather than pruned, while
+    absolute in-scope endpoints are relativized before checking scope membership.
+
     Returns:
-        A PruneResult tuple of (pruned_count, retained_count).
+        A PruneResult tuple of (pruned_count, retained_count) with ``skipped_dirty_count``.
     """
     path = Path(baseline_path)
     if not path.exists():

@@ -141,6 +141,8 @@ from pydoppelgangerhunt.fixer.synthesis import (
     synthesize_shared_helper_code,
 )
 from pydoppelgangerhunt.source_lines import (
+    _read_python_source_text_with_bom,
+    read_python_source_text,
     resolve_unit_line_bounds,
     unit_file_str,
 )
@@ -641,12 +643,21 @@ class _PatchBatchState:
         return g
 
     def get_plan(
-        self, file_p: Path, rel_f: str, text: str, is_new_file: bool = False
+        self,
+        file_p: Path,
+        rel_f: str,
+        text: str,
+        is_new_file: bool = False,
+        has_utf8_bom: bool = False,
     ) -> _FilePatchPlan:
         """Returns the existing _FilePatchPlan for file_p or creates and registers a new one."""
         if file_p not in self.file_plans:
             self.file_plans[file_p] = _FilePatchPlan(
-                file_p, rel_f, text, is_new_file=is_new_file
+                file_p,
+                rel_f,
+                text,
+                is_new_file=is_new_file,
+                has_utf8_bom=has_utf8_bom,
             )
         return self.file_plans[file_p]
 
@@ -746,11 +757,14 @@ def _load_and_validate_pair_files(
     f1_plan = batch.file_plans.get(f1_path)
     if f1_plan is None:
         try:
-            orig_text = f1_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+            decoded_f1 = _read_python_source_text_with_bom(f1_path, strict=True)
+        except (OSError, SyntaxError, LookupError, UnicodeError, ValueError):
             batch.skip_reasons["unreadable file"] += 1
             return None
-        f1_plan = batch.get_plan(f1_path, rel_f1, orig_text)
+        orig_text = decoded_f1.text
+        f1_plan = batch.get_plan(
+            f1_path, rel_f1, orig_text, has_utf8_bom=decoded_f1.has_utf8_bom
+        )
     else:
         orig_text = f1_plan.orig_text
     orig_lines = f1_plan.orig_lines
@@ -787,9 +801,14 @@ def _load_and_validate_pair_files(
             f2_plan = batch.file_plans.get(f2_path)
             if f2_plan is None:
                 try:
-                    loaded_text = f2_path.read_text(encoding="utf-8")
-                    f2_plan = batch.get_plan(f2_path, rel_f2, loaded_text)
-                except (OSError, UnicodeDecodeError):
+                    decoded_f2 = _read_python_source_text_with_bom(f2_path, strict=True)
+                    f2_plan = batch.get_plan(
+                        f2_path,
+                        rel_f2,
+                        decoded_f2.text,
+                        has_utf8_bom=decoded_f2.has_utf8_bom,
+                    )
+                except (OSError, SyntaxError, LookupError, UnicodeError, ValueError):
                     f2_plan = None
             if f2_plan is None and batch.replace_clones:
                 batch.skip_reasons["unreadable file"] += 1
@@ -1466,8 +1485,15 @@ def _prepare_pair_helper_and_target(
                 ):
                     try:
                         shared_p.resolve().relative_to(batch.patch_root.resolve())
-                        target_host_text = shared_p.read_text(encoding="utf-8")
-                    except (OSError, UnicodeDecodeError, ValueError, RuntimeError):
+                        target_host_text = read_python_source_text(shared_p, strict=True)
+                    except (
+                        OSError,
+                        SyntaxError,
+                        LookupError,
+                        UnicodeError,
+                        ValueError,
+                        RuntimeError,
+                    ):
                         pass
             except (OSError, RuntimeError, ValueError):
                 pass
@@ -1767,11 +1793,22 @@ def _resolve_shared_host_plan_and_callers(
         if is_existing_file:
             try:
                 shared_p.resolve().relative_to(batch.patch_root.resolve())
-                shared_text = shared_p.read_text(encoding="utf-8")
+                decoded_shared = _read_python_source_text_with_bom(shared_p, strict=True)
                 shared_plan = batch.get_plan(
-                    shared_p, rel_shared, shared_text, is_new_file=False
+                    shared_p,
+                    rel_shared,
+                    decoded_shared.text,
+                    is_new_file=False,
+                    has_utf8_bom=decoded_shared.has_utf8_bom,
                 )
-            except (OSError, UnicodeDecodeError, ValueError, RuntimeError):
+            except (
+                OSError,
+                SyntaxError,
+                LookupError,
+                UnicodeError,
+                ValueError,
+                RuntimeError,
+            ):
                 _record_skip_comment(
                     loaded.f1_plan,
                     f2_plan,

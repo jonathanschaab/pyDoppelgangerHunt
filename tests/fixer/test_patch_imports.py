@@ -639,14 +639,19 @@ def test_unreadable_existing_shared_module_skips_gracefully(
     shared_file = pkg / "_common.py"
     shared_file.write_text("# existing unreadable\n", encoding="utf-8")
 
-    orig_read_text = Path.read_text
+    import builtins  # pylint: disable=import-outside-toplevel
 
-    def mock_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
-        if self.resolve() == shared_file.resolve():
-            raise OSError("Permission denied: unreadable")
-        return orig_read_text(self, *args, **kwargs)
+    orig_open = builtins.open
 
-    monkeypatch.setattr(Path, "read_text", mock_read_text)
+    def mock_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            if Path(file).resolve() == shared_file.resolve():
+                raise OSError("Permission denied: unreadable")
+        except (TypeError, ValueError):
+            pass
+        return orig_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", mock_open)
 
     u1 = {"name": "run_a", "file": "unread_pkg/f1.py", "start": 1, "end": 2, "kind": "function"}
     u2 = {"name": "run_b", "file": "unread_pkg/f2.py", "start": 1, "end": 2, "kind": "function"}

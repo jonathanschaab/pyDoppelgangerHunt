@@ -13,8 +13,9 @@ Disk Fallback Scope:
     dataflow helpers extract only the targeted Python code-cell text for anchored
     notebook units (``<notebook>.ipynb#cell_N``) while failing closed on unanchored
     ``.ipynb`` disk files, malformed anchors, or non-code/corrupt cells so raw nbformat
-    JSON is never parsed as Python (``extract_unit_source_lines_with_state`` retains raw
-    unanchored ``.ipynb`` reads solely for diff/reporting). Unified-diff patch generation
+    JSON is never parsed as Python (``extract_unit_source_lines_with_state`` likewise
+    fails closed to ``([], SourceLinesOrigin.PLACEHOLDER)`` on unanchored or malformed
+    ``.ipynb`` disk files). Unified-diff patch generation
     in ``patch.py`` independently restricts writable file targets to ``.py`` files so
     refactoring patches never modify ``.ipynb`` JSON structures directly.
 """

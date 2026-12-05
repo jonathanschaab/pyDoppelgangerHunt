@@ -4457,14 +4457,19 @@ def test_generate_refactoring_patch_unreadable_second_file_skips_pair(
     u1 = {"name": "f", "file": "f1.py", "start": 1, "end": 2, "kind": "function"}
     u2 = {"name": "g", "file": "f2.py", "start": 1, "end": 2, "kind": "function"}
 
-    orig_read_text = Path.read_text
+    import builtins  # pylint: disable=import-outside-toplevel
 
-    def mock_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
-        if self.name == "f2.py":
-            raise OSError("Simulated disk read failure")
-        return orig_read_text(self, *args, **kwargs)
+    orig_open = builtins.open
 
-    with mock.patch.object(Path, "read_text", autospec=True, side_effect=mock_read_text):
+    def mock_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            if Path(file).name == "f2.py":
+                raise OSError("Simulated disk read failure")
+        except (TypeError, ValueError):
+            pass
+        return orig_open(file, *args, **kwargs)
+
+    with mock.patch("builtins.open", side_effect=mock_open):
         patch = generate_refactoring_patch(
             [(1.0, u1, u2)],
             repo_root=str(tmp_path),
@@ -5146,3 +5151,67 @@ def test_patch_syntax_verification_rollback_and_pragma_token_error_fail_closed(
         )
         is True
     )
+
+
+def test_patch_and_depgraph_support_utf8_bom_and_pep263_python_sources(tmp_path: Path) -> None:
+    """Verifies patch generation and dependency-graph cycle detection honor UTF-8 BOM and PEP 263 cookies."""
+    # pylint: disable=import-outside-toplevel
+    import pydoppelgangerhunt as pdh
+    from pydoppelgangerhunt.fixer.depgraph import build_module_graph
+
+    # 1. Dependency graph discovers imports through UTF-8 BOM and PEP 263 latin-1 modules
+    dg_root = tmp_path / "dg_enc"
+    (dg_root / "pkg").mkdir(parents=True)
+    (dg_root / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (dg_root / "pkg" / "a.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (dg_root / "pkg" / "b.py").write_text("import pkg.mid\n", encoding="utf-8")
+    (dg_root / "pkg" / "mid.py").write_bytes(b"\xef\xbb\xbfimport pkg.a\n")
+    (dg_root / "pkg" / "lat.py").write_bytes(
+        '# -*- coding: latin-1 -*-\nimport pkg.a\nLABEL = "caf\xe9"\n'.encode("latin-1")
+    )
+    graph = build_module_graph(dg_root)
+    assert "pkg.a" in graph.adjacency.get("pkg.mid", set())
+    assert "pkg.a" in graph.adjacency.get("pkg.lat", set())
+    assert graph.check_cycle_if_added("pkg.a", "pkg.b") is not None
+    assert graph.check_cycle_if_added("pkg.b", "pkg.a") is None
+
+    # 2. Patch generation handles UTF-8 BOM (preserving leading BOM in unified diff) and PEP 263 latin-1
+    enc_root = tmp_path / "patch_enc"
+    enc_root.mkdir()
+    bom_py = enc_root / "bom_mod.py"
+    bom_py.write_bytes(
+        b"\xef\xbb\xbfdef foo(x):\n    a = x + 1\n    b = a * 2\n    return b\n\n"
+        b"def bar(x):\n    a = x + 1\n    b = a * 2\n    return b\n"
+    )
+    bom_clones = pdh.scan_target(bom_py, min_lines=4, min_tokens=10)
+    assert len(bom_clones) == 1
+    bom_patch = generate_refactoring_patch(bom_clones, repo_root=str(enc_root), replace_clones=True)
+    assert "def _shared_foo_bar" in bom_patch
+    assert "-\ufeffdef foo(x):" in bom_patch
+    assert "+\ufeff" in bom_patch
+
+    lat_py = enc_root / "lat_mod.py"
+    lat_py.write_bytes(
+        '# -*- coding: latin-1 -*-\n'
+        'def foo(x):\n    s = "caf\xe9"\n    a = x + 1\n    return s, a\n\n'
+        'def bar(x):\n    s = "caf\xe9"\n    a = x + 1\n    return s, a\n'.encode("latin-1")
+    )
+    lat_clones = pdh.scan_target(lat_py, min_lines=4, min_tokens=10)
+    assert len(lat_clones) == 1
+    lat_patch = generate_refactoring_patch(lat_clones, repo_root=str(enc_root), replace_clones=True)
+    assert "def _shared_foo_bar" in lat_patch
+    assert "caf\xe9" in lat_patch and "\ufffd" not in lat_patch
+
+    # Negative control: genuinely undecodable binary file fails closed without emitting replacement chars
+    bad_py = enc_root / "corrupt.py"
+    bad_py.write_bytes(b"\xff\xfe\x80\x81def foo(x):\n    return x\n")
+    bad_patch = generate_refactoring_patch(
+        [(
+            1.0,
+            {"file": "corrupt.py", "name": "foo", "kind": "function", "start": 1, "end": 2},
+            {"file": "corrupt.py", "name": "bar", "kind": "function", "start": 1, "end": 2},
+        )],
+        repo_root=str(enc_root),
+        replace_clones=True,
+    )
+    assert bad_patch == ""

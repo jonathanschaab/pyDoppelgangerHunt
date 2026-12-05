@@ -137,7 +137,7 @@ exemptions = [
 ]
 ```
 
-Leaving `closure_strictness` unset (commented out) allows `--patch` (`generate_refactoring_patch`, for both `--replace-clones` / `replace_clones=True` and preview patches with `replace_clones=False`) to default automatically to `"pedantic"` while keeping reporting (`--suggest`, `--html`) on `"strict"`. Setting a canonical `closure_strictness` opts `--patch` / `generate_refactoring_patch` out of that automatic `"pedantic"` default. Unrecognized `closure_strictness` values in `pyproject.toml` raise `ValueError` (exiting with CLI status `2`).
+Leaving `closure_strictness` unset (commented out) allows `--patch` (`generate_refactoring_patch`, for both `--replace-clones` / `replace_clones=True` and preview patches with `replace_clones=False`) to default automatically to `"pedantic"` while keeping reporting (`--suggest`, `--html`) on `"strict"`. Setting a canonical `closure_strictness` opts `--patch` / `generate_refactoring_patch` out of that automatic `"pedantic"` default. `pyproject.toml` also supports `format` (`"text"`, `"json"`, `"sarif"`), `sort_by` (`"similarity"`, `"priority"`, `"sloc"`), and `linkage` (`"single"`, `"complete"`, `"quasi_complete"`, `"average"`, `"medoid"`, or `"centroid"` alias); unrecognized enum values exit with CLI status `2`.
 
 ### Cross-Module Deduplication Strategies
 
@@ -540,23 +540,23 @@ pydoppelgangerhunt --init
 | `--shared-module-name` | `FILENAME` | Target filename for shared utility extractions (default: `_common.py`) |
 | `--closure-strictness` | `strict\|pedantic\|lenient` | Closure strictness mode (`strict` [heuristic `with`-suppression, default for reports/`--suggest`/`--html`], `pedantic` [all unproven `with`-managers treated as potentially suppressing, default for `--patch`], or `lenient` [relaxes speculative unreferenced-sibling closure checks while keeping unbound/mutated captured-cell, intra-unit `nonlocal`/walrus mutator, and referenced-sibling closure checks]) |
 | `--non-suppressing-ctx-managers` | `NAMES` | Context manager dotted paths, `.Name` relative imports, bare names, or (as a last resort) `<module>.*.attr` / `*.attr` wildcards proven not to suppress exceptions (comma-separated or repeatable) |
-| `--sort-by` | `similarity\|priority\|sloc` | Sort clone hits (default: `similarity`) |
+| `--sort-by` | `similarity\|priority\|sloc` | Sort clone hits (default: `pyproject.toml` `sort_by` or `similarity`) |
 | `--priority` | Flag | Sort clones by Priority score: $\text{Sim} \times \text{SLOC} \times \text{Complexity}$ |
-| `--top` | `INT` | Truncate report to top $N$ clone pairs |
+| `--top` | `INT` | Truncate report to top $N$ clone pairs (does not truncate `--record-baseline`) |
 | `--cluster` | Flag | Cluster pairwise hits into connected component Clone Families |
 | `--diff` | Flag | Print unified line diffs between clone instances |
 | `--suggest` | Flag | Synthesize shared helper function signatures |
 | `--blame` | Flag | Audit git commit history and warn on divergent clones ($>90$ days) |
 | `--coverage` | `PATH` | Path to `.coverage` (SQLite) or `coverage.xml` to detect asymmetric coverage |
 | `--notebooks` | Flag | Parse and harvest code cells from Jupyter Notebooks (`.ipynb`) |
-| `--diff-only` | Flag | Audit only lines modified in git (PR gating) |
+| `--diff-only` | Flag | Audit only lines modified in git (PR gating; incompatible with `--record-baseline` and `--prune-baseline`) |
 | `--since` | `REF` | Git commit or branch reference to compare against for `--diff-only` |
 | `--github-annotations` | Flag | Emit `::warning` workflow commands for GitHub PR diff tabs |
 | `--stats` | Flag | Compute repository DRY score, SLOC, DLOC, and duplication metrics |
 | `--summary` | `PATH` | Path to write GitHub Step Summary Markdown report |
 | `--baseline` | `PATH` | Path to grandfathered baseline JSON file to suppress |
-| `--record-baseline` | `PATH` | Path to record detected clones into baseline JSON file |
-| `--prune-baseline` | Flag | Prune orphaned fingerprints from baseline JSON file |
+| `--record-baseline` | `PATH` | Path to record detected clones into baseline JSON file (cannot be combined with `--diff-only`) |
+| `--prune-baseline` | Flag | Prune orphaned in-scope fingerprints from baseline JSON file (preserves out-of-scope records on subdirectory scans; cannot be combined with `--diff-only`) |
 | `--min-calibration-frequency` | `INT` | Document frequency threshold to retain shingle in calibration (default: `1`; recommend >= 2 for monorepos > 100k units) |
 | `--novel-pair-budget` | `INT` | Candidate pair budget cap for novel shingles in differential scans (default: `10000`) |
 | `--sliding-window` | Flag | Enable sliding statement window scanner |
@@ -569,13 +569,13 @@ pydoppelgangerhunt --init
 | `--max-index-frequency` | `FLOAT` | Inverted index frequency threshold to prune ubiquitous shingles (default: `0.25`) |
 | `--workers` | `INT` | Number of worker processes for parallel AST harvesting |
 
-CLI exit codes: `0` when no clones (or only baselined clones) are found cleanly, `1` when clones are reported cleanly, `2` for invalid CLI or configuration usage (`argparse`), `3` when internal diagnostic errors occur without clones, and `4` when both clones and internal diagnostic errors occur.
+CLI exit codes: `0` when no clones (or only baselined clones) are found cleanly, `1` when clones are reported cleanly (or on `--strict-type4` violations or missing `--prune-baseline` path/file errors), `2` for invalid CLI or configuration usage (`argparse`), `3` when internal diagnostic errors occur without clones, and `4` when both clones and internal diagnostic errors occur.
 
 During CLI execution (`pydoppelgangerhunt` via `console_main()`), Python compiler `SyntaxWarning` and invalid-escape `DeprecationWarning` messages emitted while parsing user repositories are suppressed at process startup. Programmatic calls to `cli.main()` and direct library callers do not mutate process-global `warnings.filters` and retain standard Python warning behavior unless wrapped explicitly by the caller.
 
 ### Baseline Calibration & Massive Monorepo Deployments
 
-When running differential scans in CI pipelines (`--diff-only --baseline baseline.json`), `pyDoppelgangerHunt` reuses pre-computed corpus calibration metadata (shingle frequencies and corpus size) from the recorded baseline to provide fast, approximate IDF weighting and dynamic stop-shingle pruning bounds without having to recompute global repository frequency statistics from scratch. To guarantee that calibration never suppresses potentially valid clone candidates (preventing false negatives), candidate pruning is conservative when calibrated document frequencies are near the pruning cutoff.
+When running differential scans in CI pipelines (`--diff-only --baseline baseline.json`), `pyDoppelgangerHunt` reuses pre-computed corpus calibration metadata (shingle frequencies and corpus size) from the recorded baseline to provide fast, approximate IDF weighting and dynamic stop-shingle pruning bounds without having to recompute global repository frequency statistics from scratch. To guarantee that calibration never suppresses potentially valid clone candidates (preventing false negatives), candidate pruning is conservative when calibrated document frequencies are near the pruning cutoff. Baselines are portable across Windows and POSIX CI runners: matching Passes 1–4 recompute canonical paths from explicit `file_a`/`file_b` endpoints while preserving strict POSIX case sensitivity on Linux/macOS.
 
 For massive monorepos (> 100k AST units), `compute_corpus_calibration` retains shingles across the entire codebase. By default, singleton shingles (appearing in only 1 unit) are indexed. Setting `--min-calibration-frequency 2` (or configuring `min_calibration_frequency = 2` in `pyproject.toml`) discards singleton shingles during `--record-baseline`, dramatically compressing baseline JSON file size and in-memory footprint while providing high stop-shingle pruning efficiency with approximate IDF weighting. When `--min-calibration-frequency` is specified during `--record-baseline`, `pyDoppelgangerHunt` records detailed shingle pruning counts, compression ratios, and estimated payload savings directly inside the `corpus_calibration` metadata and prints summary compression metrics upon baseline generation to facilitate CI compression benchmarking across diverse codebase topologies. In addition, `--novel-pair-budget 10000` (configurable via `novel_pair_budget` in `pyproject.toml`) bounds the pairwise candidate comparison budget for novel shingles introduced during differential scans.
 
