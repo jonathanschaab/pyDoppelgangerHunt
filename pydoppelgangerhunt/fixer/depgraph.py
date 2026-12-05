@@ -91,14 +91,14 @@ def _is_safe_repo_python_path(
         if not p.is_absolute() and _has_symlink_component(resolved_root / p, resolved_root):
             return None, True
         cand = _resolve_repo_relative_path(p, resolved_root)
-        sentinel = _rejected_outside_root_path(resolved_root)
-        if cand == sentinel or _has_symlink_component(cand, resolved_root):
+        rejected_path = _rejected_outside_root_path(resolved_root)
+        if cand == rejected_path or _has_symlink_component(cand, resolved_root):
             return None, True
         resolved = cand.resolve()
         if (
             _has_symlink_component(resolved, resolved_root)
             or not _is_within_root(resolved, resolved_root)
-            or resolved == sentinel
+            or resolved == rejected_path
         ):
             return None, True
         if resolved.is_file():
@@ -128,47 +128,47 @@ def _resolve_repo_relative_path(
         norm = str(file_path).replace("\\", "/")
         p = Path(norm)
         resolved_root = p_root.resolve()
-        sentinel = _rejected_outside_root_path(resolved_root)
+        rejected_path = _rejected_outside_root_path(resolved_root)
         if _has_symlink_component(p, resolved_root):
-            return sentinel
+            return rejected_path
         pkg_root = _find_enclosing_package_root(resolved_root)
         if not p.is_absolute():
             unresolved = resolved_root / p
             if _has_symlink_component(unresolved, resolved_root):
-                return sentinel
+                return rejected_path
             cand = unresolved.resolve()
             if _has_symlink_component(cand, resolved_root):
-                return sentinel
+                return rejected_path
             if _is_within_root(cand, resolved_root) and (cand.is_file() or cand.is_dir()):
                 return cand
             if pkg_root != resolved_root:
                 unresolved_pkg = pkg_root / p
                 if _has_symlink_component(unresolved_pkg, resolved_root):
-                    return sentinel
+                    return rejected_path
                 cand_pkg = unresolved_pkg.resolve()
                 if _has_symlink_component(cand_pkg, resolved_root):
-                    return sentinel
+                    return rejected_path
                 if _is_within_root(cand_pkg, resolved_root) and (
                     cand_pkg.is_file() or cand_pkg.is_dir()
                 ):
                     return cand_pkg
             if p.is_file() or p.is_dir():
                 if _has_symlink_component(p, resolved_root):
-                    return sentinel
+                    return rejected_path
                 cand_cwd = p.resolve()
                 if _has_symlink_component(cand_cwd, resolved_root):
-                    return sentinel
+                    return rejected_path
                 if _is_within_root(cand_cwd, resolved_root):
                     return cand_cwd
             if not _is_within_root(cand, resolved_root):
-                return sentinel
+                return rejected_path
             return cand
         resolved_path = p.resolve()
         if _has_symlink_component(resolved_path, resolved_root):
-            return sentinel
+            return rejected_path
         if _is_within_root(resolved_path, resolved_root):
             return resolved_path
-        return sentinel
+        return rejected_path
     except (OSError, RuntimeError, ValueError):
         return _rejected_outside_root_path(p_root)
 
@@ -309,10 +309,10 @@ def _resolve_candidate_pair(
     p_root: Path, file1: Path | str, file2: Path | str
 ) -> tuple[Path, Path, bool]:
     """Resolves a pair of candidate paths against root, returning paths and rejection status."""
-    sentinel = _rejected_outside_root_path(p_root)
+    rejected_path = _rejected_outside_root_path(p_root)
     p1 = _resolve_repo_relative_path(file1, p_root)
     p2 = _resolve_repo_relative_path(file2, p_root)
-    return p1, p2, sentinel in (p1, p2)
+    return p1, p2, rejected_path in (p1, p2)
 
 
 def find_nearest_common_package(

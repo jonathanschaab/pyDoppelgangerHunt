@@ -1199,7 +1199,7 @@ def test_resolve_repo_relative_path_catches_resolution_errors_and_symlink_loops(
 
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()
-    sentinel = _rejected_outside_root_path(repo_dir)
+    rejected_path = _rejected_outside_root_path(repo_dir)
 
     # 1. Mock Path.resolve to raise RuntimeError ("Symlink loop")
     orig_resolve = Path.resolve
@@ -1211,7 +1211,7 @@ def test_resolve_repo_relative_path_catches_resolution_errors_and_symlink_loops(
 
     monkeypatch.setattr(Path, "resolve", mock_resolve_loop)
     res_loop = _resolve_repo_relative_path("loop.py", repo_dir)
-    assert res_loop == sentinel
+    assert res_loop == rejected_path
 
     # 2. Mock Path.resolve to raise OSError (Filesystem error)
     def mock_resolve_oserror(self: Path, *args: Any, **kwargs: Any) -> Path:
@@ -1221,7 +1221,7 @@ def test_resolve_repo_relative_path_catches_resolution_errors_and_symlink_loops(
 
     monkeypatch.setattr(Path, "resolve", mock_resolve_oserror)
     res_err = _resolve_repo_relative_path("bad_fs.py", repo_dir)
-    assert res_err == sentinel
+    assert res_err == rejected_path
 
     # 3. Direct symlink in candidate path returns sentinel
     orig_is_symlink = Path.is_symlink
@@ -1233,7 +1233,7 @@ def test_resolve_repo_relative_path_catches_resolution_errors_and_symlink_loops(
 
     monkeypatch.setattr(Path, "is_symlink", mock_is_symlink)
     res_sym = _resolve_repo_relative_path("link.py", repo_dir)
-    assert res_sym == sentinel
+    assert res_sym == rejected_path
 
 
 def test_has_symlink_component_relative_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
