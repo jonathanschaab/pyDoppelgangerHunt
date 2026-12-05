@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict
 
-import pytest
 
 from pydoppelgangerhunt import (
     analyze_unit_variable_scope,
@@ -16,7 +14,7 @@ from pydoppelgangerhunt import (
     generate_refactoring_patch,
     synthesize_shared_helper_code,
 )
-from pydoppelgangerhunt.fixer import (  # pylint: disable=protected-access
+from pydoppelgangerhunt.fixer.binding import (  # pylint: disable=protected-access
     _is_method_of_class,
     _populate_unit_receiver_metadata,
     _prune_unshared_receivers,
@@ -802,14 +800,16 @@ def test_class_level_comprehension_receiver_kind_is_none(tmp_path: Path) -> None
     assert "self: Any" not in helper
     assert "def _shared" in helper
 
-def test_batch_54_fixer_path_resolution_and_receiver_metadata(tmp_path: Path) -> None:
-    """Batch 54: Test _normalize_file_path and _populate_unit_receiver_metadata edge cases."""
+def test_fixer_path_resolution_and_receiver_metadata(tmp_path: Path) -> None:
+    """Verifies _normalize_file_path and _populate_unit_receiver_metadata edge cases."""
     # pylint: disable=import-outside-toplevel
     from pydoppelgangerhunt.fixer import (
-        _normalize_file_path,
-        _populate_unit_receiver_metadata,
         find_enclosing_class,
         find_enclosing_function,
+    )
+    from pydoppelgangerhunt.fixer.binding import (
+        _normalize_file_path,
+        _populate_unit_receiver_metadata,
     )
 
     # 1. Test _normalize_file_path with existing cwd-relative file and repo_root
@@ -1214,7 +1214,7 @@ def test_mangled_private_attribute_same_class_method_binding_accepted_and_execut
     assert run_proc.returncode == 0, f"run failed: {run_proc.stderr}"
     assert run_proc.stdout.strip() == "token:super_secret_xyz token:super_secret_xyz"
 
-def test_batch_83_custom_receiver_name_delegation(tmp_path: Path) -> None:
+def test_custom_receiver_name_delegation(tmp_path: Path) -> None:
     """Verifies that custom receiver parameter names (e.g. this, klass) are respected during delegation and helper generation."""
     f = tmp_path / "custom_rec.py"
     code = (
@@ -1251,7 +1251,7 @@ def test_batch_83_custom_receiver_name_delegation(tmp_path: Path) -> None:
     assert "+    def _shared_task_a_task_b(this, amount: int) -> int:" in patch
     assert "+        return this._shared_task_a_task_b(amount)" in patch
 
-def test_batch_83_method_without_positional_params_falls_back_to_module(tmp_path: Path) -> None:
+def test_method_without_positional_params_falls_back_to_module(tmp_path: Path) -> None:
     """Verifies that methods without positional receiver parameters fall back defensively to module binding."""
     f = tmp_path / "no_receiver.py"
     code = (
@@ -1288,9 +1288,11 @@ def test_batch_83_method_without_positional_params_falls_back_to_module(tmp_path
     assert "+def _shared_no_rec_a_no_rec_b(" in patch
     assert "+        return _shared_no_rec_a_no_rec_b()" in patch
 
-def test_batch_83_classmethod_receiver_ordering_cls_before_self() -> None:
+def test_classmethod_receiver_ordering_cls_before_self() -> None:
     """Verifies that _format_helper_parameters sorts 'cls' before 'self' when primary_receiver is 'cls'."""
-    from pydoppelgangerhunt.fixer.synthesis import _format_helper_parameters  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=import-outside-toplevel
+        _format_helper_parameters,
+    )
 
     inputs = ["self", "cls", "data"]
     meta = {
@@ -1323,7 +1325,7 @@ def test_batch_83_classmethod_receiver_ordering_cls_before_self() -> None:
     )
     assert params_self == ["self", "cls: Any", "data: dict"]
 
-def test_batch_83_populate_receiver_param_when_kind_present(tmp_path: Path) -> None:
+def test_populate_receiver_param_when_kind_present(tmp_path: Path) -> None:
     """Verifies that _populate_unit_receiver_metadata populates receiver_param even if receiver_kind was already present."""
     from pydoppelgangerhunt.fixer.binding import _populate_unit_receiver_metadata  # pylint: disable=import-outside-toplevel
 
@@ -1345,7 +1347,7 @@ def test_batch_83_populate_receiver_param_when_kind_present(tmp_path: Path) -> N
     _populate_unit_receiver_metadata(unit, repo_root=str(tmp_path))
     assert unit.get("receiver_param") == "this"
 
-def test_batch_83_normalize_receiver_order_custom_receiver() -> None:
+def test_normalize_receiver_order_custom_receiver() -> None:
     """Verifies that _normalize_receiver_order properly orders custom receiver names (e.g. this, klass)."""
     from pydoppelgangerhunt.fixer.scope import _normalize_receiver_order  # pylint: disable=import-outside-toplevel
 
@@ -1498,3 +1500,116 @@ def test_populate_unit_receiver_metadata_partially_overlapping_nested_scope(
     _populate_unit_receiver_metadata(sub_unit, repo_root=str(tmp_path))
     assert sub_unit.get("is_async") is False
     assert sub_unit.get("has_yield") is None
+
+
+def test_lambda_closure_metadata_virtual_same_file_and_single_line_async_scope() -> None:
+    """Verifies lambda closure sync/receiver metadata, strict virtual path matching, and single-line async cols."""
+    import ast
+    from pydoppelgangerhunt.fixer.binding import (
+        _is_same_file_path,
+        _unit_ast_has_async_or_yield,
+    )
+
+    # Sync lambda inside async method must not inherit is_async=True or instance receiver
+    src_lam = (
+        "class S:\n"
+        "    async def m(self, x):\n"
+        "        fn = lambda y: x + y\n"
+        "        return fn\n"
+    )
+    lam_ln = src_lam.splitlines()[2]
+    lam_s = lam_ln.index("lambda")
+    lam_unit = {
+        "file": "virtual.py",
+        "kind": "closure",
+        "start": 3,
+        "end": 3,
+        "start_col": lam_s,
+        "end_col": len(lam_ln),
+    }
+    _populate_unit_receiver_metadata(lam_unit, source_text=src_lam, tree=ast.parse(src_lam))
+    assert lam_unit["is_async"] is False
+    assert lam_unit["enclosing_is_async"] is True
+    assert lam_unit["receiver_kind"] is None
+    assert lam_unit["receiver_param"] is None
+
+    # Virtual/non-existent paths must NOT match loosely by basename suffix
+    assert _is_same_file_path("pkg/utils.py", "utils.py", repo_root="/nonexistent_root") is False
+    assert _is_same_file_path("pkg/utils.py", "pkg/utils.py", repo_root="/nonexistent_root") is True
+
+    # Single-line async def sub-line slice uses u_start_col to resolve enclosing scope
+    src_1l = "async def outer(): x = 1; await fetch()\n"
+    await_col = src_1l.index("await")
+    has_y, has_a = _unit_ast_has_async_or_yield(
+        ast.parse(src_1l),
+        1,
+        1,
+        is_subroutine=False,
+        u_start_col=await_col,
+        u_end_col=len(src_1l.rstrip("\n")),
+    )
+    assert has_y is False
+    assert has_a is True
+    x_col = src_1l.index("x = 1")
+    has_y2, has_a2 = _unit_ast_has_async_or_yield(
+        ast.parse(src_1l),
+        1,
+        1,
+        is_subroutine=False,
+        u_start_col=x_col,
+        u_end_col=src_1l.index("; await"),
+    )
+    assert has_y2 is False
+    assert has_a2 is False
+
+
+def test_blank_receiver_kind_backfill_and_posix_absolute_lexical_collapse() -> None:
+    """Verifies blank receiver_kind backfills from AST (keeping explicit None opt-out) and POSIX collapses drive/UNC roots safely."""
+    # pylint: disable=import-outside-toplevel,protected-access
+    import os
+    from pathlib import PurePosixPath
+    import posixpath
+    from unittest import mock
+    from pydoppelgangerhunt import canonical_path, config
+    from pydoppelgangerhunt.fixer import binding
+    from pydoppelgangerhunt.fixer.synthesis import synthesize_shared_helper_code
+
+    src = (
+        "class Calc:\n"
+        "    @classmethod\n"
+        "    def f1(cls, x):\n"
+        "        y = x + 1\n"
+        "        return cls.scale * y\n"
+        "    @classmethod\n"
+        "    def f2(cls, x):\n"
+        "        y = x + 1\n"
+        "        return cls.scale * y\n"
+    )
+    u1 = {"file": "calc.py", "name": "Calc.f1", "kind": "method", "start": 2, "end": 5, "receiver_kind": "", "source_text": src}
+    u2 = {"file": "calc.py", "name": "Calc.f2", "kind": "method", "start": 6, "end": 9, "receiver_kind": "", "source_text": src}
+    u1_pop = dict(u1)
+    binding._populate_unit_receiver_metadata(u1_pop, source_text=src)
+    assert u1_pop["receiver_kind"] == "class" and u1_pop["receiver_param"] == "cls"
+    helper = synthesize_shared_helper_code(dict(u1), dict(u2), source_text1=src, source_text2=src, method_binding="method")
+    assert "@classmethod" in helper
+
+    # Negative control: explicit receiver_kind=None opts out for non-expression methods
+    u_none = {"file": "calc.py", "name": "Calc.f1", "kind": "method", "start": 2, "end": 5, "receiver_kind": None, "source_text": src}
+    binding._populate_unit_receiver_metadata(u_none, source_text=src)
+    assert u_none["receiver_kind"] is None and u_none["receiver_param"] is None
+
+    # POSIX path collapse preserves Windows drive letters and UNC shares under '..'
+    class _FakePosixPath(PurePosixPath):
+        def is_file(self) -> bool:
+            return False
+
+        def is_symlink(self) -> bool:
+            return False
+
+    with mock.patch.object(binding, "Path", _FakePosixPath), \
+         mock.patch.object(os.path, "normpath", posixpath.normpath), \
+         mock.patch.object(canonical_path, "is_case_fold_platform", return_value=False), \
+         mock.patch.object(config, "is_case_fold_platform", return_value=False):
+        assert binding._is_same_file_path("C:/../b.py", "C:/b.py", repo_root="/repo") is True
+        assert binding._is_same_file_path("C:/../b.py", "D:/../b.py", repo_root="/repo") is False
+        assert binding._is_same_file_path("//server/share/../b.py", "//server/share/b.py", repo_root="/repo") is True

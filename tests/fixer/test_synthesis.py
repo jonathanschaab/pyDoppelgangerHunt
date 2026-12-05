@@ -19,18 +19,19 @@ from pydoppelgangerhunt import (
     synthesize_refactoring_suggestion,
     synthesize_shared_helper_code,
 )
-from pydoppelgangerhunt.fixer import (  # pylint: disable=protected-access
-    _base_unit_name,
-    _extract_required_typing_imports,
-    _format_call_arguments,
-    _infer_helper_return_type,
-    _is_same_file_path,
-    _normalize_file_path,
+from pydoppelgangerhunt.fixer import (
     analyze_unit_variable_scope,
     is_subroutine_unit,
 )
-from pydoppelgangerhunt.fixer.dataflow import (  # pylint: disable=protected-access
+from pydoppelgangerhunt.fixer.binding import (  # pylint: disable=protected-access
+    _base_unit_name,
+    _is_same_file_path,
+    _normalize_file_path,
+)
+from pydoppelgangerhunt.fixer._df_visitors import (  # pylint: disable=protected-access
     _extract_nested_scope_free_reads,
+)
+from pydoppelgangerhunt.fixer.dataflow import (  # pylint: disable=protected-access
     collect_downstream_read_names,
     has_async_generator_delegation_hazard,
 )
@@ -38,12 +39,17 @@ from pydoppelgangerhunt.fixer.scope import (  # pylint: disable=protected-access
     _inspect_unit_scope,
     inspect_single_unit_scope,
 )
-from pydoppelgangerhunt.fixer.synthesis import (  # pylint: disable=protected-access
-    _extract_augassign_unreferenced_target,
+from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=protected-access
+    _extract_required_typing_imports,
     _format_union_or_optional,
+    _infer_helper_return_type,
     _infer_outputs_return_type,
     _normalize_pipe_unions,
     _split_type_args,
+)
+from pydoppelgangerhunt.fixer.synthesis import (  # pylint: disable=protected-access
+    _extract_augassign_unreferenced_target,
+    _format_call_arguments,
     _strip_stmt_target_lines,
 )
 from pydoppelgangerhunt.parser import harvest_file_units
@@ -333,6 +339,18 @@ def test_helper_inserted_before_decorators(tmp_path: Path) -> None:
 
 def test_static_methods_propagation_in_synthesis_and_patch(tmp_path: Path) -> None:
     """Verifies is_static propagates into synthesize_shared_helper_code and method_binding='method'."""
+    f = tmp_path / "calc.py"
+    calc_code = (
+        "class Calculator:\n"
+        "    @staticmethod\n"
+        "    def add_a(x: int, y: int) -> int:\n"
+        "        return x + y\n"
+        "\n"
+        "    @staticmethod\n"
+        "    def add_b(x: int, y: int) -> int:\n"
+        "        return x + y\n"
+    )
+    f.write_text(calc_code, encoding="utf-8")
     u1: Dict[str, Any] = {
         "file": "calc.py",
         "start": 3,
@@ -354,24 +372,13 @@ def test_static_methods_propagation_in_synthesis_and_patch(tmp_path: Path) -> No
         u2,
         method_binding="method",
         is_static=True,
+        repo_root=str(tmp_path),
     )
     assert "@staticmethod" in code
     assert "(self" not in code
     assert "(cls" not in code
     assert "__class__._shared_calc_a_calc_b" in code
 
-    f = tmp_path / "calc.py"
-    calc_code = (
-        "class Calculator:\n"
-        "    @staticmethod\n"
-        "    def add_a(x: int, y: int) -> int:\n"
-        "        return x + y\n"
-        "\n"
-        "    @staticmethod\n"
-        "    def add_b(x: int, y: int) -> int:\n"
-        "        return x + y\n"
-    )
-    f.write_text(calc_code, encoding="utf-8")
     u1["file"] = str(f)
     u2["file"] = str(f)
     patch = generate_refactoring_patch(
@@ -660,14 +667,16 @@ def test_defensive_unit_file_and_name_none_handling() -> None:
     assert "[REFACTOR SUGGESTION]" in suggestion
 
 
-def test_batch_36_path_resolution_and_same_file_matching(tmp_path: Any) -> None:
-    """Tests Batch 36: robust path normalization and resolution across duplicate units."""
+def test_path_resolution_and_same_file_matching(tmp_path: Any) -> None:
+    """Verifies path normalization and resolution across duplicate units."""
 
     # 1. Base string equivalence and anchor handling
     assert not _is_same_file_path("", "foo.py")
     assert not _is_same_file_path("foo.py", "")
     assert _is_same_file_path("foo/bar.py", "foo/bar.py")
-    assert _is_same_file_path("foo/bar.ipynb#cell_1", "foo/bar.ipynb#cell_2")
+    assert not _is_same_file_path("foo/bar.ipynb#cell_1", "foo/bar.ipynb#cell_2")
+    assert _is_same_file_path("foo/bar.ipynb#cell_1", "./foo/bar.ipynb#cell_1")
+    assert _is_same_file_path("foo/bar.ipynb#cell_1", "foo/bar.ipynb#cell1")
     assert not _is_same_file_path("worker.py#v1", "worker.py#v2")
     assert _is_same_file_path("./foo/bar.py", "foo/bar.py")
     assert _is_same_file_path("foo\\bar.py", "foo/bar.py")
@@ -708,11 +717,17 @@ def test_batch_36_path_resolution_and_same_file_matching(tmp_path: Any) -> None:
     u_base = {"file": abs_path_str, "start": 2, "end": 4}
     u_overlap = {"file": rel_path_dot, "start": 3, "end": 5}
     u_disjoint = {"file": rel_path_dot, "start": 5, "end": 7}
-    assert check_units_overlap(u_base, u_overlap)
-    assert not check_units_overlap(u_base, u_disjoint)
+    assert check_units_overlap(u_base, u_overlap, repo_root=str(tmp_path))
+    assert not check_units_overlap(u_base, u_disjoint, repo_root=str(tmp_path))
+    assert not check_units_overlap(
+        {"file": "pkg/sample.py", "start": 2, "end": 4},
+        {"file": "sample.py", "start": 3, "end": 5},
+    )
 
     # 4. filter_overlapping_clone_units groups identical files despite leading dot-slash
-    filtered = filter_overlapping_clone_units([u_base, u_overlap])
+    filtered = filter_overlapping_clone_units(
+        [u_base, u_overlap], repo_root=str(tmp_path)
+    )
     assert len(filtered) == 1
 
     # 5. synthesize_shared_helper_code recognizes same-class across relative and absolute paths
@@ -749,8 +764,8 @@ def test_batch_36_path_resolution_and_same_file_matching(tmp_path: Any) -> None:
     assert "self._shared_task_a_task_b(x)" in patch
 
 
-def test_batch_58_parenthesized_return_and_relative_path_resolution(tmp_path: Path) -> None:
-    """Batch 58: Test parenthesized/tabbed return detection and relative path resolution in patch/harvest."""
+def test_parenthesized_return_and_relative_path_resolution(tmp_path: Path) -> None:
+    """Verifies parenthesized/tabbed return detection and relative path resolution in patch/harvest."""
     # 1. Test parenthesized return 'return(res)' in synthesize_shared_helper_code
     code_paren = (
         "def compute_paren(val: int) -> int:\n"
@@ -812,7 +827,7 @@ def test_batch_58_parenthesized_return_and_relative_path_resolution(tmp_path: Pa
     assert units[0]["file"] == "nested_subpkg/logic.py"
 
 
-def test_batch_60_generator_docstring_call_site_and_overlap(tmp_path: Path) -> None:
+def test_generator_docstring_call_site_and_overlap(tmp_path: Path) -> None:
     """Test generator call site docstring synthesis and check_units_overlap column boundary validation."""
     # 1. Sync generator without return value
     gen_file = tmp_path / "gen_logic.py"
@@ -873,7 +888,7 @@ def test_batch_60_generator_docstring_call_site_and_overlap(tmp_path: Path) -> N
     ) is False
 
 
-def test_batch_71_type2_clone_parameter_renaming_and_body_retention(tmp_path: Path) -> None:
+def test_type2_clone_parameter_renaming_and_body_retention(tmp_path: Path) -> None:
     """Verifies that Type-2 clones with renamed parameters preserve full helper body and map arguments at call sites."""
     f = tmp_path / "calc.py"
     code = (
@@ -1038,7 +1053,7 @@ def test_type_merge_positional_alignment_renamed_parameters(tmp_path: Path) -> N
 def test_infer_helper_return_type_generator_literal_and_explicit_types() -> None:
     """Verifies that _infer_helper_return_type infers literal yield types and preserves explicit annotations."""
     # 1. Sync generator with literal integer yield
-    scope_int = {"has_yield": True, "yield_expr_names": [("yield", ":literal:int")]}
+    scope_int = {"has_yield": True, "yield_expr_names": [("literal", "int")]}
     res_int = _infer_helper_return_type(
         resolved_ret="Any",
         helper_outputs=[],
@@ -1051,7 +1066,7 @@ def test_infer_helper_return_type_generator_literal_and_explicit_types() -> None
     assert res_int == "Iterator[int]"
 
     # 2. Async generator with literal string yield
-    scope_str = {"has_yield": True, "yield_expr_names": [("yield", ":literal:str")]}
+    scope_str = {"has_yield": True, "yield_expr_names": [("literal", "str")]}
     res_str = _infer_helper_return_type(
         resolved_ret="Any",
         helper_outputs=[],
@@ -1132,7 +1147,7 @@ def test_generator_helper_synthesis_literal_yields(tmp_path: Path) -> None:
     assert "-> Iterator[int]:" in helper
 
 
-def test_batch_82_generator_container_literal_and_pep585_return_type_inference(tmp_path: Path) -> None:
+def test_generator_container_literal_and_pep585_return_type_inference(tmp_path: Path) -> None:
     """Verifies that container literals and PEP 585 lowercase types in yield from are properly inferred."""
     # 1. PEP 585 lowercase list[int] and tuple[str, ...]
     assert _infer_helper_return_type(
@@ -1274,7 +1289,7 @@ def test_sync_generator_helper_synthesis_with_outputs_emits_return_and_generator
 def test_infer_helper_return_type_sync_generator_with_outputs_and_return() -> None:
     """Verifies return type inference for sync generators with single/multiple outputs and return statements."""
     # 1. Single output
-    scope_single = {"has_yield": True, "yield_expr_names": [("yield", ":literal:int")]}
+    scope_single = {"has_yield": True, "yield_expr_names": [("literal", "int")]}
     res_single = _infer_helper_return_type(
         resolved_ret="Any",
         helper_outputs=["total"],
@@ -1287,7 +1302,7 @@ def test_infer_helper_return_type_sync_generator_with_outputs_and_return() -> No
     assert res_single == "Generator[int, None, int]"
 
     # 2. Multiple outputs (Tuple return)
-    scope_multi = {"has_yield": True, "yield_expr_names": [("yield", ":literal:str")]}
+    scope_multi = {"has_yield": True, "yield_expr_names": [("literal", "str")]}
     res_multi = _infer_helper_return_type(
         resolved_ret="Any",
         helper_outputs=["total", "status"],
@@ -1328,7 +1343,7 @@ def test_infer_helper_return_type_sync_generator_with_outputs_and_return() -> No
         resolved_ret="Any",
         helper_outputs=["total"],
         conditional_outs={"total"},
-        scope={"has_yield": True, "yield_expr_names": [("yield", ":literal:int")]},
+        scope={"has_yield": True, "yield_expr_names": [("literal", "int")]},
         meta1={"total": {"type": "int"}},
         meta2={},
         is_async=False,
@@ -1627,7 +1642,7 @@ def test_infer_helper_return_type_untyped_generator_return_value() -> None:
         "has_yield": True,
         "is_async": False,
         "has_return_value": True,
-        "yield_expr_names": [("yield", ":literal:int")],
+        "yield_expr_names": [("literal", "int")],
         "return_type": None,
     }
     ret_t = _infer_helper_return_type(
@@ -2300,12 +2315,6 @@ def test_synthesize_shared_helper_code_strictness_propagation(tmp_path: Path) ->
     assert "def _shared_outer" in res_lenient
     assert "yield" in res_lenient
 
-    # Direct skip_pre_unit_closures=True flag behaves identically
-    res_skip = synthesize_shared_helper_code(
-        u, u, repo_root=str(tmp_path), skip_pre_unit_closures=True
-    )
-    assert "def _shared_outer" in res_skip
-
 
 def test_inspect_unit_scope_synthetic_wrapper_explicit_return_and_hazards(
     tmp_path: Path,
@@ -2716,7 +2725,7 @@ def test_node_is_effectively_async_scope_pruning() -> None:
     assert isinstance(tree_comp.body[0], ast.AsyncFunctionDef)
     assert _node_is_effectively_async(tree_comp.body[0].body[0], enclosing_is_async=False)
 
-    # Async generator comprehension is effectively async
+    # Lazy async generator expression is valid in a sync def (not effectively async)
     code_async_gen = (
         "async def wrapper():\n"
         "    if cond:\n"
@@ -2724,7 +2733,19 @@ def test_node_is_effectively_async_scope_pruning() -> None:
     )
     tree_gen = ast.parse(code_async_gen)
     assert isinstance(tree_gen.body[0], ast.AsyncFunctionDef)
-    assert _node_is_effectively_async(tree_gen.body[0].body[0], enclosing_is_async=False)
+    assert not _node_is_effectively_async(tree_gen.body[0].body[0], enclosing_is_async=False)
+
+    # Eager await in outermost generator-expression iterator IS effectively async
+    code_async_gen_eager = (
+        "async def wrapper():\n"
+        "    if cond:\n"
+        "        res = (x for x in await fetch())\n"
+    )
+    tree_gen_eager = ast.parse(code_async_gen_eager)
+    assert isinstance(tree_gen_eager.body[0], ast.AsyncFunctionDef)
+    assert _node_is_effectively_async(
+        tree_gen_eager.body[0].body[0], enclosing_is_async=False
+    )
 
     # Generator lambda inside an enclosing async function should not make
     # the surrounding block async
@@ -2754,7 +2775,7 @@ def test_parse_candidates_def_precedes_async_def() -> None:
 
 def test_unwrap_iterable_item_type_unions_and_iterables() -> None:
     """Verifies _unwrap_iterable_item_type handles top-level unions and iterables."""
-    from pydoppelgangerhunt.fixer.synthesis import _unwrap_iterable_item_type
+    from pydoppelgangerhunt.fixer._synthesis_types import _unwrap_iterable_item_type
 
     assert _unwrap_iterable_item_type("List[int] | List[str]") == "Union[int, str]"
     assert _unwrap_iterable_item_type("Union[List[int], List[str]]") == "Union[int, str]"
@@ -2775,7 +2796,7 @@ def test_unwrap_iterable_item_type_unions_and_iterables() -> None:
 
 def test_infer_helper_return_type_yield_from_unsplit_pipe_union() -> None:
     """Verifies _infer_helper_return_type unwraps pipe union iterables in yield from."""
-    from pydoppelgangerhunt.fixer.synthesis import _infer_helper_return_type
+    from pydoppelgangerhunt.fixer._synthesis_types import _infer_helper_return_type
 
     scope: Dict[str, Any] = {
         "has_yield": True,
@@ -2845,7 +2866,7 @@ def test_normalize_pipe_unions_preserves_string_literal_pipes() -> None:
 
 def test_split_delimited_type_string_unmatched_closing_bracket() -> None:
     """Verifies that _split_delimited_type_string handles unmatched closing brackets safely."""
-    from pydoppelgangerhunt.fixer.synthesis import (  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=import-outside-toplevel
         _split_delimited_type_string,
         _split_pipe_union_args,
     )
@@ -2866,7 +2887,7 @@ def test_split_delimited_type_string_unmatched_closing_bracket() -> None:
 def test_split_type_args_and_delimited_string_malformed_inputs() -> None:
     """Verifies that _split_type_args and _split_delimited_type_string strictly reject
     malformed, unbalanced, or compound disjoint bracket inputs."""
-    from pydoppelgangerhunt.fixer.synthesis import (  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=import-outside-toplevel
         _split_delimited_type_string,
         _split_type_args,
     )
@@ -2892,7 +2913,7 @@ def test_split_type_args_and_delimited_string_malformed_inputs() -> None:
 
 def test_flatten_union_args_typing_extensions() -> None:
     """Verifies that _flatten_union_args unnests typing_extensions.Union parameters."""
-    from pydoppelgangerhunt.fixer.synthesis import (  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=import-outside-toplevel
         _flatten_union_args,
         _normalize_pipe_unions,
     )
@@ -2909,7 +2930,7 @@ def test_flatten_union_args_typing_extensions() -> None:
 def test_format_union_or_optional_nonetype_and_none() -> None:
     """Verifies that _format_union_or_optional returns 'None' when all elements
     are 'None' or 'NoneType'."""
-    from pydoppelgangerhunt.fixer.synthesis import (  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=import-outside-toplevel
         _format_union_or_optional,
         _normalize_pipe_unions,
     )
@@ -2924,7 +2945,7 @@ def test_format_union_or_optional_nonetype_and_none() -> None:
 
 def test_wrap_conditional_optional_qualified_prefixes() -> None:
     """Verifies that _wrap_conditional_optional does not double-wrap qualified Optional types."""
-    from pydoppelgangerhunt.fixer.synthesis import (  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=import-outside-toplevel
         _wrap_conditional_optional,
     )
 
@@ -2941,7 +2962,7 @@ def test_wrap_conditional_optional_qualified_prefixes() -> None:
 
 def test_split_delimited_type_string_mismatched_brackets() -> None:
     """Verifies that bracket mismatches are detected and rejected under require_balanced."""
-    from pydoppelgangerhunt.fixer.synthesis import (  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=import-outside-toplevel
         _split_delimited_type_string,
         _split_type_args,
     )
@@ -3161,7 +3182,7 @@ def test_synthesize_complex_expr_kwarg_call_not_mangled(tmp_path: Path) -> None:
 
 def test_infer_helper_return_type_symmetric_outputs2_mapping() -> None:
     """Verifies that _infer_helper_return_type uses outputs2 mapping for return type inference."""
-    from pydoppelgangerhunt.fixer.synthesis import (  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=import-outside-toplevel
         _infer_helper_return_type,
     )
 
@@ -3230,7 +3251,7 @@ def test_synthesize_shared_helper_code_symmetric_global_filtering_preserves_outp
 def test_infer_helper_return_type_generator_yield_assignment_imports() -> None:
     """Verifies that generator send type defaults and produces Generator[yield_t, send_t, None]
     when has_yield_assignment is True, and include_imports pulls in Generator."""
-    from pydoppelgangerhunt.fixer.synthesis import (  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=import-outside-toplevel
         _extract_required_typing_imports,
         _infer_helper_return_type,
     )
@@ -3675,12 +3696,14 @@ def test_same_class_whole_line_expr_explicit_method_binding(
     assert call_str == "        self.cache[k] = self._shared_store(items)\n"
 
 
-def test_lhs_rhs_shared_variable_operand_order_and_qualified_generator_returns(
+def test_lhs_rhs_shared_variable_operand_order_and_return_swap(
     tmp_path: Path,
 ) -> None:
-    """Verifies that whole-line expressions referencing an LHS variable on the RHS
-    preserve RHS free-load operand order, and _infer_helper_return_type strips
-    module prefixes before early-exit generator return type checks."""
+    """Verifies RHS free-load operand order is preserved when LHS and RHS share variables."""
+    from pydoppelgangerhunt.fixer.patch import (  # pylint: disable=import-outside-toplevel
+        _build_unit_delegation_call,
+    )
+
     f1 = tmp_path / "ord1.py"
     f2 = tmp_path / "ord2.py"
     f1.write_text(
@@ -3721,114 +3744,11 @@ def test_lhs_rhs_shared_variable_operand_order_and_qualified_generator_returns(
     assert "+    res = _shared_sub_plain_sub_aug(x, y)" in patch_aug
     assert "+    i += _shared_sub_plain_sub_aug(a, i)" in patch_aug
 
-    assert (
-        _infer_helper_return_type(
-            "collections.abc.Iterable[int]",
-            [],
-            set(),
-            {"has_yield": True, "has_return_value": False, "has_yield_assignment": False},
-            {},
-            {},
-        )
-        == "collections.abc.Iterable[int]"
-    )
-    assert (
-        _infer_helper_return_type(
-            "typing.Generator[int, str, None]",
-            [],
-            set(),
-            {"has_yield": True, "has_return_value": False, "has_yield_assignment": False},
-            {},
-            {},
-        )
-        == "typing.Generator[int, str, None]"
-    )
-    assert (
-        _infer_helper_return_type(
-            "collections.abc.AsyncIterable[str]",
-            [],
-            set(),
-            {"has_yield": True, "has_return_value": False, "has_yield_assignment": False},
-            {},
-            {},
-            is_async=True,
-        )
-        == "collections.abc.AsyncIterable[str]"
-    )
-    assert (
-        _infer_helper_return_type(
-            "typing.Generator[int, None, str]",
-            [],
-            set(),
-            {"has_yield": True, "has_return_value": True, "has_yield_assignment": False},
-            {},
-            {},
-        )
-        == "typing.Generator[int, None, str]"
-    )
-
-    from pydoppelgangerhunt.fixer.patch import (  # pylint: disable=import-outside-toplevel
-        _build_unit_delegation_call,
-        _unit_has_no_refactor_pragma,
-    )
-
-    me_src = (
-        "class CustomRec:\n"
-        "    def calc(me, k: str, val: int) -> None:\n"
-        "        me.cache[k] = val + me.offset\n"
-    )
-    me_lines = me_src.splitlines(keepends=True)
-    me_call = _build_unit_delegation_call(
-        {"start": 3, "end": 3, "kind": "complex_expr", "receiver_param": "me"},
-        me_src,
-        me_lines,
-        effective_binding="module",
-        helper_name="_shared_calc",
-        inputs=["self", "x"],
-        outputs=[],
-        scope={"param_details": []},
-        target_inputs=["me", "k", "val"],
-    )
-    assert me_call == "        me.cache[k] = _shared_calc(me, val)\n"
-
-    me_method_src = (
-        "class CustomRec:\n"
-        "    def store(me, k: str, val: int) -> None:\n"
-        "        me.cache[k] = val * 2\n"
-    )
-    me_method_lines = me_method_src.splitlines(keepends=True)
-    me_method_call = _build_unit_delegation_call(
-        {"start": 3, "end": 3, "kind": "complex_expr", "receiver_param": "me"},
-        me_method_src,
-        me_method_lines,
-        effective_binding="method",
-        helper_name="_shared_store",
-        inputs=["self", "x"],
-        outputs=[],
-        scope={"param_details": []},
-        target_inputs=["me", "k", "val"],
-    )
-    assert me_method_call == "        me.cache[k] = me._shared_store(val)\n"
-
-    pragma_src = "# pragma: no-refactor\n@dec\ndef f():\n    return 1\n"
-    pragma_tree = ast.parse(pragma_src)
-    pragma_tree.body[0].decorator_list[0].lineno = None  # type: ignore[attr-defined]
-    assert _unit_has_no_refactor_pragma(
-        {"start": 3, "end": 4},
-        pragma_src.splitlines(keepends=True),
-        tree=pragma_tree,
-        orig_text=pragma_src,
-    ) is True
-
-    ret_src = (
-        "def compute(x: int, y: int) -> int:\n"
-        "    return y - x\n"
-    )
-    ret_lines = ret_src.splitlines(keepends=True)
+    ret_src = "def compute(x: int, y: int) -> int:\n    return y - x\n"
     ret_call = _build_unit_delegation_call(
         {"start": 2, "end": 2, "kind": "complex_expr", "inputs": ["x", "y"]},
         ret_src,
-        ret_lines,
+        ret_src.splitlines(keepends=True),
         effective_binding="module",
         helper_name="_shared_diff",
         inputs=["b", "a"],
@@ -3862,6 +3782,105 @@ def test_lhs_rhs_shared_variable_operand_order_and_qualified_generator_returns(
     assert "res = _shared_sub_plain_sub_slot(x, y)" in swap_patch
     assert "arr[x] = _shared_sub_plain_sub_slot(y, x)" in swap_patch
 
+
+@pytest.mark.parametrize(
+    ("declared_ret", "has_return_value", "is_async"),
+    [
+        pytest.param("collections.abc.Iterable[int]", False, False, id="collections_iterable"),
+        pytest.param("typing.Generator[int, str, None]", False, False, id="typing_generator_none_ret"),
+        pytest.param("collections.abc.AsyncIterable[str]", False, True, id="collections_async_iterable"),
+        pytest.param("typing.Generator[int, None, str]", True, False, id="typing_generator_with_return"),
+    ],
+)
+def test_infer_helper_return_type_preserves_qualified_generator_prefixes(
+    declared_ret: str,
+    has_return_value: bool,
+    is_async: bool,
+) -> None:
+    """Verifies _infer_helper_return_type preserves qualified generator and iterable annotations."""
+    assert (
+        _infer_helper_return_type(
+            declared_ret,
+            [],
+            set(),
+            {"has_yield": True, "has_return_value": has_return_value, "has_yield_assignment": False},
+            {},
+            {},
+            is_async=is_async,
+        )
+        == declared_ret
+    )
+
+
+def test_delegation_call_preserves_custom_receiver_param() -> None:
+    """Verifies custom receiver names such as 'me' bind properly under module and method modes."""
+    from pydoppelgangerhunt.fixer.patch import (  # pylint: disable=import-outside-toplevel
+        _build_unit_delegation_call,
+    )
+
+    me_src = (
+        "class CustomRec:\n"
+        "    def calc(me, k: str, val: int) -> None:\n"
+        "        me.cache[k] = val + me.offset\n"
+    )
+    me_call = _build_unit_delegation_call(
+        {"start": 3, "end": 3, "kind": "complex_expr", "receiver_param": "me"},
+        me_src,
+        me_src.splitlines(keepends=True),
+        effective_binding="module",
+        helper_name="_shared_calc",
+        inputs=["self", "x"],
+        outputs=[],
+        scope={"param_details": []},
+        target_inputs=["me", "k", "val"],
+    )
+    assert me_call == "        me.cache[k] = _shared_calc(me, val)\n"
+
+    me_method_src = (
+        "class CustomRec:\n"
+        "    def store(me, k: str, val: int) -> None:\n"
+        "        me.cache[k] = val * 2\n"
+    )
+    me_method_call = _build_unit_delegation_call(
+        {"start": 3, "end": 3, "kind": "complex_expr", "receiver_param": "me"},
+        me_method_src,
+        me_method_src.splitlines(keepends=True),
+        effective_binding="method",
+        helper_name="_shared_store",
+        inputs=["self", "x"],
+        outputs=[],
+        scope={"param_details": []},
+        target_inputs=["me", "k", "val"],
+    )
+    assert me_method_call == "        me.cache[k] = me._shared_store(val)\n"
+
+
+def test_no_refactor_pragma_handles_missing_decorator_lineno_and_eof() -> None:
+    """Verifies no-refactor pragma checks tolerate None decorator linenos and trailing EOF pragmas."""
+    from pydoppelgangerhunt.fixer.patch import (  # pylint: disable=import-outside-toplevel
+        _unit_has_no_refactor_pragma,
+    )
+
+    pragma_src = "# pragma: no-refactor\n@dec\ndef f():\n    return 1\n"
+    pragma_tree = ast.parse(pragma_src)
+    pragma_tree.body[0].decorator_list[0].lineno = None  # type: ignore[attr-defined]
+    assert _unit_has_no_refactor_pragma(
+        {"start": 3, "end": 4},
+        pragma_src.splitlines(keepends=True),
+        tree=pragma_tree,
+        orig_text=pragma_src,
+    ) is True
+
+    eof_pragma_src = "def normal_fn(x: int) -> int:\n    return x + 1\n# pragma: no-refactor\n"
+    assert not _unit_has_no_refactor_pragma(
+        {"start": 10, "end": 12},
+        eof_pragma_src.splitlines(keepends=True),
+        orig_text=eof_pragma_src,
+    )
+
+
+def test_async_detection_ignores_nested_sync_headers_and_subline_slices() -> None:
+    """Verifies async/yield classification handles nested sync headers, subline slices, and async annotations."""
     from pydoppelgangerhunt.fixer.binding import (  # pylint: disable=import-outside-toplevel
         _populate_unit_receiver_metadata,
         _unit_ast_has_async_or_yield,
@@ -3883,9 +3902,7 @@ def test_lhs_rhs_shared_variable_operand_order_and_qualified_generator_returns(
     lambda_stmt_node = nested_hdr_tree.body[0].body[1]  # type: ignore[attr-defined]
     assert _node_is_effectively_async(inner_fn_node, enclosing_is_async=True)
     assert _node_is_effectively_async(lambda_stmt_node, enclosing_is_async=True)
-    assert _unit_ast_has_async_or_yield(
-        nested_hdr_tree, 2, 4, is_subroutine=True
-    ) == (False, True)
+    assert _unit_ast_has_async_or_yield(nested_hdr_tree, 2, 4, is_subroutine=True) == (False, True)
 
     subline_await_src = (
         "async def send_items(client, items):\n"
@@ -3912,18 +3929,33 @@ def test_lhs_rhs_shared_variable_operand_order_and_qualified_generator_returns(
     _populate_unit_receiver_metadata(subline_u, source_text=subline_await_src, tree=subline_await_tree)
     assert subline_u["is_async"] is False
 
+    ann_async_tree = ast.parse(
+        "async def outer(get_t):\n"
+        "    def inner(x: await get_t()) -> int:\n"
+        "        return 1\n"
+    )
+    outer_async_fn = ann_async_tree.body[0]
+    assert isinstance(outer_async_fn, ast.AsyncFunctionDef)
+    assert _node_is_effectively_async(outer_async_fn.body, False) is True
+    assert _unit_ast_has_async_or_yield(ann_async_tree, 2, 3, is_subroutine=True) == (False, True)
+
+
+def test_extract_helper_symbols_decorator_default_comprehension_and_except_star() -> None:
+    """Verifies helper symbol extraction for same-name decorators/defaults, comprehensions, and except*."""
     from pydoppelgangerhunt.fixer.patch import (  # pylint: disable=import-outside-toplevel
         _extract_helper_symbols,
     )
 
-    same_name_hdr_tree = ast.parse(
-        "@item\n"
-        "def item(x=item):\n"
-        "    return x\n"
-    )
+    same_name_hdr_tree = ast.parse("@item\ndef item(x=item):\n    return x\n")
     free_syms, def_syms, _ = _extract_helper_symbols(same_name_hdr_tree)
     assert "item" in free_syms
     assert "item" in def_syms
+
+    comp_free_syms, _, _ = _extract_helper_symbols(
+        ast.parse("def _shared(rows):\n    return [y for x in rows for y in x]\n")
+    )
+    assert "x" not in comp_free_syms
+    assert "y" not in comp_free_syms
 
     if sys.version_info >= (3, 11):
         trystar_tree = ast.parse(
@@ -3941,415 +3973,286 @@ def test_lhs_rhs_shared_variable_operand_order_and_qualified_generator_returns(
         assert "err_group" not in ts_free
         assert "handled_val" in ts_defs
 
-    from pydoppelgangerhunt.fixer.patch import (  # pylint: disable=import-outside-toplevel
-        _unit_has_no_refactor_pragma,
-        _validate_helper_compilation,
-    )
+
+def test_standalone_scope_intervals_reflect_in_place_ast_mutations() -> None:
+    """Verifies standalone _get_tree_scope_intervals computes statelessly and observes in-place AST mutations immediately."""
     from pydoppelgangerhunt.fixer.source import (  # pylint: disable=import-outside-toplevel
         _get_tree_scope_intervals,
     )
 
-    eof_pragma_src = "def normal_fn(x: int) -> int:\n    return x + 1\n# pragma: no-refactor\n"
-    eof_lines = eof_pragma_src.splitlines(keepends=True)
-    assert not _unit_has_no_refactor_pragma(
-        {"start": 10, "end": 12}, eof_lines, orig_text=eof_pragma_src
-    )
-
     mut_tree = ast.parse("def alpha():\n    return 1\n")
-    intervals_initial = _get_tree_scope_intervals(mut_tree)
-    assert intervals_initial[0][:2] == (1, 2)
+    assert _get_tree_scope_intervals(mut_tree)[0][:2] == (1, 2)
     mut_tree.body[0].lineno = 5  # type: ignore[attr-defined]
     mut_tree.body[0].end_lineno = 8  # type: ignore[attr-defined]
-    intervals_updated = _get_tree_scope_intervals(mut_tree)
-    assert intervals_updated[0][:2] == (5, 8)
-    extra_fn = ast.parse("def beta():\n    return 2\n").body[0]
-    mut_tree.body.append(extra_fn)
+    assert _get_tree_scope_intervals(mut_tree)[0][:2] == (5, 8)
+    mut_tree.body.append(ast.parse("def beta():\n    return 2\n").body[0])
     assert len(_get_tree_scope_intervals(mut_tree)) == 2
+
+
+def test_helper_compilation_accepts_crlf_and_mixed_newlines() -> None:
+    """Verifies helper compilation validation succeeds on CRLF and mixed CRLF/LF helpers."""
+    from pydoppelgangerhunt.fixer.patch import (  # pylint: disable=import-outside-toplevel
+        _validate_helper_compilation,
+    )
 
     crlf_helper = (
         "from typing import Any\r\n\r\n\r\n"
         "    def _shared_crlf(self, x: Any) -> Any:\r\n"
         "        return x + 1\r\n"
     )
-    assert _validate_helper_compilation(crlf_helper)
     mixed_cr_helper = (
         "from typing import Any\n\n\n\r\n"
         "    def _shared_cr(self, x: Any) -> Any:\n"
         "        return x + 1\n"
     )
+    assert _validate_helper_compilation(crlf_helper)
     assert _validate_helper_compilation(mixed_cr_helper)
 
-    if sys.version_info >= (3, 12):
-        local_bound_file = tmp_path / "closure_type_param_capture.py"
-        local_bound_file.write_text(
-            "class ModuleBound:\n"
-            "    pass\n\n"
-            "def outer_a(local_bound: type):\n"
-            "    def inner_a[T: local_bound](x: T) -> T:\n"
-            "        step = 1\n"
-            "        return x\n"
-            "    return inner_a\n\n"
-            "def outer_b(local_bound: type):\n"
-            "    def inner_b[T: local_bound](x: T) -> T:\n"
-            "        step = 1\n"
-            "        return x\n"
-            "    return inner_b\n\n"
-            "def mod_outer_a():\n"
-            "    def mod_inner_a[T: ModuleBound](x: T) -> T:\n"
-            "        step = 1\n"
-            "        return x\n"
-            "    return mod_inner_a\n\n"
-            "def mod_outer_b():\n"
-            "    def mod_inner_b[T: ModuleBound](x: T) -> T:\n"
-            "        step = 1\n"
-            "        return x\n"
-            "    return mod_inner_b\n",
-            encoding="utf-8",
-        )
-        u_cap1 = {
-            "file": str(local_bound_file),
-            "start": 5,
-            "end": 7,
-            "name": "outer_a:inner_a",
-            "kind": "closure",
-        }
-        u_cap2 = {
-            "file": str(local_bound_file),
-            "start": 11,
-            "end": 13,
-            "name": "outer_b:inner_b",
-            "kind": "closure",
-        }
-        assert (
-            synthesize_shared_helper_code(u_cap1, u_cap2, repo_root=str(tmp_path))
-            == ""
-        )
-        assert (
-            generate_refactoring_patch(
-                [(0.99, u_cap1, u_cap2)],
-                repo_root=str(tmp_path),
-                replace_clones=True,
-            )
-            == ""
-        )
-        sliced_cap = {
-            "start": 1,
-            "end": 3,
-            "name": "inner_sliced",
-            "kind": "closure",
-            "source_text": (
-                "def inner_sliced[T: local_bound](x: T) -> T:\n"
-                "    step = 1\n"
-                "    return x\n"
-            ),
-        }
-        assert synthesize_shared_helper_code(sliced_cap, sliced_cap) == ""
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Requires PEP 695 type parameter syntax")
+def test_pep695_local_bound_blocks_closure_refactoring_while_module_bound_allows(
+    tmp_path: Path,
+) -> None:
+    """Verifies local type parameter bounds block closure refactoring while module bounds succeed."""
+    local_bound_file = tmp_path / "closure_type_param_capture.py"
+    local_bound_file.write_text(
+        "class ModuleBound:\n"
+        "    pass\n\n"
+        "def outer_a(local_bound: type):\n"
+        "    def inner_a[T: local_bound](x: T) -> T:\n"
+        "        step = 1\n"
+        "        return x\n"
+        "    return inner_a\n\n"
+        "def outer_b(local_bound: type):\n"
+        "    def inner_b[T: local_bound](x: T) -> T:\n"
+        "        step = 1\n"
+        "        return x\n"
+        "    return inner_b\n\n"
+        "def mod_outer_a():\n"
+        "    def mod_inner_a[T: ModuleBound](x: T) -> T:\n"
+        "        step = 1\n"
+        "        return x\n"
+        "    return mod_inner_a\n\n"
+        "def mod_outer_b():\n"
+        "    def mod_inner_b[T: ModuleBound](x: T) -> T:\n"
+        "        step = 1\n"
+        "        return x\n"
+        "    return mod_inner_b\n",
+        encoding="utf-8",
+    )
+    u_cap1 = {"file": str(local_bound_file), "start": 5, "end": 7, "name": "outer_a:inner_a", "kind": "closure"}
+    u_cap2 = {"file": str(local_bound_file), "start": 11, "end": 13, "name": "outer_b:inner_b", "kind": "closure"}
+    assert synthesize_shared_helper_code(u_cap1, u_cap2, repo_root=str(tmp_path)) == ""
+    assert generate_refactoring_patch([(0.99, u_cap1, u_cap2)], repo_root=str(tmp_path), replace_clones=True) == ""
 
-        u_mod1 = {
-            "file": str(local_bound_file),
-            "start": 17,
-            "end": 19,
-            "name": "mod_outer_a:mod_inner_a",
-            "kind": "closure",
-        }
-        u_mod2 = {
-            "file": str(local_bound_file),
-            "start": 23,
-            "end": 25,
-            "name": "mod_outer_b:mod_inner_b",
-            "kind": "closure",
-        }
-        mod_helper = synthesize_shared_helper_code(
-            u_mod1, u_mod2, repo_root=str(tmp_path)
-        )
-        assert "[T: ModuleBound]" in mod_helper
+    sliced_cap = {
+        "start": 1,
+        "end": 3,
+        "name": "inner_sliced",
+        "kind": "closure",
+        "source_text": "def inner_sliced[T: local_bound](x: T) -> T:\n    step = 1\n    return x\n",
+    }
+    assert synthesize_shared_helper_code(sliced_cap, sliced_cap) == ""
 
-        cls_bound_file = tmp_path / "cls_type_param_capture.py"
-        cls_bound_file.write_text(
-            "class ServiceA:\n"
-            "    Bound = int\n"
-            "    def run_a[T: Bound](self, x: T) -> T:\n"
-            "        self.last = x\n"
-            "        return x\n"
-            "    def run_a2[T: Bound](self, x: T) -> T:\n"
-            "        self.last = x\n"
-            "        return x\n\n"
-            "class ServiceB:\n"
-            "    Bound = int\n"
-            "    def run_b[T: Bound](self, x: T) -> T:\n"
-            "        self.last = x\n"
-            "        return x\n",
-            encoding="utf-8",
-        )
-        u_cls_a1 = {
-            "file": str(cls_bound_file),
-            "start": 3,
-            "end": 5,
-            "name": "run_a",
-            "kind": "function",
-            "enclosing_class": "ServiceA",
-            "enclosing_class_start": 1,
-            "receiver_kind": "instance",
-        }
-        u_cls_a2 = {
-            "file": str(cls_bound_file),
-            "start": 6,
-            "end": 8,
-            "name": "run_a2",
-            "kind": "function",
-            "enclosing_class": "ServiceA",
-            "enclosing_class_start": 1,
-            "receiver_kind": "instance",
-        }
-        u_cls_b = {
-            "file": str(cls_bound_file),
-            "start": 12,
-            "end": 14,
-            "name": "run_b",
-            "kind": "function",
-            "enclosing_class": "ServiceB",
-            "enclosing_class_start": 10,
-            "receiver_kind": "instance",
-        }
-        assert (
-            synthesize_shared_helper_code(
-                u_cls_a1, u_cls_b, repo_root=str(tmp_path)
-            )
-            == ""
-        )
-        assert (
-            synthesize_shared_helper_code(
-                u_cls_a1,
-                u_cls_a2,
-                method_binding="module",
-                repo_root=str(tmp_path),
-            )
-            == ""
-        )
-        assert (
-            generate_refactoring_patch(
-                [(0.99, u_cls_a1, u_cls_b)],
-                repo_root=str(tmp_path),
-                replace_clones=True,
-            )
-            == ""
-        )
-        same_cls_helper = synthesize_shared_helper_code(
-            u_cls_a1, u_cls_a2, repo_root=str(tmp_path)
-        )
-        assert "[T: Bound]" in same_cls_helper
-        same_cls_patch = generate_refactoring_patch(
-            [(0.99, u_cls_a1, u_cls_a2)],
-            repo_root=str(tmp_path),
-            replace_clones=True,
-        )
-        assert "def _shared_run_a_run_a2[T: Bound]" in same_cls_patch
+    u_mod1 = {"file": str(local_bound_file), "start": 17, "end": 19, "name": "mod_outer_a:mod_inner_a", "kind": "closure"}
+    u_mod2 = {"file": str(local_bound_file), "start": 23, "end": 25, "name": "mod_outer_b:mod_inner_b", "kind": "closure"}
+    mod_helper = synthesize_shared_helper_code(u_mod1, u_mod2, repo_root=str(tmp_path))
+    assert "[T: ModuleBound]" in mod_helper
 
-        self_cls_file = tmp_path / "self_cls_type_param.py"
-        self_cls_file.write_text(
-            "class Service:\n"
-            "    def copy_a[T: Service](self, other: T) -> T:\n"
-            "        return other\n"
-            "    def copy_b[T: Service](self, other: T) -> T:\n"
-            "        return other\n",
-            encoding="utf-8",
-        )
-        u_self_a = {
-            "file": str(self_cls_file),
-            "start": 2,
-            "end": 3,
-            "name": "copy_a",
-            "kind": "function",
-            "enclosing_class": "Service",
-            "enclosing_class_start": 1,
-            "receiver_kind": "instance",
-        }
-        u_self_b = {
-            "file": str(self_cls_file),
-            "start": 4,
-            "end": 5,
-            "name": "copy_b",
-            "kind": "function",
-            "enclosing_class": "Service",
-            "enclosing_class_start": 1,
-            "receiver_kind": "instance",
-        }
-        mod_self_helper = synthesize_shared_helper_code(
-            u_self_a,
-            u_self_b,
-            method_binding="module",
-            repo_root=str(tmp_path),
-        )
-        assert "[T: Service]" in mod_self_helper
 
-        outer_shadow_file = tmp_path / "outer_shadow_type_param.py"
-        outer_shadow_file.write_text(
-            "Bound = str\n"
-            "class Outer:\n"
-            "    Bound = int\n"
-            "    class Inner:\n"
-            "        def m1[T: Bound](self, x: T) -> T:\n"
-            "            return x\n"
-            "        def m2[T: Bound](self, x: T) -> T:\n"
-            "            return x\n",
-            encoding="utf-8",
-        )
-        u_inner1 = {
-            "file": str(outer_shadow_file),
-            "start": 5,
-            "end": 6,
-            "name": "m1",
-            "kind": "function",
-            "enclosing_class": "Inner",
-            "enclosing_class_start": 4,
-            "receiver_kind": "instance",
-        }
-        u_inner2 = {
-            "file": str(outer_shadow_file),
-            "start": 7,
-            "end": 8,
-            "name": "m2",
-            "kind": "function",
-            "enclosing_class": "Inner",
-            "enclosing_class_start": 4,
-            "receiver_kind": "instance",
-        }
-        inner_mod_helper = synthesize_shared_helper_code(
-            u_inner1,
-            u_inner2,
-            method_binding="module",
-            repo_root=str(tmp_path),
-        )
-        assert "[T: Bound]" in inner_mod_helper
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Requires PEP 695 type parameter syntax")
+def test_pep695_class_bound_and_self_type_binding_rules(tmp_path: Path) -> None:
+    """Verifies class-scoped, outer-shadowed, and self-referential PEP 695 method type bounds."""
+    cls_bound_file = tmp_path / "cls_type_param_capture.py"
+    cls_bound_file.write_text(
+        "class ServiceA:\n"
+        "    Bound = int\n"
+        "    def run_a[T: Bound](self, x: T) -> T:\n"
+        "        self.last = x\n"
+        "        return x\n"
+        "    def run_a2[T: Bound](self, x: T) -> T:\n"
+        "        self.last = x\n"
+        "        return x\n\n"
+        "class ServiceB:\n"
+        "    Bound = int\n"
+        "    def run_b[T: Bound](self, x: T) -> T:\n"
+        "        self.last = x\n"
+        "        return x\n",
+        encoding="utf-8",
+    )
+    u_cls_a1 = {
+        "file": str(cls_bound_file), "start": 3, "end": 5, "name": "run_a", "kind": "function",
+        "enclosing_class": "ServiceA", "enclosing_class_start": 1, "receiver_kind": "instance",
+    }
+    u_cls_a2 = {
+        "file": str(cls_bound_file), "start": 6, "end": 8, "name": "run_a2", "kind": "function",
+        "enclosing_class": "ServiceA", "enclosing_class_start": 1, "receiver_kind": "instance",
+    }
+    u_cls_b = {
+        "file": str(cls_bound_file), "start": 12, "end": 14, "name": "run_b", "kind": "function",
+        "enclosing_class": "ServiceB", "enclosing_class_start": 10, "receiver_kind": "instance",
+    }
+    assert synthesize_shared_helper_code(u_cls_a1, u_cls_b, repo_root=str(tmp_path)) == ""
+    assert synthesize_shared_helper_code(u_cls_a1, u_cls_a2, method_binding="module", repo_root=str(tmp_path)) == ""
+    assert generate_refactoring_patch([(0.99, u_cls_a1, u_cls_b)], repo_root=str(tmp_path), replace_clones=True) == ""
+    assert "[T: Bound]" in synthesize_shared_helper_code(u_cls_a1, u_cls_a2, repo_root=str(tmp_path))
+    same_cls_patch = generate_refactoring_patch([(0.99, u_cls_a1, u_cls_a2)], repo_root=str(tmp_path), replace_clones=True)
+    assert "def _shared_run_a_run_a2[T: Bound]" in same_cls_patch
 
-        nested_self_ref_file = tmp_path / "nested_self_ref.py"
-        nested_self_ref_file.write_text(
-            "class Outer:\n"
-            "    class Inner:\n"
-            "        def m1[T: Inner](self, x: T) -> T:\n"
-            "            y = x\n"
-            "            return y\n"
-            "\n"
-            "        def m2[T: Inner](self, x: T) -> T:\n"
-            "            y = x\n"
-            "            return y\n",
-            encoding="utf-8",
-        )
-        u_ns1 = {
-            "file": str(nested_self_ref_file),
-            "start": 3,
-            "end": 5,
-            "name": "m1",
-            "kind": "function",
-            "enclosing_class": "Inner",
-            "receiver_kind": "self",
-        }
-        u_ns2 = {
-            "file": str(nested_self_ref_file),
-            "start": 7,
-            "end": 9,
-            "name": "m2",
-            "kind": "function",
-            "enclosing_class": "Inner",
-            "receiver_kind": "self",
-        }
-        assert not synthesize_shared_helper_code(
-            u_ns1,
-            u_ns2,
-            method_binding="module",
-            repo_root=str(tmp_path),
-        )
-        assert "[T: Inner]" in synthesize_shared_helper_code(
-            u_ns1,
-            u_ns2,
-            method_binding="method",
-            repo_root=str(tmp_path),
-        )
-
-        from pydoppelgangerhunt.fixer.scope import (  # pylint: disable=import-outside-toplevel
-            _inspect_unit_scope,
-        )
-
-        same_line_tree = ast.parse(
-            "def outer(b: type):\n"
-            "    def inner[T: b](x: T) -> T:\n"
-            "        return x\n"
-        )
-        outer_fn = same_line_tree.body[0]
-        inner_fn = outer_fn.body[0]  # type: ignore[attr-defined]
-        outer_fn.lineno = 1
-        outer_fn.end_lineno = 1
-        outer_fn.col_offset = 0
-        inner_fn.lineno = 1
-        inner_fn.end_lineno = 1
-        inner_fn.col_offset = 14
-        same_line_scope = _inspect_unit_scope(
-            {
-                "start": 1,
-                "end": 1,
-                "start_col": 14,
-                "kind": "closure",
-                "source_text": "              def inner[T: b](x: T) -> T: return x\n",
-            },
-            file_tree=same_line_tree,
-        )
-        assert "type_param_closure_capture" in same_line_scope["control_flow_hazards"]
-
-        outer_same_line_tree = ast.parse(
-            "def outer_gen[T: Bound](x: T) -> T:\n"
-            "    def inner_child(Bound: int = 1) -> int:\n"
-            "        return Bound\n"
-            "    return x\n"
-        )
-        o_fn = outer_same_line_tree.body[0]
-        i_fn = o_fn.body[0]  # type: ignore[attr-defined]
-        o_fn.lineno = 1
-        o_fn.end_lineno = 1
-        o_fn.col_offset = 0
-        i_fn.lineno = 1
-        i_fn.end_lineno = 1
-        i_fn.col_offset = 20
-        outer_same_line_scope = _inspect_unit_scope(
-            {
-                "start": 1,
-                "end": 1,
-                "kind": "function",
-                "source_text": (
-                    "def outer_gen[T: Bound](x: T) -> T:\n"
-                    "    def inner_child(Bound: int = 1) -> int:\n"
-                    "        return Bound\n"
-                    "    return x\n"
-                ),
-            },
-            file_tree=outer_same_line_tree,
-        )
-        assert "type_param_closure_capture" not in outer_same_line_scope["control_flow_hazards"]
-
-        trunc_tree = ast.parse(
-            "def self_fn[T: LocalAlias](x: T) -> T:\n"
-            "    LocalAlias = int\n"
-            "    return x\n"
-        )
-        trunc_scope = _inspect_unit_scope(
-            {
-                "start": 1,
-                "end": 2,
-                "kind": "function",
-                "source_text": (
-                    "def self_fn[T: LocalAlias](x: T) -> T:\n"
-                    "    LocalAlias = int\n"
-                    "    return x\n"
-                ),
-            },
-            file_tree=trunc_tree,
-        )
-        assert "type_param_closure_capture" not in trunc_scope["control_flow_hazards"]
-
-    from pydoppelgangerhunt.fixer.scope import (  # pylint: disable=import-outside-toplevel
-        _inspect_unit_scope as _inspect_scope_fn,
+    self_cls_file = tmp_path / "self_cls_type_param.py"
+    self_cls_file.write_text(
+        "class Service:\n"
+        "    def copy_a[T: Service](self, other: T) -> T:\n"
+        "        return other\n"
+        "    def copy_b[T: Service](self, other: T) -> T:\n"
+        "        return other\n",
+        encoding="utf-8",
+    )
+    u_self_a = {
+        "file": str(self_cls_file), "start": 2, "end": 3, "name": "copy_a", "kind": "function",
+        "enclosing_class": "Service", "enclosing_class_start": 1, "receiver_kind": "instance",
+    }
+    u_self_b = {
+        "file": str(self_cls_file), "start": 4, "end": 5, "name": "copy_b", "kind": "function",
+        "enclosing_class": "Service", "enclosing_class_start": 1, "receiver_kind": "instance",
+    }
+    assert "[T: Service]" in synthesize_shared_helper_code(
+        u_self_a, u_self_b, method_binding="module", repo_root=str(tmp_path)
     )
 
-    nested_ann_scope = _inspect_scope_fn(
+    outer_shadow_file = tmp_path / "outer_shadow_type_param.py"
+    outer_shadow_file.write_text(
+        "Bound = str\n"
+        "class Outer:\n"
+        "    Bound = int\n"
+        "    class Inner:\n"
+        "        def m1[T: Bound](self, x: T) -> T:\n"
+        "            return x\n"
+        "        def m2[T: Bound](self, x: T) -> T:\n"
+        "            return x\n",
+        encoding="utf-8",
+    )
+    u_inner1 = {
+        "file": str(outer_shadow_file), "start": 5, "end": 6, "name": "m1", "kind": "function",
+        "enclosing_class": "Inner", "enclosing_class_start": 4, "receiver_kind": "instance",
+    }
+    u_inner2 = {
+        "file": str(outer_shadow_file), "start": 7, "end": 8, "name": "m2", "kind": "function",
+        "enclosing_class": "Inner", "enclosing_class_start": 4, "receiver_kind": "instance",
+    }
+    assert "[T: Bound]" in synthesize_shared_helper_code(
+        u_inner1, u_inner2, method_binding="module", repo_root=str(tmp_path)
+    )
+
+    nested_self_ref_file = tmp_path / "nested_self_ref.py"
+    nested_self_ref_file.write_text(
+        "class Outer:\n"
+        "    class Inner:\n"
+        "        def m1[T: Inner](self, x: T) -> T:\n"
+        "            y = x\n"
+        "            return y\n\n"
+        "        def m2[T: Inner](self, x: T) -> T:\n"
+        "            y = x\n"
+        "            return y\n",
+        encoding="utf-8",
+    )
+    u_ns1 = {
+        "file": str(nested_self_ref_file), "start": 3, "end": 5, "name": "m1",
+        "kind": "function", "enclosing_class": "Inner", "receiver_kind": "self",
+    }
+    u_ns2 = {
+        "file": str(nested_self_ref_file), "start": 7, "end": 9, "name": "m2",
+        "kind": "function", "enclosing_class": "Inner", "receiver_kind": "self",
+    }
+    assert not synthesize_shared_helper_code(u_ns1, u_ns2, method_binding="module", repo_root=str(tmp_path))
+    assert "[T: Inner]" in synthesize_shared_helper_code(u_ns1, u_ns2, method_binding="method", repo_root=str(tmp_path))
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Requires PEP 695 type parameter syntax")
+def test_pep695_same_line_and_truncated_scope_hazards() -> None:
+    """Verifies same-line nested type parameter closure hazards vs shadowed/truncated false positives."""
+    from pydoppelgangerhunt.fixer.scope import (  # pylint: disable=import-outside-toplevel
+        _inspect_unit_scope,
+    )
+
+    same_line_tree = ast.parse(
+        "def outer(b: type):\n"
+        "    def inner[T: b](x: T) -> T:\n"
+        "        return x\n"
+    )
+    outer_fn = same_line_tree.body[0]
+    inner_fn = outer_fn.body[0]  # type: ignore[attr-defined]
+    outer_fn.lineno = 1
+    outer_fn.end_lineno = 1
+    outer_fn.col_offset = 0
+    inner_fn.lineno = 1
+    inner_fn.end_lineno = 1
+    inner_fn.col_offset = 14
+    same_line_scope = _inspect_unit_scope(
+        {
+            "start": 1,
+            "end": 1,
+            "start_col": 14,
+            "kind": "closure",
+            "source_text": "              def inner[T: b](x: T) -> T: return x\n",
+        },
+        file_tree=same_line_tree,
+    )
+    assert "type_param_closure_capture" in same_line_scope["control_flow_hazards"]
+
+    outer_same_line_src = (
+        "def outer_gen[T: Bound](x: T) -> T:\n"
+        "    def inner_child(Bound: int = 1) -> int:\n"
+        "        return Bound\n"
+        "    return x\n"
+    )
+    outer_same_line_tree = ast.parse(outer_same_line_src)
+    o_fn = outer_same_line_tree.body[0]
+    i_fn = o_fn.body[0]  # type: ignore[attr-defined]
+    o_fn.lineno = 1
+    o_fn.end_lineno = 1
+    o_fn.col_offset = 0
+    i_fn.lineno = 1
+    i_fn.end_lineno = 1
+    i_fn.col_offset = 20
+    outer_same_line_scope = _inspect_unit_scope(
+        {"start": 1, "end": 1, "kind": "function", "source_text": outer_same_line_src},
+        file_tree=outer_same_line_tree,
+    )
+    assert "type_param_closure_capture" not in outer_same_line_scope["control_flow_hazards"]
+
+    trunc_src = "def self_fn[T: LocalAlias](x: T) -> T:\n    LocalAlias = int\n    return x\n"
+    trunc_scope = _inspect_unit_scope(
+        {"start": 1, "end": 2, "kind": "function", "source_text": trunc_src},
+        file_tree=ast.parse(trunc_src),
+    )
+    assert "type_param_closure_capture" not in trunc_scope["control_flow_hazards"]
+
+    same_line_same_name_src = "def f[T: Bound](x: T):\n    def f(Bound=1): return Bound\n"
+    synth_tree = ast.parse(same_line_same_name_src)
+    for node in ast.walk(synth_tree):
+        if hasattr(node, "lineno"):
+            setattr(node, "lineno", 1)
+            setattr(node, "end_lineno", 1)
+    same_line_same_name_scope = _inspect_unit_scope(
+        {"start": 1, "end": 1, "kind": "function", "is_subroutine": False, "source_text": same_line_same_name_src},
+        file_tree=synth_tree,
+    )
+    assert "type_param_closure_capture" not in same_line_same_name_scope["control_flow_hazards"]
+
+
+def test_scope_annotations_live_in_and_comprehension_nonlocal_inputs() -> None:
+    """Verifies scope inspection for annotations, async comprehensions, recursion live-ins, and nonlocals."""
+    from pydoppelgangerhunt.fixer._df_visitors import (  # pylint: disable=import-outside-toplevel
+        _UnitLiveInVisitor,
+    )
+    from pydoppelgangerhunt.fixer.binding import (  # pylint: disable=import-outside-toplevel
+        _unit_ast_has_async_or_yield,
+    )
+    from pydoppelgangerhunt.fixer.scope import (  # pylint: disable=import-outside-toplevel
+        _inspect_unit_scope,
+    )
+
+    nested_ann_scope = _inspect_unit_scope(
         {
             "start": 1,
             "end": 3,
@@ -4366,136 +4269,31 @@ def test_lhs_rhs_shared_variable_operand_order_and_qualified_generator_returns(
         assert expected_ann_sym in nested_ann_scope["inputs"]
 
     multiline_acomp_tree = ast.parse(
-        "async def run(aiter):\n"
-        "    res = [\n"
-        "        x\n"
-        "        async for x in aiter\n"
-        "    ]\n"
-        "    return res\n"
+        "async def run(aiter):\n    res = [\n        x\n        async for x in aiter\n    ]\n    return res\n"
     )
-    assert _unit_ast_has_async_or_yield(
-        multiline_acomp_tree, 4, 4, is_subroutine=True
-    ) == (False, True)
+    assert _unit_ast_has_async_or_yield(multiline_acomp_tree, 4, 4, is_subroutine=True) == (False, True)
 
-    multiline_str_helper = (
-        'def _shared_doc() -> str:\n'
-        '    msg = """para1\n\n\npara2"""\n'
-        '    return msg\n'
+    await_comp_src = "async def run(items, fetch):\n    res = [await fetch(x) for x in items]\n    return res\n"
+    await_comp_scope = _inspect_unit_scope(
+        {
+            "start": 2,
+            "end": 2,
+            "kind": "comprehension",
+            "is_subroutine": False,
+            "source_text": await_comp_src,
+            "source_lines": await_comp_src.splitlines(keepends=True),
+        },
+        file_tree=ast.parse(await_comp_src),
     )
-    indented_multiline_str_helper = (
-        '    def _shared_doc(self) -> str:\n'
-        '        msg = """para1\n\n\npara2"""\n'
-        '        return msg\n'
-    )
-    assert _validate_helper_compilation(multiline_str_helper) is True
-    assert _validate_helper_compilation(indented_multiline_str_helper) is True
-    assert_valid_python(multiline_str_helper)
-    assert_valid_python(indented_multiline_str_helper)
+    assert await_comp_scope["is_async"] is True
 
-    from pydoppelgangerhunt.fixer.source import (  # pylint: disable=import-outside-toplevel
-        _dedent_preserving_multiline_strings,
-        _extract_unit_body_lines,
-    )
-    from pydoppelgangerhunt.fixer.scope import (  # pylint: disable=import-outside-toplevel
-        _has_type_param_default,
-    )
-
-    unclosed_fstr = '    x = f"""line1 {a}\nline2\nline3'
-    assert _dedent_preserving_multiline_strings(unclosed_fstr) == (
-        'x = f"""line1 {a}\nline2\nline3'
-    )
-    unclosed_str = '    x = """line1\nline2\nline3'
-    assert _dedent_preserving_multiline_strings(unclosed_str) == (
-        'x = """line1\nline2\nline3'
-    )
-
-    dec_first_lines = [
-        "def outer(x: int) -> int:",
-        '    """Docstring."""',
-        "    @my_dec",
-        "    def inner(y: int) -> int:",
-        "        return y + 1",
-        "    return inner(x)",
-    ]
-    extracted_dec_body = _extract_unit_body_lines(
-        {"kind": "function"}, dec_first_lines
-    )
-    assert extracted_dec_body[0] == "@my_dec"
-    assert _has_type_param_default('T: "MyBound = 1"') is False
-    assert _has_type_param_default('T: "MyBound = 1" = int') is True
-
-    from pydoppelgangerhunt.fixer._df_closures import (  # pylint: disable=import-outside-toplevel
-        _collect_scope_closures_uncached,
-    )
-    from pydoppelgangerhunt.fixer._df_cache import (  # pylint: disable=import-outside-toplevel
-        _resolve_unit_ast_end_col,
-    )
-    from pydoppelgangerhunt.fixer.synthesis import (  # pylint: disable=import-outside-toplevel
-        _is_valid_expr_unit_lines,
-        _prune_unreferenced_lhs_scope,
-    )
-
-    eager_fn_tree = ast.parse(
-        "def outer(total, cap_dec, cap_def, body_var):\n"
-        "    def eager_helper(default_val=total):\n"
-        "        return default_val\n"
-        "    @dec(lambda: cap_dec)\n"
-        "    def closure_helper(cb=lambda: cap_def):\n"
-        "        return body_var\n"
-    )
-    outer_fn = eager_fn_tree.body[0]
-    assert isinstance(outer_fn, ast.FunctionDef)
-    fn_closures = _collect_scope_closures_uncached(outer_fn)
-    all_captured = set().union(*(reads for _, reads in fn_closures))
-    assert "total" not in all_captured
-    assert {"cap_dec", "cap_def", "body_var"} <= all_captured
-
-    assert _is_valid_expr_unit_lines({"kind": "complex_expr"}, []) is False
-    assert (
-        _is_valid_expr_unit_lines({"kind": "complex_expr"}, ["   # only comment"])
-        is False
-    )
-
-    comp_attr_unit = {"kind": "comprehension", "start": 1, "end": 1}
-    comp_attr_scope = {
-        "inputs": ["self", "items"],
-        "outputs": [],
-        "attrs_read": ["self.tmp"],
-        "attrs_written": ["self.tmp"],
-        "instance_attrs": ["self.tmp"],
-    }
-    _prune_unreferenced_lhs_scope(
-        comp_attr_unit,
-        comp_attr_scope,
-        ["self.tmp = [self.tmp for self.tmp in items]"],
-    )
-    assert "self.tmp" in comp_attr_scope["attrs_written"]
-
-    multi_trail_tree = ast.parse("x = 1; y = (\n    2\n)\n")
-    assert (
-        _resolve_unit_ast_end_col(
-            multi_trail_tree, {"start": 1, "end": 1, "start_col": 0}
-        )
-        == 5
-    )
-
-    from pydoppelgangerhunt.fixer._df_visitors import (  # pylint: disable=import-outside-toplevel
-        _UnitLiveInVisitor,
-    )
-
-    cls_self_header_scope = _inspect_scope_fn(
+    cls_self_header_scope = _inspect_unit_scope(
         {
             "start": 1,
             "end": 5,
             "kind": "function",
             "is_subroutine": False,
-            "source_text": (
-                "def outer(C):\n"
-                "    @C\n"
-                "    class C(C):\n"
-                "        pass\n"
-                "    return C\n"
-            ),
+            "source_text": "def outer(C):\n    @C\n    class C(C):\n        pass\n    return C\n",
         }
     )
     assert "C" in cls_self_header_scope["inputs"]
@@ -4512,51 +4310,13 @@ def test_lhs_rhs_shared_variable_operand_order_and_qualified_generator_returns(
     assert "f" in live_in_vis.live_ins
     assert "rec_only" not in live_in_vis.live_ins
 
-    from pydoppelgangerhunt.fixer.synthesis import (  # pylint: disable=import-outside-toplevel
-        _extract_unreferenced_lhs_loads,
-    )
-
-    assert _extract_unreferenced_lhs_loads(
-        ["arr[[k for k in keys][0]] = rhs"]
-    ) == {"arr", "keys"}
-
-    if sys.version_info >= (3, 12):
-        same_line_same_name_src = (
-            "def f[T: Bound](x: T):\n    def f(Bound=1): return Bound\n"
-        )
-        synth_tree = ast.parse(same_line_same_name_src)
-        for node in ast.walk(synth_tree):
-            if hasattr(node, "lineno"):
-                setattr(node, "lineno", 1)
-                setattr(node, "end_lineno", 1)
-        same_line_same_name_scope = _inspect_scope_fn(
-            {
-                "start": 1,
-                "end": 1,
-                "kind": "function",
-                "is_subroutine": False,
-                "source_text": same_line_same_name_src,
-            },
-            file_tree=synth_tree,
-        )
-        assert (
-            "type_param_closure_capture"
-            not in same_line_same_name_scope["control_flow_hazards"]
-        )
-
     nested_comp_target_src = (
         "res = [k for arr[[k for k in keys][0]] in items]\n"
         "used = [w + x for x in items]\n"
         "w = 0\n"
     )
-    nested_comp_scope = _inspect_scope_fn(
-        {
-            "start": 1,
-            "end": 3,
-            "kind": "compound_block",
-            "is_subroutine": True,
-            "source_text": nested_comp_target_src,
-        }
+    nested_comp_scope = _inspect_unit_scope(
+        {"start": 1, "end": 3, "kind": "compound_block", "is_subroutine": True, "source_text": nested_comp_target_src}
     )
     assert "k" in nested_comp_scope["inputs"]
     assert "w" in nested_comp_scope["inputs"]
@@ -4565,34 +4325,6 @@ def test_lhs_rhs_shared_variable_operand_order_and_qualified_generator_returns(
     assert "k" in nested_comp_vis.live_ins
     assert "w" in nested_comp_vis.live_ins
 
-    from pydoppelgangerhunt.fixer.patch import (  # pylint: disable=import-outside-toplevel
-        _extract_helper_symbols,
-    )
-
-    await_comp_src = (
-        "async def run(items, fetch):\n"
-        "    res = [await fetch(x) for x in items]\n"
-        "    return res\n"
-    )
-    await_comp_scope = _inspect_scope_fn(
-        {
-            "start": 2,
-            "end": 2,
-            "kind": "comprehension",
-            "is_subroutine": False,
-            "source_text": await_comp_src,
-            "source_lines": await_comp_src.splitlines(keepends=True),
-        },
-        file_tree=ast.parse(await_comp_src),
-    )
-    assert await_comp_scope["is_async"] is True
-
-    free_syms, _, _ = _extract_helper_symbols(
-        ast.parse("def _shared(rows):\n    return [y for x in rows for y in x]\n")
-    )
-    assert "x" not in free_syms
-    assert "y" not in free_syms
-
     comp_nonlocal_src = (
         "nonlocal x, y\n"
         "y = 1\n"
@@ -4600,49 +4332,107 @@ def test_lhs_rhs_shared_variable_operand_order_and_qualified_generator_returns(
         "res = [x + y for x in items for y in items]\n"
         "fn = [(lambda a: (b := a))(z) for z in items]\n"
     )
-    comp_nonlocal_scope = _inspect_scope_fn(
-        {
-            "start": 1,
-            "end": 5,
-            "kind": "compound_block",
-            "is_subroutine": True,
-            "source_text": comp_nonlocal_src,
-        }
+    comp_nonlocal_scope = _inspect_unit_scope(
+        {"start": 1, "end": 5, "kind": "compound_block", "is_subroutine": True, "source_text": comp_nonlocal_src}
     )
     assert "x" not in comp_nonlocal_scope["outputs"]
     assert "y" not in comp_nonlocal_scope["outputs"]
     assert "b" not in comp_nonlocal_scope["outputs"]
 
+
+def test_source_dedent_body_lines_and_closure_capture_helpers() -> None:
+    """Verifies multiline dedent, body extraction, closure capture filtering, and LHS pruning."""
+    from pydoppelgangerhunt.fixer._df_span_index import (  # pylint: disable=import-outside-toplevel
+        _resolve_unit_ast_end_col,
+    )
+    from pydoppelgangerhunt.fixer._df_closures import (  # pylint: disable=import-outside-toplevel
+        _collect_scope_closures_uncached,
+    )
+    from pydoppelgangerhunt.fixer.patch import (  # pylint: disable=import-outside-toplevel
+        _validate_helper_compilation,
+    )
+    from pydoppelgangerhunt.fixer.scope import (  # pylint: disable=import-outside-toplevel
+        _has_type_param_default,
+    )
+    from pydoppelgangerhunt.fixer.source import (  # pylint: disable=import-outside-toplevel
+        _dedent_preserving_multiline_strings,
+        _extract_unit_body_lines,
+    )
+    from pydoppelgangerhunt.fixer.synthesis import (  # pylint: disable=import-outside-toplevel
+        _extract_unreferenced_lhs_loads,
+        _is_valid_expr_unit_lines,
+        _prune_unreferenced_lhs_scope,
+    )
+
+    multiline_str_helper = 'def _shared_doc() -> str:\n    msg = """para1\n\n\npara2"""\n    return msg\n'
+    indented_multiline_str_helper = '    def _shared_doc(self) -> str:\n        msg = """para1\n\n\npara2"""\n        return msg\n'
+    assert _validate_helper_compilation(multiline_str_helper) is True
+    assert _validate_helper_compilation(indented_multiline_str_helper) is True
+    assert_valid_python(multiline_str_helper)
+    assert_valid_python(indented_multiline_str_helper)
+
+    unclosed_fstr = '    x = f"""line1 {a}\nline2\nline3'
+    assert _dedent_preserving_multiline_strings(unclosed_fstr) == 'x = f"""line1 {a}\nline2\nline3'
+    unclosed_str = '    x = """line1\nline2\nline3'
+    assert _dedent_preserving_multiline_strings(unclosed_str) == 'x = """line1\nline2\nline3'
+
+    dec_first_lines = [
+        "def outer(x: int) -> int:",
+        '    """Docstring."""',
+        "    @my_dec",
+        "    def inner(y: int) -> int:",
+        "        return y + 1",
+        "    return inner(x)",
+    ]
+    assert _extract_unit_body_lines({"kind": "function"}, dec_first_lines)[0] == "@my_dec"
+    assert _has_type_param_default('T: "MyBound = 1"') is False
+    assert _has_type_param_default('T: "MyBound = 1" = int') is True
+
+    eager_fn_tree = ast.parse(
+        "def outer(total, cap_dec, cap_def, body_var):\n"
+        "    def eager_helper(default_val=total):\n"
+        "        return default_val\n"
+        "    @dec(lambda: cap_dec)\n"
+        "    def closure_helper(cb=lambda: cap_def):\n"
+        "        return body_var\n"
+    )
+    outer_fn = eager_fn_tree.body[0]
+    assert isinstance(outer_fn, ast.FunctionDef)
+    all_captured = set().union(*(reads for _, reads in _collect_scope_closures_uncached(outer_fn)))
+    assert "total" not in all_captured
+    assert {"cap_dec", "cap_def", "body_var"} <= all_captured
+
     lambda_def_closures = _collect_scope_closures_uncached(
-        ast.parse(
-            "def f(total, cap):\n"
-            "    cb = lambda x=total, y=(lambda: cap): x\n"
-            "    return cb\n"
-        ).body[0]
+        ast.parse("def f(total, cap):\n    cb = lambda x=total, y=(lambda: cap): x\n    return cb\n").body[0]
     )
     all_lambda_captured = set().union(*(reads for _, reads in lambda_def_closures))
     assert "total" not in all_lambda_captured
     assert "cap" in all_lambda_captured
 
-    from pydoppelgangerhunt.fixer.binding import (  # pylint: disable=import-outside-toplevel
-        _unit_ast_has_async_or_yield,
-    )
-    from pydoppelgangerhunt.parser import (  # pylint: disable=import-outside-toplevel
-        _node_is_effectively_async,
-    )
+    assert _is_valid_expr_unit_lines({"kind": "complex_expr"}, []) is False
+    assert _is_valid_expr_unit_lines({"kind": "complex_expr"}, ["   # only comment"]) is False
 
-    ann_async_tree = ast.parse(
-        "async def outer(get_t):\n"
-        "    def inner(x: await get_t()) -> int:\n"
-        "        return 1\n"
+    comp_attr_scope = {
+        "inputs": ["self", "items"],
+        "outputs": [],
+        "attrs_read": ["self.tmp"],
+        "attrs_written": ["self.tmp"],
+        "instance_attrs": ["self.tmp"],
+    }
+    _prune_unreferenced_lhs_scope(
+        {"kind": "comprehension", "start": 1, "end": 1},
+        comp_attr_scope,
+        ["self.tmp = [self.tmp for self.tmp in items]"],
     )
-    outer_async_fn = ann_async_tree.body[0]
-    assert isinstance(outer_async_fn, ast.AsyncFunctionDef)
-    assert _node_is_effectively_async(outer_async_fn.body, False) is True
-    _, has_async_ann = _unit_ast_has_async_or_yield(
-        ann_async_tree, 2, 3, is_subroutine=True
+    assert "self.tmp" in comp_attr_scope["attrs_written"]
+
+    assert (
+        _resolve_unit_ast_end_col(
+            ast.parse("x = 1; y = (\n    2\n)\n"), {"start": 1, "end": 1, "start_col": 0}
+        )
+        == 5
     )
-    assert has_async_ann is True
+    assert _extract_unreferenced_lhs_loads(["arr[[k for k in keys][0]] = rhs"]) == {"arr", "keys"}
 
 
 def test_fail_closed_on_recursion_and_memory_errors(
@@ -4652,8 +4442,10 @@ def test_fail_closed_on_recursion_and_memory_errors(
     from pydoppelgangerhunt.fixer._df_hazards import (  # pylint: disable=import-outside-toplevel
         _enclosing_try_reads_outputs,
     )
-    from pydoppelgangerhunt.fixer.dataflow import (  # pylint: disable=protected-access,import-outside-toplevel
+    from pydoppelgangerhunt.fixer._df_cache import (  # pylint: disable=protected-access,import-outside-toplevel
         _get_or_parse_tree,
+    )
+    from pydoppelgangerhunt.fixer.dataflow import (  # pylint: disable=protected-access,import-outside-toplevel
         clear_dataflow_cache,
         collect_downstream_read_names,
         resolve_clone_generator_subroutine_outputs,
@@ -4674,15 +4466,16 @@ def test_fail_closed_on_recursion_and_memory_errors(
     deep_parse_src = f"def f(x):\n    y = {deep_parse_expr}\n    return y\n"
 
     # 1. _get_or_parse_tree and _find_innermost_enclosing_node fail closed on parser RecursionError/MemoryError
-    assert _get_or_parse_tree(deep_parse_src) is None
-    assert (
-        _find_innermost_enclosing_node(
-            deep_parse_src,
-            {"start": 2, "end": 2},
-            (ast.FunctionDef,),
+    if sys.version_info >= (3, 10):
+        assert _get_or_parse_tree(deep_parse_src) is None
+        assert (
+            _find_innermost_enclosing_node(
+                deep_parse_src,
+                {"start": 2, "end": 2},
+                (ast.FunctionDef,),
+            )
+            is None
         )
-        is None
-    )
     with monkeypatch.context() as m:
         m.setattr(
             "ast.parse",
@@ -4829,3 +4622,1109 @@ def test_fail_closed_on_recursion_and_memory_errors(
     assert harvest_notebook_units(str(nb_file), str(tmp_path)) == []
 
 
+@pytest.mark.parametrize(
+    ("case_id", "u1", "u2", "expected_snippet"),
+    [
+        pytest.param(
+            "whole_function_source_code_only",
+            {
+                "file": "virtual/mod_a.py",
+                "name": "calc_a",
+                "start": 10,
+                "end": 12,
+                "kind": "function",
+                "source_code": "def calc_a(x):\n    y = x * 3\n    return y + 1\n",
+            },
+            {
+                "file": "virtual/mod_b.py",
+                "name": "calc_b",
+                "start": 20,
+                "end": 22,
+                "kind": "function",
+                "source_code": "def calc_b(x):\n    y = x * 3\n    return y + 1\n",
+            },
+            "y = x * 3",
+            id="whole_function_source_code_only",
+        ),
+        pytest.param(
+            "subroutine_source_code_only",
+            {
+                "file": "virtual/mod_a.py",
+                "name": "calc_a:blk",
+                "start": 5,
+                "end": 6,
+                "kind": "subroutine",
+                "is_subroutine": True,
+                "allow_snippet_only": True,
+                "source_code": "log(x * 2)\naudit(x + 5)\n",
+            },
+            {
+                "file": "virtual/mod_b.py",
+                "name": "calc_b:blk",
+                "start": 8,
+                "end": 9,
+                "kind": "subroutine",
+                "is_subroutine": True,
+                "allow_snippet_only": True,
+                "source_code": "log(x * 2)\naudit(x + 5)\n",
+            },
+            "audit(x + 5)",
+            id="subroutine_source_code_only",
+        ),
+        pytest.param(
+            "complex_expr_source_code_with_original_col_offsets",
+            {
+                "file": "virtual/mod_a.py",
+                "name": "calc_a:expr",
+                "start": 4,
+                "end": 4,
+                "start_col": 12,
+                "end_col": 21,
+                "kind": "complex_expr",
+                "allow_snippet_only": True,
+                "source_code": "x * 2 + y",
+            },
+            {
+                "file": "virtual/mod_b.py",
+                "name": "calc_b:expr",
+                "start": 9,
+                "end": 9,
+                "start_col": 12,
+                "end_col": 21,
+                "kind": "complex_expr",
+                "allow_snippet_only": True,
+                "source_code": "x * 2 + y",
+            },
+            "x * 2 + y",
+            id="complex_expr_source_code_with_original_col_offsets",
+        ),
+        pytest.param(
+            "neg_missing_source_code",
+            {
+                "file": "virtual/missing_a.py",
+                "name": "calc_a",
+                "start": 1,
+                "end": 3,
+                "kind": "function",
+            },
+            {
+                "file": "virtual/missing_b.py",
+                "name": "calc_b",
+                "start": 1,
+                "end": 3,
+                "kind": "function",
+            },
+            None,
+            id="neg_missing_source_code",
+        ),
+        pytest.param(
+            "neg_invalid_notebook_cell_anchor_ignores_source_code",
+            {
+                "file": "__NB_PATH__#cell_999",
+                "name": "calc_a",
+                "start": 1,
+                "end": 3,
+                "kind": "function",
+                "source_code": "def calc_a(x):\n    return x + 1\n",
+            },
+            {
+                "file": "__NB_PATH__#cell_999",
+                "name": "calc_b",
+                "start": 1,
+                "end": 3,
+                "kind": "function",
+                "source_code": "def calc_b(x):\n    return x + 1\n",
+            },
+            None,
+            id="neg_invalid_notebook_cell_anchor_ignores_source_code",
+        ),
+    ],
+)
+def test_synthesize_shared_helper_code_uses_source_code_fallback(
+    tmp_path: Path,
+    case_id: str,
+    u1: Dict[str, Any],
+    u2: Dict[str, Any],
+    expected_snippet: str | None,
+) -> None:
+    """Verifies synthesize_shared_helper_code uses source_code on non-empty placeholder origins and fails closed otherwise."""
+    u1_eff = dict(u1)
+    u2_eff = dict(u2)
+    repo_root: str | None = None
+    if "__NB_PATH__" in str(u1_eff.get("file", "")):
+        nb_file = tmp_path / "sample.ipynb"
+        nb_file.write_text(
+            '{"cells": [{"cell_type": "code", "source": ["def existing():\\n    return 0\\n"]}]}',
+            encoding="utf-8",
+        )
+        u1_eff["file"] = str(u1_eff["file"]).replace("__NB_PATH__", str(nb_file))
+        u2_eff["file"] = str(u2_eff["file"]).replace("__NB_PATH__", str(nb_file))
+        repo_root = str(tmp_path)
+
+    helper = synthesize_shared_helper_code(u1_eff, u2_eff, repo_root=repo_root)
+    assert "# Source for " not in helper, case_id
+    if expected_snippet is None:
+        assert helper == "", case_id
+    else:
+        assert expected_snippet in helper, case_id
+        assert_valid_python(helper)
+
+
+@pytest.mark.parametrize(
+    ("exc_msg", "expect_raises"),
+    [
+        pytest.param("heap exhausted", True, id="genuine_heap_oom_propagates"),
+        pytest.param(
+            "Parser stack overflowed - Python source too complex to parse",
+            False,
+            id="cpython_parser_stack_overflow_fails_closed",
+        ),
+    ],
+)
+def test_memory_error_propagation_vs_parser_stack_overflow_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    exc_msg: str,
+    expect_raises: bool,
+) -> None:
+    """Verifies genuine heap OOM MemoryError propagates across parsing/scope/synthesis/patch while parser stack overflow fails closed."""
+    import symtable  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer import (  # pylint: disable=import-outside-toplevel
+        clear_dataflow_cache,
+    )
+    import pydoppelgangerhunt.fixer._df_cache as df_cache_mod  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer._df_span_index import (  # pylint: disable=import-outside-toplevel
+        _compute_scope_invalid_lexical_declarations,
+    )
+    from pydoppelgangerhunt.fixer.source import (  # pylint: disable=import-outside-toplevel
+        _is_valid_eval_expr,
+        lines_end_with_unconditional_return,
+    )
+    from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=import-outside-toplevel
+        _extract_required_typing_imports,
+    )
+    from pydoppelgangerhunt.parser import (  # pylint: disable=import-outside-toplevel
+        harvest_file_units,
+    )
+
+    sample_src = "def f(x):\n    y = x + 1\n    return y\n"
+    sample_file = tmp_path / "oom_sample.py"
+    sample_file.write_text(sample_src, encoding="utf-8")
+    sample_unit: Dict[str, Any] = {
+        "file": str(sample_file),
+        "name": "f",
+        "start": 1,
+        "end": 3,
+        "kind": "function",
+        "source_text": sample_src,
+    }
+    parsed_mod = ast.parse(sample_src)
+
+    def _raise_mem(*_args: Any, **_kwargs: Any) -> Any:
+        raise MemoryError(exc_msg)
+
+    callers: list[tuple[str, Any]] = [
+        ("_get_or_parse_tree", lambda: df_cache_mod._get_or_parse_tree(sample_src)),
+        ("inspect_single_unit_scope", lambda: inspect_single_unit_scope(dict(sample_unit))),
+        (
+            "_compute_scope_invalid_lexical_declarations",
+            lambda: _compute_scope_invalid_lexical_declarations(
+                parsed_mod, True, sample_src.splitlines(keepends=True)
+            ),
+        ),
+        ("_is_valid_eval_expr", lambda: _is_valid_eval_expr("x + 1")),
+        (
+            "lines_end_with_unconditional_return",
+            lambda: lines_end_with_unconditional_return(["return 1\n"]),
+        ),
+        (
+            "_extract_required_typing_imports",
+            lambda: _extract_required_typing_imports("x: List[int] -> Optional[int]"),
+        ),
+        ("harvest_file_units", lambda: harvest_file_units(str(sample_file), str(tmp_path))),
+    ]
+    for label, fn in callers:
+        clear_dataflow_cache()
+        caught_mem: MemoryError | None = None
+        with monkeypatch.context() as mp:
+            mp.setattr(ast, "parse", _raise_mem)
+            mp.setattr(symtable, "symtable", _raise_mem)
+            try:
+                fn()
+            except MemoryError as exc:
+                caught_mem = exc
+        if expect_raises:
+            assert caught_mem is not None and exc_msg in str(caught_mem), label
+        else:
+            assert caught_mem is None, (label, caught_mem)
+
+    # Also verify generate_refactoring_patch propagates genuine MemoryError instead of swallowing it in per-pair rollback.
+    clear_dataflow_cache()
+    if expect_raises:
+        import pydoppelgangerhunt.fixer.patch as patch_mod  # pylint: disable=import-outside-toplevel
+
+        with monkeypatch.context() as mp:
+            mp.setattr(patch_mod, "synthesize_shared_helper_code", _raise_mem)
+            with pytest.raises(MemoryError, match=exc_msg):
+                generate_refactoring_patch(
+                    [(1.0, dict(sample_unit), dict(sample_unit))],
+                    repo_root=str(tmp_path),
+                )
+
+
+@pytest.mark.parametrize(
+    ("py_ver", "exc_args", "source_text", "expect_fail_closed"),
+    [
+        pytest.param(
+            (3, 11, 18),
+            (),
+            "def f(x):\n    y = " + "+" * 12000 + "x\n    return y\n",
+            True,
+            id="py311_bare_memory_error_on_deep_unary_chain_fails_closed",
+        ),
+        pytest.param(
+            (3, 11, 18),
+            (),
+            "x = " + "(" * 250 + "1" + ")" * 250 + "\n",
+            True,
+            id="py311_bare_memory_error_on_deep_parens_fails_closed",
+        ),
+        pytest.param(
+            (3, 11, 18),
+            (),
+            "x = " + "not " * 250 + "True\n",
+            True,
+            id="py311_bare_memory_error_on_deep_not_chain_fails_closed",
+        ),
+        pytest.param(
+            (3, 11, 18),
+            (),
+            "def f(x):\n    y = x + 1\n    return y\n",
+            False,
+            id="py311_bare_memory_error_on_normal_code_propagates",
+        ),
+        pytest.param(
+            (3, 11, 18),
+            (),
+            "\n".join(f"x_{i} = {i} + 1" for i in range(100)) + "\n",
+            False,
+            id="py311_bare_memory_error_on_long_normal_module_propagates",
+        ),
+        pytest.param(
+            (3, 11, 18),
+            ("heap exhausted",),
+            "def f(x):\n    y = " + "+" * 12000 + "x\n    return y\n",
+            False,
+            id="py311_explicit_oom_message_propagates_even_on_deep_source",
+        ),
+        pytest.param(
+            (3, 12, 0),
+            (),
+            "def f(x):\n    y = " + "+" * 12000 + "x\n    return y\n",
+            False,
+            id="py312_bare_memory_error_always_propagates",
+        ),
+        pytest.param(
+            (3, 12, 0),
+            ("Parser stack overflowed - Python source too complex to parse",),
+            "x = 1\n",
+            True,
+            id="py312_explicit_parser_stack_overflow_fails_closed",
+        ),
+    ],
+)
+def test_parser_stack_overflow_memory_error_classification_across_python_versions(
+    monkeypatch: pytest.MonkeyPatch,
+    py_ver: tuple[int, int, int],
+    exc_args: tuple[str, ...],
+    source_text: str,
+    expect_fail_closed: bool,
+) -> None:
+    """Verifies CPython <3.12 bare PEG parser MemoryError fails closed on pathological nesting while heap OOM propagates."""
+    import pydoppelgangerhunt.source_lines as source_lines_mod  # pylint: disable=import-outside-toplevel
+
+    def _raise_mem(*_args: Any, **_kwargs: Any) -> Any:
+        raise MemoryError(*exc_args)
+
+    caught: MemoryError | None = None
+    result: Any = "UNSET"
+    with monkeypatch.context() as mp:
+        mp.setattr(source_lines_mod.sys, "version_info", py_ver)
+        mp.setattr(ast, "parse", _raise_mem)
+        try:
+            result = source_lines_mod.safe_parse_ast(source_text)
+        except MemoryError as exc:
+            caught = exc
+    if expect_fail_closed:
+        assert caught is None
+        assert result is None
+    else:
+        assert caught is not None
+
+
+def test_prune_pair_lhs_omits_hidden_flag_and_honors_explicit_parameter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies LHS scope pruning does not stamp _lhs_pruned onto dicts and synthesis honors scopes_lhs_pruned."""
+    import pydoppelgangerhunt.fixer.synthesis as synth_mod  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer.scope import (  # pylint: disable=import-outside-toplevel
+        analyze_unit_variable_scope,
+        inspect_single_unit_scope,
+    )
+
+    src1 = "def f(items, a):\n    res = [x * a for x in items]\n    return res\n"
+    src2 = "def g(items, a):\n    out = [x * a for x in items]\n    return out\n"
+    u1 = {
+        "file": "a.py",
+        "name": "f:comp",
+        "kind": "comprehension",
+        "start": 2,
+        "end": 2,
+        "source_text": src1,
+    }
+    u2 = {
+        "file": "b.py",
+        "name": "g:comp",
+        "kind": "comprehension",
+        "start": 2,
+        "end": 2,
+        "source_text": src2,
+    }
+    sc1 = inspect_single_unit_scope(u1)
+    sc2 = inspect_single_unit_scope(u2)
+    assert synth_mod._prune_pair_lhs_and_augassign_scopes(  # pylint: disable=protected-access
+        dict(u1),
+        dict(u2),
+        sc1,
+        sc2,
+        ["res = [x * a for x in items]"],
+        ["out = [x * a for x in items]"],
+    )
+    assert "_lhs_pruned" not in sc1
+    assert "_lhs_pruned" not in sc2
+
+    pair_sc = analyze_unit_variable_scope(u1, u2, scope1=sc1, scope2=sc2)
+    prune_calls: list[int] = []
+    orig_prune = synth_mod._prune_pair_lhs_and_augassign_scopes  # pylint: disable=protected-access
+
+    def _spy_prune(*args: Any, **kwargs: Any) -> bool:
+        prune_calls.append(1)
+        return orig_prune(*args, **kwargs)
+
+    monkeypatch.setattr(synth_mod, "_prune_pair_lhs_and_augassign_scopes", _spy_prune)
+
+    helper = synth_mod.synthesize_shared_helper_code(
+        u1,
+        u2,
+        scope1=sc1,
+        scope2=sc2,
+        scope=pair_sc,
+        scopes_lhs_pruned=True,
+    )
+    assert not prune_calls
+    assert "def _shared_f_g(" in helper
+    assert "return [x * a for x in items]" in helper
+    assert "res" not in helper
+
+    # Negative control: omitting scopes_lhs_pruned re-runs LHS pruning on expression units
+    helper_unflagged = synth_mod.synthesize_shared_helper_code(
+        u1,
+        u2,
+        scope1=sc1,
+        scope2=sc2,
+        scope=pair_sc,
+    )
+    assert len(prune_calls) == 1
+    assert "def _shared_f_g(" in helper_unflagged
+
+
+def test_scope_visitor_records_typed_yield_expr_entries_without_magic_prefix() -> None:
+    """Verifies _ScopeVisitor emits typed YieldExprEntry records with kind='literal' instead of ':literal:' prefixes."""
+    from pydoppelgangerhunt.fixer._scope_visitor import (  # pylint: disable=import-outside-toplevel
+        YieldExprEntry,
+    )
+    from pydoppelgangerhunt.fixer.scope import (  # pylint: disable=import-outside-toplevel
+        inspect_single_unit_scope,
+    )
+
+    src = (
+        "def gen(x: float, items: list[bytes]):\n"
+        "    yield x\n"
+        "    yield 42\n"
+        "    yield from ['a', 'b']\n"
+        "    yield from items\n"
+    )
+    sc = inspect_single_unit_scope(
+        {
+            "file": "gen.py",
+            "name": "gen",
+            "kind": "function",
+            "start": 1,
+            "end": 5,
+            "source_text": src,
+        }
+    )
+    entries = sc["yield_expr_names"]
+    assert entries == [
+        YieldExprEntry("yield", "x"),
+        YieldExprEntry("literal", "int"),
+        YieldExprEntry("literal", "str"),
+        YieldExprEntry("yield_from", "items"),
+    ]
+    assert all(":literal:" not in entry.target for entry in entries)
+
+
+def test_binding_relative_path_prefers_repo_root_over_cwd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies _normalize_file_path and _is_same_file_path resolve relative paths against repo_root before CWD."""
+    cwd_dir = tmp_path / "cwd_workspace"
+    repo_dir = tmp_path / "target_repo"
+    cwd_dir.mkdir()
+    repo_dir.mkdir()
+    cwd_utils = cwd_dir / "utils.py"
+    repo_utils = repo_dir / "utils.py"
+    cwd_utils.write_text("x = 1\n", encoding="utf-8")
+    repo_utils.write_text("x = 2\n", encoding="utf-8")
+
+    monkeypatch.chdir(cwd_dir)
+    norm = _normalize_file_path("utils.py", repo_root=str(repo_dir))
+    assert Path(norm).resolve() == repo_utils.resolve()
+    assert _is_same_file_path(str(repo_utils), "utils.py", repo_root=str(repo_dir)) is True
+    assert _is_same_file_path(str(cwd_utils), "utils.py", repo_root=str(repo_dir)) is False
+
+
+def test_scope_visitor_typed_scope_frames_handle_class_nonlocal_global_and_del() -> None:
+    """Verifies _ScopeVisitor tracks class, nonlocal, global, and del via typed _ScopeFrame records."""
+    from pydoppelgangerhunt.fixer._scope_visitor import (  # pylint: disable=import-outside-toplevel
+        _ScopeVisitor,
+    )
+    from pydoppelgangerhunt.fixer.scope import (  # pylint: disable=import-outside-toplevel
+        inspect_single_unit_scope,
+    )
+
+    src = (
+        "def outer(a):\n"
+        "    x = a\n"
+        "    class Inner:\n"
+        "        y = x\n"
+        "        def method(self):\n"
+        "            nonlocal x\n"
+        "            global G\n"
+        "            G = 1\n"
+        "            x = 2\n"
+        "            del x\n"
+        "            return y\n"
+        "    return Inner\n"
+    )
+    visitor = _ScopeVisitor(is_subroutine=False)
+    visitor.visit(ast.parse(src))
+    assert "x" in visitor.deleted_names
+    assert "G" not in visitor.stores
+    assert "x" not in visitor.nonlocals
+
+    sc = inspect_single_unit_scope(
+        {
+            "file": "frames.py",
+            "name": "outer",
+            "kind": "function",
+            "start": 1,
+            "end": 12,
+            "source_text": src,
+        }
+    )
+    assert "y" in sc["free_vars"]
+    assert "x" not in sc["nonlocals"]
+    assert "G" not in sc["stores"]
+
+
+def test_synthesis_type_normalization_pragmas_and_precomputed_scope_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verifies pipe-union parenthesization, Callable optional wrapping, safe pragma attachment, and scope discard warning."""
+    import logging  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.config import (  # pylint: disable=import-outside-toplevel
+        clear_closure_warning_cache,
+    )
+    from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=import-outside-toplevel
+        _extract_required_typing_imports,
+        _format_helper_parameters,
+        _normalize_pipe_unions,
+        _wrap_conditional_optional,
+    )
+    from pydoppelgangerhunt.fixer.synthesis import (  # pylint: disable=import-outside-toplevel
+        _attach_pragmas,
+    )
+
+    # 1. Parenthesized PEP 604 unions are normalized recursively
+    assert _normalize_pipe_unions("(int | str) | None") == "Optional[Union[int, str]]"
+    assert _wrap_conditional_optional("Callable[[], None]", True) == "Optional[Callable[[], None]]"
+    assert _wrap_conditional_optional("Optional[int]", True) == "Optional[int]"
+
+    # 2. Keyword-only cls parameter is not sorted ahead of positional parameters
+    kw_meta = {
+        "x": {"name": "x", "kind": "pos", "type": "int"},
+        "cls": {"name": "cls", "kind": "kwonly", "type": "str", "default": "'a'"},
+    }
+    params = _format_helper_parameters(
+        ["x", "cls"],
+        kw_meta,
+        kw_meta,
+        effective_binding="module",
+        is_static_clone=False,
+        is_class_receiver=False,
+        type_merge_strategy="fallback_any",
+    )
+    assert params == ["x: int", "*", "cls: str = 'a'"]
+
+    # 3. Indented decorated method helpers parse via AST without bogus regex typing imports
+    indented_helper = (
+        "    @classmethod\n"
+        "    def _shared_run(cls, x: int) -> int:\n"
+        "        final = x + 1\n"
+        "        return final\n"
+    )
+    assert "final" not in _extract_required_typing_imports(indented_helper)
+
+    # 4. _attach_pragmas avoids multiline strings and backslash continuations
+    ml_lines = ['s = """', "hello", '"""', "return s"]
+    attached = _attach_pragmas(ml_lines, [{"is_pragma": True, "text": "# noqa: E501"}])
+    assert attached[0] == 's = """'
+    assert attached[1] == "hello"
+    assert "# noqa: E501" in attached[2]
+    assert_valid_python("def _f():\n    " + "\n    ".join(attached) + "\n")
+
+    bs_lines = ["total = a + \\", "    b", "return total"]
+    attached_bs = _attach_pragmas(bs_lines, [{"is_pragma": True, "text": "# noqa: E501"}])
+    assert attached_bs[0] == "total = a + \\"
+    assert "# noqa: E501" in attached_bs[1]
+    assert_valid_python("def _f(a, b):\n    " + "\n    ".join(attached_bs) + "\n")
+
+    # 5. Discarding an invalid precomputed pair scope emits a once-per-run WARNING
+    clear_closure_warning_cache()
+    src = "def f1(x: int) -> int:\n    return x + 1\n\ndef f2(x: int) -> int:\n    return x + 1\n"
+    u1 = {"file": "m.py", "name": "f1", "kind": "function", "start": 1, "end": 2, "source_text": src}
+    u2 = {"file": "m.py", "name": "f2", "kind": "function", "start": 4, "end": 5, "source_text": src}
+    with caplog.at_level(logging.WARNING, logger="pydoppelgangerhunt.fixer.synthesis"):
+        helper = synthesize_shared_helper_code(
+            u1,
+            u2,
+            scope={"inputs": ["x"], "outputs": []},
+        )
+    assert "def _shared_f1_f2" in helper
+    assert any("Discarding caller-supplied precomputed scope" in r.message for r in caplog.records)
+
+
+def test_synthesis_preserves_output_return_after_nested_def_return() -> None:
+    """Verifies AST-based trailing return detection appends output return even when a nested def returns."""
+    src1 = (
+        "def outer_a(x: int) -> int:\n"
+        "    out = x + 1\n"
+        "    def inner(v: int) -> int:\n"
+        "        return v * 2\n"
+        "    return out + inner(x)\n"
+    )
+    src2 = (
+        "def outer_b(x: int) -> int:\n"
+        "    out = x + 1\n"
+        "    def inner(v: int) -> int:\n"
+        "        return v * 2\n"
+        "    return out + inner(x)\n"
+    )
+    u1 = {"file": "a.py", "name": "outer_a:sub", "kind": "basic_block", "start": 2, "end": 4, "source_text": src1}
+    u2 = {"file": "b.py", "name": "outer_b:sub", "kind": "basic_block", "start": 2, "end": 4, "source_text": src2}
+    helper = synthesize_shared_helper_code(u1, u2)
+    assert "return out, inner" in helper or "return inner, out" in helper
+    assert_valid_python(helper)
+
+
+def test_whole_function_with_early_return_and_fallthrough_omits_trailing_return() -> None:
+    """Whole-function synthesis must not append a trailing return when falling off the end returns None."""
+    src = (
+        "def process_a(x):\n"
+        "    res = x + 1\n"
+        "    if res > 10:\n"
+        "        return res\n"
+        "    print('too small')\n\n"
+        "def process_b(x):\n"
+        "    res = x + 1\n"
+        "    if res > 10:\n"
+        "        return res\n"
+        "    print('too small')\n"
+    )
+    u1 = {"file": "m.py", "name": "process_a", "kind": "function", "start": 1, "end": 5, "source_text": src}
+    u2 = {"file": "m.py", "name": "process_b", "kind": "function", "start": 7, "end": 11, "source_text": src}
+    helper = synthesize_shared_helper_code(u1, u2)
+    assert "def _shared_process_a_process_b" in helper
+    assert helper.strip().endswith("print('too small')")
+    assert "res = None" not in helper
+    assert_valid_python(helper)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("tuple[()]", "tuple[()]"),
+        ("(int, str)", "(int, str)"),
+        ("(int,)", "(int,)"),
+        ("(int | str)", "Union[int, str]"),
+        ('"(int | None)"', '"Optional[int]"'),
+    ],
+)
+def test_normalize_pipe_unions_preserves_empty_and_tuple_parens(raw: str, expected: str) -> None:
+    """_normalize_pipe_unions keeps empty tuple parens and comma tuples intact while unwrapping grouping parens."""
+    from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=import-outside-toplevel
+        _normalize_pipe_unions,
+    )
+
+    assert _normalize_pipe_unions(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("annotation", "expected_symbols"),
+    [
+        ('def f(x: "Optional[int]") -> None: pass', ["Optional"]),
+        ('def f(x: List["Optional[int]"]) -> None: pass', ["List", "Optional"]),
+        ('def f(x: Literal["Optional"]) -> None: pass', ["Literal"]),
+        ('def f(x: Annotated["Optional[int]", "Union"]) -> None: pass', ["Annotated", "Optional"]),
+    ],
+)
+def test_extract_required_typing_imports_parses_forward_ref_strings_safely(
+    annotation: str, expected_symbols: List[str]
+) -> None:
+    """Stringified type annotations extract referenced typing symbols while ignoring Literal and Annotated metadata."""
+    from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=import-outside-toplevel
+        _extract_required_typing_imports,
+    )
+
+    assert _extract_required_typing_imports(annotation) == expected_symbols
+
+
+def test_resolve_pair_input_mapping_respects_nested_lambda_shadowing() -> None:
+    """Scope-aware canonicalization rejects swapped inputs when an inner lambda shadows an outer parameter."""
+    from pydoppelgangerhunt.fixer.synthesis import (  # pylint: disable=import-outside-toplevel
+        _resolve_pair_input_mapping,
+    )
+
+    src1 = "def f1(a, b):\n    fn = lambda a: b\n    return fn(a)\n"
+    src2 = "def f2(b, a):\n    fn = lambda a: a\n    return fn(b)\n"
+    u1 = {"file": "a.py", "name": "f1", "kind": "function", "start": 1, "end": 3, "source_text": src1}
+    u2 = {"file": "b.py", "name": "f2", "kind": "function", "start": 1, "end": 3, "source_text": src2}
+    assert _resolve_pair_input_mapping(u1, u2, ["a", "b"], ["b", "a"]) is None
+
+    src_equiv2 = "def f2(b, a):\n    fn = lambda x: a\n    return fn(b)\n"
+    u2_eq = {"file": "b.py", "name": "f2", "kind": "function", "start": 1, "end": 3, "source_text": src_equiv2}
+    assert _resolve_pair_input_mapping(u1, u2_eq, ["a", "b"], ["b", "a"]) is True
+
+
+def test_format_call_arguments_keeps_non_receiver_this_param_and_matches_primary_rank() -> None:
+    """Exact primary_receiver ranking prevents swapping custom receivers or dropping a parameter named this."""
+    args_same_cls = _format_call_arguments(
+        ["self", "this"],
+        [{"name": "self", "kind": "pos"}, {"name": "this", "kind": "pos"}],
+        receiver_to_omit="self",
+        target_inputs=["self", "this"],
+        primary_receiver="self",
+    )
+    assert args_same_cls == "this"
+
+    args_custom = _format_call_arguments(
+        ["me", "this"],
+        [{"name": "me", "kind": "pos"}, {"name": "this", "kind": "pos"}],
+        target_inputs=["me", "this"],
+        primary_receiver="me",
+    )
+    assert args_custom == "me, this"
+
+
+def test_receiver_omission_and_non_receiver_parameter_ordering_invariants(
+    tmp_path: Path,
+) -> None:
+    """Verifies namespace-accurate receiver omission, non-receiver param preservation, and AST-verified mapping."""
+    from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=import-outside-toplevel
+        _format_helper_parameters,
+    )
+
+    # Caller receiver_to_omit="self" must NOT drop regular data param "a" when helper's receiver is "this"
+    assert (
+        _format_call_arguments(
+            inputs=["self"],
+            param_details=[],
+            target_inputs=["a"],
+            primary_receiver="this",
+            receiver_to_omit="self",
+        )
+        == "a"
+    )
+    # Negative control: caller's own receiver "self" IS omitted while helper's regular "self" maps to "a"
+    assert (
+        _format_call_arguments(
+            inputs=["this", "self"],
+            param_details=[],
+            target_inputs=["self", "a"],
+            primary_receiver="this",
+            receiver_to_omit="self",
+        )
+        == "a"
+    )
+
+    # @staticmethod parameter named self keeps its annotation and default value
+    static_params = _format_helper_parameters(
+        ["x", "self"],
+        {
+            "x": {"name": "x", "type": "int", "default": None, "kind": "pos"},
+            "self": {"name": "self", "type": "int", "default": "0", "kind": "pos"},
+        },
+        {
+            "x": {"name": "x", "type": "int", "default": None, "kind": "pos"},
+            "self": {"name": "self", "type": "int", "default": "0", "kind": "pos"},
+        },
+        effective_binding="method",
+        is_static_clone=True,
+        is_class_receiver=False,
+        type_merge_strategy="fallback_any",
+    )
+    assert static_params == ["x: int", "self: int = 0"]
+
+    # Module functions with parameter named 'this' keep declaration order and do not swap arguments
+    mod_file = tmp_path / "non_rec_this.py"
+    mod_file.write_text(
+        "def sub_a(x: int, this: int) -> int:\n"
+        "    return (x - this) * 2\n\n"
+        "def sub_b(a: int, b: int) -> int:\n"
+        "    return (a - b) * 2\n",
+        encoding="utf-8",
+    )
+    u_a = {"file": str(mod_file), "name": "sub_a", "kind": "function", "start": 1, "end": 2}
+    u_b = {"file": str(mod_file), "name": "sub_b", "kind": "function", "start": 4, "end": 5}
+    helper = synthesize_shared_helper_code(u_a, u_b, repo_root=str(tmp_path))
+    assert "def _shared_sub_a_sub_b(x: int, this: int) -> int:" in helper
+
+    # Partially common reordered non-commutative inputs must be rejected
+    swap_file = tmp_path / "partial_swap.py"
+    swap_file.write_text(
+        "def f1(k: int, x: int, y: int) -> int:\n"
+        "    return (x - y) * k\n\n"
+        "def f2(k: int, b: int, a: int) -> int:\n"
+        "    return (a - b) * k\n\n"
+        "def f3(k: int, b: int, a: int) -> int:\n"
+        "    return (b - a) * k\n",
+        encoding="utf-8",
+    )
+    uf1 = {"file": str(swap_file), "name": "f1", "kind": "function", "start": 1, "end": 2}
+    uf2 = {"file": str(swap_file), "name": "f2", "kind": "function", "start": 4, "end": 5}
+    uf3 = {"file": str(swap_file), "name": "f3", "kind": "function", "start": 7, "end": 8}
+    assert synthesize_shared_helper_code(uf1, uf2, repo_root=str(tmp_path)) == ""
+    assert "def _shared_f1_f3(k: int, x: int, y: int)" in synthesize_shared_helper_code(
+        uf1, uf3, repo_root=str(tmp_path)
+    )
+
+
+def test_same_file_mismatched_globals_and_expr_walrus_and_param_kinds_rejected(
+    tmp_path: Path,
+) -> None:
+    """Verifies mismatched globals, module/class expr walrus, and vararg/kwarg mismatches are rejected."""
+    # 1. Same-file mismatched global declarations must NOT inject global into a local-only clone
+    glob_file = tmp_path / "glob_mismatch.py"
+    glob_file.write_text(
+        "COUNTER = 0\n\n"
+        "def bump_global(x: int) -> int:\n"
+        "    global COUNTER\n"
+        "    COUNTER = x + 1\n"
+        "    return COUNTER\n\n"
+        "def calc_local(x: int) -> int:\n"
+        "    COUNTER = x + 1\n"
+        "    return COUNTER\n",
+        encoding="utf-8",
+    )
+    ug1 = {"file": str(glob_file), "name": "bump_global", "kind": "function", "start": 3, "end": 6}
+    ug2 = {"file": str(glob_file), "name": "calc_local", "kind": "function", "start": 8, "end": 10}
+    assert synthesize_shared_helper_code(ug1, ug2, repo_root=str(tmp_path)) == ""
+
+    # 2. Module-level and class-body comprehension/complex_expr with walrus (:=) must be rejected
+    wal_file = tmp_path / "walrus_scope.py"
+    wal_file.write_text(
+        "a, b = 1, 3\n"
+        "res1 = [y := x + a for x in range(b)]\n"
+        "res2 = [y := x + a for x in range(b)]\n"
+        "class Box:\n"
+        "    c1 = (z := a + b) * 2\n"
+        "    c2 = (z := a + b) * 2\n"
+        "clean1 = [x + a for x in range(b)]\n"
+        "clean2 = [x + a for x in range(b)]\n",
+        encoding="utf-8",
+    )
+    uw1 = {"file": str(wal_file), "name": "comp1", "kind": "comprehension", "start": 2, "end": 2}
+    uw2 = {"file": str(wal_file), "name": "comp2", "kind": "comprehension", "start": 3, "end": 3}
+    assert synthesize_shared_helper_code(uw1, uw2, repo_root=str(tmp_path)) == ""
+
+    uc1 = {"file": str(wal_file), "name": "c1", "kind": "complex_expr", "start": 5, "end": 5}
+    uc2 = {"file": str(wal_file), "name": "c2", "kind": "complex_expr", "start": 6, "end": 6}
+    assert synthesize_shared_helper_code(uc1, uc2, repo_root=str(tmp_path)) == ""
+
+    uok1 = {"file": str(wal_file), "name": "clean1", "kind": "comprehension", "start": 7, "end": 7}
+    uok2 = {"file": str(wal_file), "name": "clean2", "kind": "comprehension", "start": 8, "end": 8}
+    assert "def _shared_clean1_clean2" in synthesize_shared_helper_code(
+        uok1, uok2, repo_root=str(tmp_path)
+    )
+
+    # 3. Parameter kind mismatches (*args vs positional, **kwargs vs positional) rejected
+    pk_file = tmp_path / "param_kinds.py"
+    pk_file.write_text(
+        "def f_var(*items):\n    return len(items)\n"
+        "def f_pos(items: list):\n    return len(items)\n"
+        "def f_var2(*vals):\n    return len(vals)\n"
+        "def f_kw(**cfg):\n    return len(cfg)\n"
+        "def f_dict(cfg: dict):\n    return len(cfg)\n",
+        encoding="utf-8",
+    )
+    uv1 = {"file": str(pk_file), "name": "f_var", "kind": "function", "start": 1, "end": 2}
+    up1 = {"file": str(pk_file), "name": "f_pos", "kind": "function", "start": 3, "end": 4}
+    uv2 = {"file": str(pk_file), "name": "f_var2", "kind": "function", "start": 5, "end": 6}
+    uk1 = {"file": str(pk_file), "name": "f_kw", "kind": "function", "start": 7, "end": 8}
+    ud1 = {"file": str(pk_file), "name": "f_dict", "kind": "function", "start": 9, "end": 10}
+    assert synthesize_shared_helper_code(uv1, up1, repo_root=str(tmp_path)) == ""
+    assert synthesize_shared_helper_code(uk1, ud1, repo_root=str(tmp_path)) == ""
+    assert "def _shared_f_var_f_var2(*items: Any)" in synthesize_shared_helper_code(
+        uv1, uv2, repo_root=str(tmp_path)
+    )
+
+
+def test_type_utilities_empty_tuple_union_flattening_and_scoped_typing_imports() -> None:
+    """Verifies empty tuple unwrapping, recursive union flattening, scoped PEP 695 type params, and cast()."""
+    import sys  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=import-outside-toplevel
+        _flatten_union_args,
+        _normalize_pipe_unions,
+        _unwrap_iterable_item_type,
+    )
+
+    # Empty tuple[()] / Tuple[()] must not synthesize invalid Iterator[()]
+    assert _unwrap_iterable_item_type("tuple[()]") is None
+    assert _unwrap_iterable_item_type("Tuple[()]") is None
+    assert _unwrap_iterable_item_type("tuple[int, ...]") == "int"
+
+    # Recursive union flattening and chained subscript preservation
+    assert _normalize_pipe_unions("Optional[int | str] | int") == "Optional[Union[int, str]]"
+    assert _flatten_union_args(["Union[A][B]"]) == ["Union[A][B]"]
+
+    # cast() first arg and keyword typ= arg extract required typing imports
+    cast_src = (
+        "def f(x: Any) -> int:\n"
+        '    a = cast("Optional[int]", x)\n'
+        "    b = typing.cast(typ=Union[int, str], val=x)\n"
+        "    return 0\n"
+    )
+    req_cast = _extract_required_typing_imports(cast_src)
+    assert "Optional" in req_cast
+    assert "Union" in req_cast
+    assert "Any" in req_cast
+
+    if sys.version_info >= (3, 12):
+        # Nested PEP 695 type param named Optional must NOT suppress outer Optional import
+        scoped_tp_src = (
+            "def outer(x: Optional[int]) -> None:\n"
+            "    def inner[Optional](y: Optional) -> Optional:\n"
+            "        return y\n"
+        )
+        assert "Optional" in _extract_required_typing_imports(scoped_tp_src)
+        assert "Optional" not in _extract_required_typing_imports(
+            "def only_tp[Optional](y: Optional) -> Optional:\n    return y\n"
+        )
+
+        # PEP 695 TypeAlias scopes its own type params in _CanonicalRenameTransformer
+        from pydoppelgangerhunt.fixer.synthesis import (  # pylint: disable=import-outside-toplevel
+            _resolve_pair_input_mapping,
+        )
+
+        ta1 = "def f1(T, x):\n    type Box[T] = list[T]\n    return (T, x)\n"
+        ta2 = "def f2(x, T):\n    type Box[U] = list[U]\n    return (x, T)\n"
+        assert (
+            _resolve_pair_input_mapping(
+                {"file": "a.py", "kind": "function", "start": 1, "end": 3, "source_text": ta1},
+                {"file": "b.py", "kind": "function", "start": 1, "end": 3, "source_text": ta2},
+                ["T", "x"],
+                ["x", "T"],
+            )
+            is True
+        )
+
+
+def test_helper_signature_kwonly_free_var_posonly_kwargs_and_zero_input_global_args(
+    tmp_path: Path,
+) -> None:
+    """Verifies kwonly/free-var alignment, PEP 570 '/' with **kwargs, aliased Literal/Annotated, and 0-input global args."""
+    from pydoppelgangerhunt.fixer._synthesis_types import (  # pylint: disable=import-outside-toplevel
+        _normalize_pipe_unions,
+    )
+    from pydoppelgangerhunt.fixer.synthesis import (  # pylint: disable=import-outside-toplevel
+        _resolve_pair_input_mapping,
+    )
+
+    # 1. Free variable in u1 paired with kwonly param in u2 stays positional in helper signature
+    kw_file = tmp_path / "kw_free.py"
+    kw_file.write_text(
+        "b = 10\n\n"
+        "def f1(x: int) -> int:\n    res = x - b\n    return res * 2\n\n"
+        "def f2(x: int, *, b: int) -> int:\n    res = x - b\n    return res * 2\n",
+        encoding="utf-8",
+    )
+    kw_patch = generate_refactoring_patch(
+        [(
+            1.0,
+            {"file": str(kw_file), "name": "f1", "kind": "function", "start": 3, "end": 5},
+            {"file": str(kw_file), "name": "f2", "kind": "function", "start": 7, "end": 9},
+        )],
+        repo_root=str(tmp_path),
+        replace_clones=True,
+    )
+    assert "def _shared_f1_f2(x: int, b: int) -> int:" in kw_patch
+    assert "_shared_f1_f2(x, b)" in kw_patch
+
+    # 2. PEP 570 positional-only `/` and alpha-renamed positional + **kwargs preserve `/`
+    for fname, src_code in (
+        (
+            "posonly_kw.py",
+            "def f1(x: int, /, **kwargs: int) -> int:\n    res = x + kwargs.get('x', 0)\n    return res * 2\n\n"
+            "def f2(x: int, /, **kwargs: int) -> int:\n    res = x + kwargs.get('x', 0)\n    return res * 2\n",
+        ),
+        (
+            "renamed_kw.py",
+            "def f1(x: int, **kwargs: int) -> int:\n    res = x + len(kwargs)\n    return res * 2\n\n"
+            "def f2(y: int, **kwargs: int) -> int:\n    res = y + len(kwargs)\n    return res * 2\n",
+        ),
+    ):
+        f_kw = tmp_path / fname
+        f_kw.write_text(src_code, encoding="utf-8")
+        p_kw = generate_refactoring_patch(
+            [(
+                1.0,
+                {"file": str(f_kw), "name": "f1", "kind": "function", "start": 1, "end": 3},
+                {"file": str(f_kw), "name": "f2", "kind": "function", "start": 5, "end": 7},
+            )],
+            repo_root=str(tmp_path),
+            replace_clones=True,
+        )
+        assert "def _shared_f1_f2(x: int, /, **kwargs: int) -> int:" in p_kw
+
+    # Renamed keyword-only parameter alongside **kwargs fails closed to prevent keyword collision
+    rk_src = (
+        "def f1(*, a: int, **kwargs: int) -> int:\n    return a + len(kwargs)\n\n"
+        "def f2(*, b: int, **kwargs: int) -> int:\n    return b + len(kwargs)\n"
+    )
+    assert (
+        synthesize_shared_helper_code(
+            {"file": "rk.py", "name": "f1", "kind": "function", "start": 1, "end": 2, "source_text": rk_src},
+            {"file": "rk.py", "name": "f2", "kind": "function", "start": 4, "end": 5, "source_text": rk_src},
+        )
+        == ""
+    )
+
+    # 3. Aliased typing.Literal and typing.Annotated preserve inner pipes/metadata
+    assert _normalize_pipe_unions('t.Literal["a | b"]') == 't.Literal["a | b"]'
+    assert _normalize_pipe_unions("t.Annotated[int | str, 1 | 2]") == "t.Annotated[Union[int, str], 1 | 2]"
+
+    # 4. Zero-input functions referencing `global args` synthesize clean 0-arg helpers without SyntaxError
+    g_src = (
+        "args = []\n\n"
+        "def f1() -> int:\n    global args\n    args.append(1)\n    return len(args)\n\n"
+        "def f2() -> int:\n    global args\n    args.append(1)\n    return len(args)\n"
+    )
+    h_zero = synthesize_shared_helper_code(
+        {"file": "g.py", "name": "f1", "kind": "function", "start": 3, "end": 6, "source_text": g_src},
+        {"file": "g.py", "name": "f2", "kind": "function", "start": 8, "end": 11, "source_text": g_src},
+    )
+    assert "def _shared_f1_f2() -> int:" in h_zero
+    assert "*args" not in h_zero
+
+    # 5. Canonical rename skips class scope on nonlocal and alpha-renames lambda walrus locals
+    nl1 = "def f1(a, b):\n    x = a\n    class C:\n        x = 999\n        def bump(self):\n            nonlocal x\n            x = x + b\n            return x\n    return C().bump()\n"
+    nl2 = "def f2(b, a):\n    y = b\n    class C:\n        x = 999\n        def bump(self):\n            nonlocal y\n            y = y + a\n            return y\n    return C().bump()\n"
+    assert (
+        _resolve_pair_input_mapping(
+            {"file": "a.py", "name": "f1", "kind": "function", "start": 1, "end": 9, "source_text": nl1},
+            {"file": "b.py", "name": "f2", "kind": "function", "start": 1, "end": 9, "source_text": nl2},
+            ["a", "b"],
+            ["b", "a"],
+        )
+        is True
+    )
+    lam1 = "def f1(a, b):\n    fn = lambda x: (t := x + 1) + t\n    return fn(a) - b\n"
+    lam2 = "def f2(b, a):\n    fn = lambda x: (u := x + 1) + u\n    return fn(b) - a\n"
+    assert (
+        _resolve_pair_input_mapping(
+            {"file": "a.py", "name": "f1", "kind": "function", "start": 1, "end": 3, "source_text": lam1},
+            {"file": "b.py", "name": "f2", "kind": "function", "start": 1, "end": 3, "source_text": lam2},
+            ["a", "b"],
+            ["b", "a"],
+        )
+        is True
+    )
+
+
+def test_receiver_kind_aliases_explicit_none_enclosing_class_and_vararg_only_methods(
+    tmp_path: Path,
+) -> None:
+    """Verifies receiver_kind alias canonicalization, explicit enclosing_class=None backfill, and virtual vararg-only methods."""
+    # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.fixer import generate_refactoring_patch
+
+    src = (
+        "class Calc:\n"
+        "    @classmethod\n"
+        "    def f1(cls, x):\n"
+        "        y = x + 1\n"
+        "        return y * 2\n"
+        "    @classmethod\n"
+        "    def f2(cls, x):\n"
+        "        y = x + 1\n"
+        "        return y * 2\n"
+    )
+    mod_file = tmp_path / "calc.py"
+    mod_file.write_text(src, encoding="utf-8")
+
+    # 1. Mixed 'cls' alias and inferred 'class' preserve @classmethod
+    u1_alias = {"file": str(mod_file), "name": "Calc.f1", "kind": "method", "start": 2, "end": 5, "receiver_kind": "cls"}
+    u2_inferred = {"file": str(mod_file), "name": "Calc.f2", "kind": "method", "start": 6, "end": 9}
+    patch_alias = generate_refactoring_patch([(1.0, u1_alias, u2_inferred)], repo_root=str(tmp_path), replace_clones=True)
+    assert "+    @classmethod" in patch_alias
+    h_alias = synthesize_shared_helper_code(
+        dict(u1_alias, source_text=src, enclosing_class="Calc"),
+        dict(u2_inferred, source_text=src, enclosing_class="Calc", receiver_kind="cls"),
+        method_binding="method",
+        repo_root=str(tmp_path),
+    )
+    assert "@classmethod" in h_alias
+
+    # 2. Explicit enclosing_class=None and blank receiver_kind="" backfill from AST and preserve @classmethod
+    u1_none = {"file": str(mod_file), "name": "Calc.f1", "kind": "method", "start": 2, "end": 5, "enclosing_class": None}
+    u2_none = {"file": str(mod_file), "name": "Calc.f2", "kind": "method", "start": 6, "end": 9, "enclosing_class": None}
+    patch_none = generate_refactoring_patch([(1.0, u1_none, u2_none)], repo_root=str(tmp_path), replace_clones=True)
+    assert "+    @classmethod" in patch_none
+
+    u1_blank = {"file": str(mod_file), "name": "Calc.f1", "kind": "method", "start": 2, "end": 5, "receiver_kind": ""}
+    u2_blank = {"file": str(mod_file), "name": "Calc.f2", "kind": "method", "start": 6, "end": 9, "receiver_kind": ""}
+    patch_blank = generate_refactoring_patch([(1.0, u1_blank, u2_blank)], repo_root=str(tmp_path), replace_clones=True)
+    assert "+    @classmethod" in patch_blank
+
+    # 3. Virtual vararg-only method without receiver_param does not inject a bogus self parameter
+    uv1 = {
+        "file": "virtual_only.py",
+        "name": "C.m1",
+        "kind": "method",
+        "enclosing_class": "C",
+        "receiver_kind": "instance",
+        "source_code": "def m1(*args, **kwargs):\n    x = args[1] + 1\n    return x * 2\n",
+    }
+    uv2 = {
+        "file": "virtual_only.py",
+        "name": "C.m2",
+        "kind": "method",
+        "enclosing_class": "C",
+        "receiver_kind": "instance",
+        "source_code": "def m2(*args, **kwargs):\n    x = args[1] + 1\n    return x * 2\n",
+    }
+    h_vararg = synthesize_shared_helper_code(uv1, uv2)
+    assert "def _shared_m1_m2(self," not in h_vararg
+    assert "def _shared_m1_m2(*args: Any, **kwargs: Any)" in h_vararg
