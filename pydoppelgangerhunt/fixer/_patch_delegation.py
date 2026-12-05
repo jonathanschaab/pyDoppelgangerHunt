@@ -2017,20 +2017,22 @@ def _is_non_utf8_plan_patchable(
         if not is_cpython_parser_stack_overflow(exc, source=assembled_text):
             raise
         return False
-    for diff_line in difflib.unified_diff(
-        plan.orig_lines,
-        modified_lines,
-        fromfile=f"a/{plan.rel_path}",
-        tofile=f"b/{plan.rel_path}",
-        n=3,
+    for idx, diff_line in enumerate(
+        difflib.unified_diff(
+            plan.orig_lines,
+            modified_lines,
+            fromfile=f"a/{plan.rel_path}",
+            tofile=f"b/{plan.rel_path}",
+            n=3,
+        )
     ):
-        if diff_line.startswith(("--- ", "+++ ", "@@ ")):
+        if idx < 2 or diff_line.startswith("@@ "):
             continue
         body_line = diff_line[1:]
         try:
             if body_line.encode(plan.encoding) != body_line.encode("utf-8"):
                 return False
-        except UnicodeEncodeError:
+        except UnicodeError:
             return False
     return True
 

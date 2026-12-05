@@ -5223,6 +5223,22 @@ def test_patch_and_depgraph_support_utf8_bom_and_pep263_python_sources(tmp_path:
     assert generate_refactoring_patch(lat_clones, repo_root=str(enc_root), replace_clones=True) == ""
     assert generate_refactoring_patch(lat_clones, repo_root=str(enc_root), replace_clones=False) == ""
 
+    # Negative controls: added "++ " / removed "-- " multiline body lines are not skipped as diff headers
+    for marker in ("++ ", "-- "):
+        lat_hdr_py = enc_root / f"lat_hdr_{'plus' if marker == '++ ' else 'minus'}.py"
+        lat_hdr_py.write_bytes(
+            (
+                "# -*- coding: latin-1 -*-\n"
+                "# line 2\n# line 3\n# line 4\n"
+                f'def foo(x):\n    s = """\n{marker}caf\xe9\n"""\n    return s, x + 1\n\n'
+                f'def bar(x):\n    s = """\n{marker}caf\xe9\n"""\n    return s, x + 1\n'
+            ).encode("latin-1")
+        )
+        hdr_clones = pdh.scan_target(lat_hdr_py, min_lines=4, min_tokens=10)
+        assert len(hdr_clones) == 1
+        assert generate_refactoring_patch(hdr_clones, repo_root=str(enc_root), replace_clones=False) == ""
+        assert generate_refactoring_patch(hdr_clones, repo_root=str(enc_root), replace_clones=True) == ""
+
     # Negative control: existing lone UTF-8 BOM file fails closed rather than emitting @@ -0,0 +1,N @@
     bom_pkg = enc_root / "lone_bom_pkg"
     bom_pkg.mkdir()
