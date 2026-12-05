@@ -649,6 +649,7 @@ class _PatchBatchState:
         text: str,
         is_new_file: bool = False,
         has_utf8_bom: bool = False,
+        encoding: str = "utf-8",
     ) -> _FilePatchPlan:
         """Returns the existing _FilePatchPlan for file_p or creates and registers a new one."""
         if file_p not in self.file_plans:
@@ -658,6 +659,7 @@ class _PatchBatchState:
                 text,
                 is_new_file=is_new_file,
                 has_utf8_bom=has_utf8_bom,
+                encoding=encoding,
             )
         return self.file_plans[file_p]
 
@@ -763,7 +765,11 @@ def _load_and_validate_pair_files(
             return None
         orig_text = decoded_f1.text
         f1_plan = batch.get_plan(
-            f1_path, rel_f1, orig_text, has_utf8_bom=decoded_f1.has_utf8_bom
+            f1_path,
+            rel_f1,
+            orig_text,
+            has_utf8_bom=decoded_f1.has_utf8_bom,
+            encoding=decoded_f1.encoding,
         )
     else:
         orig_text = f1_plan.orig_text
@@ -807,6 +813,7 @@ def _load_and_validate_pair_files(
                         rel_f2,
                         decoded_f2.text,
                         has_utf8_bom=decoded_f2.has_utf8_bom,
+                        encoding=decoded_f2.encoding,
                     )
                 except (OSError, SyntaxError, LookupError, UnicodeError, ValueError):
                     f2_plan = None
@@ -1800,6 +1807,7 @@ def _resolve_shared_host_plan_and_callers(
                     decoded_shared.text,
                     is_new_file=False,
                     has_utf8_bom=decoded_shared.has_utf8_bom,
+                    encoding=decoded_shared.encoding,
                 )
             except (
                 OSError,

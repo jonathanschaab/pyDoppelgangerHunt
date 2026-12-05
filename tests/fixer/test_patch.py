@@ -5190,17 +5190,76 @@ def test_patch_and_depgraph_support_utf8_bom_and_pep263_python_sources(tmp_path:
     assert "-\ufeffdef foo(x):" in bom_patch
     assert "+\ufeff" in bom_patch
 
+    # Non-UTF-8 PEP 263 file with ASCII-only diff hunks patches cleanly (preserving distant non-ASCII bytes)
+    lat_ascii_py = enc_root / "lat_ascii_mod.py"
+    lat_ascii_py.write_bytes(
+        (
+            "# -*- coding: latin-1 -*-\n"
+            "def foo(x):\n    a = x + 1\n    b = a * 2\n    return b\n\n"
+            "def bar(x):\n    a = x + 1\n    b = a * 2\n    return b\n\n"
+            "# sep 1\n# sep 2\n# sep 3\n# sep 4\n"
+            'DISTANT_LABEL = "caf\xe9"\n'
+        ).encode("latin-1")
+    )
+    lat_ascii_clones = pdh.scan_target(lat_ascii_py, min_lines=4, min_tokens=10)
+    assert len(lat_ascii_clones) == 1
+    lat_ascii_patch = generate_refactoring_patch(
+        lat_ascii_clones, repo_root=str(enc_root), replace_clones=True
+    )
+    assert "def _shared_foo_bar" in lat_ascii_patch
+
+    # Negative controls: non-ASCII hunks in non-UTF-8 PEP 263 files fail closed (preventing broken git apply & mojibake)
     lat_py = enc_root / "lat_mod.py"
     lat_py.write_bytes(
-        '# -*- coding: latin-1 -*-\n'
-        'def foo(x):\n    s = "caf\xe9"\n    a = x + 1\n    return s, a\n\n'
-        'def bar(x):\n    s = "caf\xe9"\n    a = x + 1\n    return s, a\n'.encode("latin-1")
+        (
+            "# -*- coding: latin-1 -*-\n"
+            "# line 2\n# line 3\n# line 4\n"
+            'def foo(x):\n    s = "caf\xe9"\n    a = x + 1\n    return s, a\n\n'
+            'def bar(x):\n    s = "caf\xe9"\n    a = x + 1\n    return s, a\n'
+        ).encode("latin-1")
     )
     lat_clones = pdh.scan_target(lat_py, min_lines=4, min_tokens=10)
     assert len(lat_clones) == 1
-    lat_patch = generate_refactoring_patch(lat_clones, repo_root=str(enc_root), replace_clones=True)
-    assert "def _shared_foo_bar" in lat_patch
-    assert "caf\xe9" in lat_patch and "\ufffd" not in lat_patch
+    assert generate_refactoring_patch(lat_clones, repo_root=str(enc_root), replace_clones=True) == ""
+    assert generate_refactoring_patch(lat_clones, repo_root=str(enc_root), replace_clones=False) == ""
+
+    # Negative control: existing lone UTF-8 BOM file fails closed rather than emitting @@ -0,0 +1,N @@
+    bom_pkg = enc_root / "lone_bom_pkg"
+    bom_pkg.mkdir()
+    (bom_pkg / "__init__.py").write_bytes(b"")
+    (bom_pkg / "a.py").write_bytes(b"def f1(x):\n    a = x + 1\n    b = a * 2\n    return b\n")
+    (bom_pkg / "b.py").write_bytes(b"def f2(x):\n    a = x + 1\n    b = a * 2\n    return b\n")
+    (bom_pkg / "_common.py").write_bytes(b"\xef\xbb\xbf")
+    lone_bom_patch = generate_refactoring_patch(
+        [(
+            1.0,
+            {"file": "lone_bom_pkg/a.py", "name": "f1", "kind": "function", "start": 1, "end": 4},
+            {"file": "lone_bom_pkg/b.py", "name": "f2", "kind": "function", "start": 1, "end": 4},
+        )],
+        repo_root=str(enc_root),
+        replace_clones=True,
+        cross_file_strategy="shared_module",
+    )
+    assert lone_bom_patch == ""
+
+    # Negative control: existing # -*- coding: ascii -*- shared module rejects non-ASCII helper extraction
+    ascii_pkg = enc_root / "ascii_pkg"
+    ascii_pkg.mkdir()
+    (ascii_pkg / "__init__.py").write_bytes(b"")
+    (ascii_pkg / "a.py").write_text('def g1(x):\n    s = "caf\xe9"\n    return s, x + 1\n', encoding="utf-8")
+    (ascii_pkg / "b.py").write_text('def g2(x):\n    s = "caf\xe9"\n    return s, x + 1\n', encoding="utf-8")
+    (ascii_pkg / "_common.py").write_bytes(b"# -*- coding: ascii -*-\nX = 1\n")
+    ascii_patch = generate_refactoring_patch(
+        [(
+            1.0,
+            {"file": "ascii_pkg/a.py", "name": "g1", "kind": "function", "start": 1, "end": 3},
+            {"file": "ascii_pkg/b.py", "name": "g2", "kind": "function", "start": 1, "end": 3},
+        )],
+        repo_root=str(enc_root),
+        replace_clones=True,
+        cross_file_strategy="shared_module",
+    )
+    assert ascii_patch == ""
 
     # Negative control: genuinely undecodable binary file fails closed without emitting replacement chars
     bad_py = enc_root / "corrupt.py"

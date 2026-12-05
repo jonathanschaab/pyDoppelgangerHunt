@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import codecs
 import difflib
 import hashlib
 import logging
@@ -21,7 +22,10 @@ from typing import (
 )
 
 from pydoppelgangerhunt.config import normalize_path_string
-from pydoppelgangerhunt._ast_compat import safe_parse_ast
+from pydoppelgangerhunt._ast_compat import (
+    is_cpython_parser_stack_overflow,
+    safe_parse_ast,
+)
 from pydoppelgangerhunt.fixer._df_cache import _get_or_parse_tree
 from pydoppelgangerhunt.fixer._df_cfg import (
     _collect_scope_direct_bindings,
@@ -1201,6 +1205,7 @@ class _FilePatchPlan:
         orig_text: str,
         is_new_file: bool = False,
         has_utf8_bom: bool = False,
+        encoding: str = "utf-8",
     ) -> None:
         self.path = file_path
         self.rel_path = rel_path
@@ -1208,6 +1213,7 @@ class _FilePatchPlan:
         self.orig_lines = [] if is_new_file else split_source_lines(orig_text)
         self.is_new_file = is_new_file
         self.has_utf8_bom = has_utf8_bom
+        self.encoding = encoding
         if is_new_file:
             self.line_char_offsets: Sequence[int] = [0]
             self.line_byte_offsets: Sequence[int] = [0]
@@ -1990,16 +1996,64 @@ def _assemble_file_patch_lines(
     return lines_with_imports
 
 
+def _is_non_utf8_plan_patchable(
+    plan: _FilePatchPlan,
+    modified_lines: Sequence[str],
+    assembled_text: str,
+) -> bool:
+    """Ensures a non-UTF-8 file plan encodes cleanly, compiles as bytes, and matches UTF-8 diff bytes."""
+    try:
+        codec_name = codecs.lookup(plan.encoding).name
+    except LookupError:
+        return False
+    if codec_name in ("utf-8", "utf-8-sig"):
+        return True
+    try:
+        encoded_mod = assembled_text.encode(plan.encoding)
+        compile(encoded_mod, plan.rel_path, "exec")
+    except (UnicodeEncodeError, SyntaxError, ValueError, RecursionError):
+        return False
+    except MemoryError as exc:
+        if not is_cpython_parser_stack_overflow(exc, source=assembled_text):
+            raise
+        return False
+    for diff_line in difflib.unified_diff(
+        plan.orig_lines,
+        modified_lines,
+        fromfile=f"a/{plan.rel_path}",
+        tofile=f"b/{plan.rel_path}",
+        n=3,
+    ):
+        if diff_line.startswith(("--- ", "+++ ", "@@ ")):
+            continue
+        body_line = diff_line[1:]
+        try:
+            if body_line.encode(plan.encoding) != body_line.encode("utf-8"):
+                return False
+        except UnicodeEncodeError:
+            return False
+    return True
+
+
 def _verify_file_plan_syntax(
     plan: _FilePatchPlan,
     replace_clones: bool,
     repo_root: Optional[str] = None,
 ) -> bool:
-    """Compiles the assembled output of a file plan, returning False on SyntaxError."""
+    """Compiles the assembled output of a file plan, returning False on SyntaxError or unsafe diff bytes."""
+    if not plan.is_new_file and plan.has_utf8_bom and not plan.orig_lines:
+        return False
     modified_lines = _assemble_file_patch_lines(
         plan, replace_clones=replace_clones, repo_root=repo_root
     )
-    return _compile_source_safely("".join(modified_lines), plan.rel_path)
+    assembled_text = "".join(modified_lines)
+    if not _compile_source_safely(assembled_text, plan.rel_path):
+        return False
+    if not plan.is_new_file and not _is_non_utf8_plan_patchable(
+        plan, modified_lines, assembled_text
+    ):
+        return False
+    return True
 
 
 def _render_file_patch_plan(

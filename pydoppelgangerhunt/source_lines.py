@@ -819,10 +819,11 @@ def _extract_notebook_cell_lines(nb_data: Any, cell_idx: int) -> Optional[List[s
 
 
 class _DecodedPythonSource(NamedTuple):
-    """Decoded Python source text and whether the raw file began with a UTF-8 BOM."""
+    """Decoded Python source text, UTF-8 BOM presence, and resolved source encoding."""
 
     text: str
     has_utf8_bom: bool
+    encoding: str = "utf-8"
 
 
 def _read_python_source_text_with_bom(
@@ -837,7 +838,7 @@ def _read_python_source_text_with_bom(
         with io.TextIOWrapper(
             io.BytesIO(raw_bytes), encoding=encoding, newline=None
         ) as text_fh:
-            return _DecodedPythonSource(text_fh.read(), has_utf8_bom)
+            return _DecodedPythonSource(text_fh.read(), has_utf8_bom, encoding)
     except (SyntaxError, LookupError, UnicodeError, ValueError):
         if strict:
             raise
@@ -847,7 +848,7 @@ def _read_python_source_text_with_bom(
             errors="replace",
             newline=None,
         ) as text_fh:
-            return _DecodedPythonSource(text_fh.read(), has_utf8_bom)
+            return _DecodedPythonSource(text_fh.read(), has_utf8_bom, "utf-8-sig")
 
 
 def read_python_source_text(

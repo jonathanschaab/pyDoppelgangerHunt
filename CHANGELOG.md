@@ -299,7 +299,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **UTF-8 BOM & PEP 263 Decoding Parity, Receiver/Import/Ordering Safety, & Provenance Fixes**:
   Decoded UTF-8 BOM and PEP 263 Python files consistently across harvesting, source extraction, DRY
   metrics, dependency-graph analysis, and unified-diff patching (preserving leading UTF-8 BOM bytes
-  on patched line 1 without lossy replacement), decoded `.ipynb` and `baseline.json` files with
+  on patched non-empty line 1, failing closed on lone-BOM existing files, undecodable bytes, and
+  non-UTF-8 diff hunks whose bytes diverge from UTF-8 to preserve `git apply` fidelity without
+  mojibake), decoded `.ipynb` and `baseline.json` files with
   `utf-8-sig`, forwarded `repo_root` in rejected refactoring suggestions, rejected empty-normalized
   paths in `CanonicalPathResolver.equivalent()`, backfilled blank `receiver_kind=""` while honoring
   explicit `None` opt-out, preserved non-attribute custom receiver loads, ordered module helpers
