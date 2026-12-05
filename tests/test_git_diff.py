@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -14,21 +13,10 @@ import pydoppelgangerhunt
 
 from pydoppelgangerhunt import (
     check_temporal_divergence,
-    compute_repository_dry_stats,
-    compute_unit_coverage,
     extract_unit_source_code,
     filter_clones_by_git_diff,
-    format_github_annotations,
-    format_json_report,
-    format_sarif_report,
-    generate_html_report,
-    generate_refactoring_patch,
     is_unit_in_modified_ranges,
     parse_git_diff_hunks,
-    scan_target,
-)
-from pydoppelgangerhunt.fixer import (  # pylint: disable=protected-access
-    _build_whole_method_delegation,
 )
 
 
@@ -207,15 +195,73 @@ def test_partial_hunk_policy_and_diff_overlap(tmp_path: Path) -> None:
     # No git repo initialized in cli_src so modified_ranges is empty -> exits 0 (clean)
     assert cli_exit == 0
 
-def test_compute_unit_diff_overlap_with_notebook_cell_fragment() -> None:
-    """Verifies that notebook cell fragments (#cell_1) are stripped when matching diff ranges."""
-    from pydoppelgangerhunt.git_diff import compute_unit_diff_overlap  # pylint: disable=import-outside-toplevel
+def test_compute_unit_diff_overlap_with_notebook_cell_fragment(tmp_path: Path) -> None:
+    """Verifies notebook cell anchors map cell-local lines to raw .ipynb JSON spans and fall back conservatively."""
+    import json as _json  # pylint: disable=import-outside-toplevel
+    from unittest import mock  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.git_diff import (  # pylint: disable=import-outside-toplevel
+        compute_unit_diff_overlap,
+        get_git_blame_info,
+    )
 
-    unit = {"file": "notebooks/analysis.ipynb#cell_3", "start": 10, "end": 20}
-    modified_ranges = {"notebooks/analysis.ipynb": [(12, 16)]}
-    count, ratio = compute_unit_diff_overlap(unit, modified_ranges)
-    assert count == 5
-    assert ratio == round(5 / 11, 4)
+    # 1. Real .ipynb on disk: edit inside cell 2's JSON lines matches cell 2 only, not cell 1
+    nb_path = tmp_path / "analysis.ipynb"
+    nb_obj = {
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": [
+            {
+                "cell_type": "code",
+                "metadata": {},
+                "source": ["def f1():\n", "    return 1\n"],
+            },
+            {
+                "cell_type": "code",
+                "metadata": {},
+                "source": ["def f2():\n", "    x = 10\n", "    return x\n"],
+            },
+        ],
+    }
+    nb_text = _json.dumps(nb_obj, indent=2)
+    nb_path.write_text(nb_text, encoding="utf-8")
+    nb_lines = nb_text.splitlines()
+    x10_json_line = next(i + 1 for i, ln in enumerate(nb_lines) if "x = 10" in ln)
+    modified_ranges = {str(nb_path).replace("\\", "/"): [(x10_json_line, x10_json_line)]}
+
+    u_cell1 = {"file": f"{nb_path}#cell_1", "start": 1, "end": 2}
+    u_cell2 = {"file": f"{nb_path}#cell_2", "start": 1, "end": 3}
+    assert compute_unit_diff_overlap(u_cell1, modified_ranges) == (0, 0.0)
+    c2_count, c2_ratio = compute_unit_diff_overlap(u_cell2, modified_ranges)
+    assert c2_count == 1
+    assert c2_ratio == round(1 / 3, 4)
+
+    # 2. get_git_blame_info translates cell-local lines to JSON lines when notebook exists
+    captured_args: list[list[str]] = []
+
+    def _record_git_cmd(args: list[str], cwd: object = None) -> str:
+        _ = cwd
+        captured_args.append(list(args))
+        return ""
+
+    with mock.patch(
+        "pydoppelgangerhunt.git_diff._run_git_command",
+        side_effect=_record_git_cmd,
+    ):
+        get_git_blame_info(f"{nb_path}#cell_2", 2, 2, repo_root=str(tmp_path))
+    assert captured_args and f"{x10_json_line},{x10_json_line}" in captured_args[0]
+
+    # 3. Unmapped notebook without disk/inline JSON falls back conservatively for diff and Unknown for blame
+    u_missing = {"file": "notebooks/missing.ipynb#cell_3", "start": 10, "end": 20}
+    count_missing, ratio_missing = compute_unit_diff_overlap(
+        u_missing, {"notebooks/missing.ipynb": [(12, 16)]}
+    )
+    assert count_missing == 11
+    assert ratio_missing == 1.0
+    with mock.patch("pydoppelgangerhunt.git_diff._run_git_command") as mock_cmd:
+        blame_missing = get_git_blame_info("notebooks/missing.ipynb#cell_3", 1, 3)
+        assert blame_missing["commit"] == "unknown"
+        mock_cmd.assert_not_called()
 
 
 def test_compute_unit_diff_overlap_with_literal_hash_in_path() -> None:
@@ -267,7 +313,8 @@ def test_defensive_unit_file_handling_in_diff_and_reporters(tmp_path: Path) -> N
 
 def test_single_line_delegation_with_type_annotations_and_none_bounds() -> None:
     """Verifies that single-line functions with type annotations preserve their signatures during delegation."""
-    from pydoppelgangerhunt.fixer import _build_whole_method_delegation, _find_sig_colon  # pylint: disable=protected-access
+    from pydoppelgangerhunt.fixer.patch import _build_whole_method_delegation  # pylint: disable=protected-access
+    from pydoppelgangerhunt.fixer.source import _find_sig_colon  # pylint: disable=protected-access
     from pydoppelgangerhunt.git_diff import check_temporal_divergence
     from pydoppelgangerhunt.reporters import format_github_annotations
 
@@ -308,12 +355,24 @@ def test_single_line_delegation_with_type_annotations_and_none_bounds() -> None:
     ann = format_github_annotations([(0.9, u_open, u_other)])
     assert "line=42,endLine=42" in ann[0]
 
-    # 5. check_temporal_divergence defensive None end handling
-    res = check_temporal_divergence(u_open, u_other)
-    assert res is None or isinstance(res, dict)
+    # 5. check_temporal_divergence defensive None end handling (mocked git blame)
+    from unittest import mock as _mock  # pylint: disable=import-outside-toplevel
 
-def test_batch_35_git_blame_dictionary_porcelain_parsing() -> None:
-    """Tests Batch 35: git blame porcelain parsing with out-of-order and repeated commit headers."""
+    with _mock.patch(
+        "pydoppelgangerhunt.git_diff.get_git_blame_info",
+        side_effect=[
+            {"author": "A", "commit": "11111111", "timestamp": 1_700_000_000, "summary": "old"},
+            {"author": "B", "commit": "22222222", "timestamp": 1_710_000_000, "summary": "new"},
+        ],
+    ) as mock_blame:
+        res = check_temporal_divergence(u_open, u_other)
+    assert res is not None
+    assert res["divergence_days"] > 90
+    mock_blame.assert_any_call("target.py", 42, 42, repo_root=None)
+    mock_blame.assert_any_call("target.py", 100, 105, repo_root=None)
+
+def test_git_blame_dictionary_porcelain_parsing() -> None:
+    """Verifies git blame porcelain parsing with out-of-order and repeated commit headers."""
     import unittest.mock as mock
     from pydoppelgangerhunt.git_diff import get_git_blame_info
 
@@ -348,8 +407,8 @@ def test_batch_35_git_blame_dictionary_porcelain_parsing() -> None:
         assert blame_2["timestamp"] == 1720000000
         assert blame_2["summary"] == "Bob commit"
 
-def test_batch_41_unified_path_normalization_and_html_escaping(tmp_path: Path) -> None:
-    """Verifies Batch 41 unified path normalization across reporters, diff, coverage, and HTML escaping."""
+def test_unified_path_normalization_and_html_escaping(tmp_path: Path) -> None:
+    """Verifies unified path normalization across reporters, diff, coverage, and HTML escaping."""
     from pydoppelgangerhunt.cli import _audit_clone_risk_warnings  # pylint: disable=protected-access
     from pydoppelgangerhunt.config import normalize_path_string
     from pydoppelgangerhunt.coverage import _read_xml_coverage  # pylint: disable=protected-access
@@ -438,7 +497,6 @@ def test_batch_41_unified_path_normalization_and_html_escaping(tmp_path: Path) -
 
     # 10. canonical_path_key and _normalize_exemption_endpoint
     import os
-    from pydoppelgangerhunt.config import canonical_path_key
     from pydoppelgangerhunt.matcher import _normalize_exemption_endpoint, scan_target
     from pydoppelgangerhunt.clustering import unit_key, _normalize_unit_file  # pylint: disable=protected-access
     from pydoppelgangerhunt.metrics import compute_repository_dry_stats
@@ -482,7 +540,7 @@ def test_batch_41_unified_path_normalization_and_html_escaping(tmp_path: Path) -
     if os.name == "nt" or sys.platform == "win32":
         assert stats_case["dloc"] == 5
 
-def test_batch_61_column_precision_and_diff_robustness() -> None:
+def test_column_precision_and_diff_robustness() -> None:
     """Verifies SARIF/annotation column precision, matcher column handling, and diff parser robustness."""
     from pydoppelgangerhunt.git_diff import parse_git_diff_hunks
     from pydoppelgangerhunt.matcher import merge_adjacent_clones, suppress_subclones
@@ -622,7 +680,7 @@ def test_batch_61_column_precision_and_diff_robustness() -> None:
     assert hunks["path with space/module.py"] == [(1, 10)]
     assert "corrupt.py" not in hunks
 
-def test_batch_65_git_sha256_diff_prefixes_and_quoted_toml_arrays(
+def test_git_sha256_diff_prefixes_and_quoted_toml_arrays(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verifies SHA-256 git blame parsing, git diff prefix determinism, and quote-aware TOML arrays."""
@@ -782,20 +840,39 @@ def test_git_diff_args_contain_double_dash_delimiter(monkeypatch: pytest.MonkeyP
     # 1. With since_ref
     get_git_modified_files(since_ref="release_branch")
     assert len(captured_cmds) == 1
-    assert captured_cmds[0] == ["diff", "--name-only", "release_branch", "--"]
+    assert captured_cmds[0] == ["diff", "--no-color", "--name-only", "release_branch", "--"]
 
     get_git_modified_line_ranges(since_ref="release_branch")
     assert len(captured_cmds) == 2
-    assert captured_cmds[1] == ["diff", "--unified=0", "--src-prefix=a/", "--dst-prefix=b/", "release_branch", "--"]
+    assert captured_cmds[1] == [
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--unified=0",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "release_branch",
+        "--",
+    ]
 
     # 2. Without since_ref (unstaged working tree diff)
     get_git_modified_files()
     assert len(captured_cmds) == 3
-    assert captured_cmds[2] == ["diff", "--name-only", "--"]
+    assert captured_cmds[2] == ["diff", "--no-color", "--name-only", "--"]
 
     get_git_modified_line_ranges()
     assert len(captured_cmds) == 4
-    assert captured_cmds[3] == ["diff", "--unified=0", "--src-prefix=a/", "--dst-prefix=b/", "--"]
+    assert captured_cmds[3] == [
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--unified=0",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--",
+    ]
 
 
 def test_run_git_command_utf8_decoding_and_replace(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1521,3 +1598,125 @@ def test_git_diff_zero_and_colon_coordinates_clamped(tmp_path: Path) -> None:
         assert mock_blame.call_count == 2
         mock_blame.assert_any_call("a.py", 1, 1, repo_root=str(tmp_path))
         mock_blame.assert_any_call("b.py", 1, 1, repo_root=str(tmp_path))
+
+
+def test_parse_git_diff_hunks_preserves_body_dashes_and_diff_range_map_case_folding() -> None:
+    """Verifies deleted '-- ' / added '++ ' lines inside hunk bodies do not reset file tracking."""
+    import os  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.git_diff import (  # pylint: disable=import-outside-toplevel
+        DiffRangeMap,
+        parse_git_diff_hunks,
+    )
+
+    diff_text = (
+        "--- a/service.py\n"
+        "+++ b/service.py\n"
+        "@@ -10,1 +10,0 @@\n"
+        "--- old SQL comment\n"
+        "@@ -30,0 +30,10 @@\n"
+        "+++ added double-plus comment\n"
+        "+def cloned():\n"
+        "+    return 1\n"
+    )
+    hunks = parse_git_diff_hunks(diff_text)
+    assert hunks == {"service.py": [(30, 39)]}
+
+    drm = DiffRangeMap(repo_ranges={"Src/Foo.py": [(1, 10)]})
+    if os.name == "nt":
+        assert drm.get_ranges_for_unit({"file": "src/foo.py"}, unit_basis="repo") == [(1, 10)]
+    else:
+        assert drm.get_ranges_for_unit({"file": "src/foo.py"}, unit_basis="repo") is None
+        assert drm.get_ranges_for_unit({"file": "Src/Foo.py"}, unit_basis="repo") == [(1, 10)]
+
+
+def test_parse_git_diff_hunks_ignores_body_header_lookalikes_in_git_diff() -> None:
+    """Verifies active git diff hunks do not treat deleted '-- ' / added '++ ' lines as new file headers."""
+    from pydoppelgangerhunt.git_diff import parse_git_diff_hunks  # pylint: disable=import-outside-toplevel
+
+    diff_text = (
+        "diff --git a/real.py b/real.py\n"
+        "--- a/real.py\n"
+        "+++ b/real.py\n"
+        "@@ -10,1 +10,1 @@\n"
+        "--- foo\n"
+        "+++ bar\n"
+        "@@ -20,0 +20,3 @@\n"
+        "+x = 1\n"
+        "+y = 2\n"
+        "+z = 3\n"
+    )
+    hunks = parse_git_diff_hunks(diff_text, strip_prefix=True)
+    assert "bar" not in hunks
+    assert hunks == {"real.py": [(10, 10), (20, 22)]}
+
+
+def test_diff_range_map_case_folds_tagged_keys_on_lowercase_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies tagged DiffRangeMap keys match lowercase queries on case-folding platforms."""
+    from pydoppelgangerhunt.git_diff import DiffRangeMap  # pylint: disable=import-outside-toplevel
+
+    monkeypatch.setattr("os.name", "nt")
+    drm = DiffRangeMap({"repo:Pkg/Foo.py": [(1, 10)]})
+    assert drm.get_ranges_for_unit({"file": "pkg/foo.py"}, unit_basis="repo") == [(1, 10)]
+
+
+def test_git_diff_blocks_unicode_line_separator_spoofing_and_edge_headers() -> None:
+    """Verifies strict LF/CRLF splitting blocks header/blame spoofing and handles quoted/empty/b-dir diffs."""
+    from unittest import mock  # pylint: disable=import-outside-toplevel
+    from pydoppelgangerhunt.git_diff import (  # pylint: disable=import-outside-toplevel
+        _extract_diff_header_path,
+        get_git_blame_info,
+        parse_git_diff_hunks,
+    )
+
+    # 1. Form-feed / U+2028 inside diff body cannot forge subsequent file headers
+    spoof_diff = (
+        "diff --git a/real.py b/real.py\n"
+        "--- a/real.py\n"
+        "+++ b/real.py\n"
+        "@@ -1,0 +1,2 @@\n"
+        "+x = 'a\x0c+++ b/victim.py\x0c@@ -0,0 +1,5 @@\x0c+forged = 1'\n"
+        "+y = 2\n"
+    )
+    parsed_spoof = parse_git_diff_hunks(spoof_diff)
+    assert "victim.py" not in parsed_spoof
+    assert parsed_spoof == {"real.py": [(1, 2)]}
+
+    # 2. Form-feed in git blame summary cannot forge author metadata
+    blame_spoof = (
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1 1 1\n"
+        "author RealAuthor\n"
+        "author-time 1700000000\n"
+        "summary msg\x0cauthor ForgedAuthor\n"
+    )
+    with mock.patch("pydoppelgangerhunt.git_diff._run_git_command", return_value=blame_spoof):
+        blame = get_git_blame_info("real.py", 1, 1)
+    assert blame["author"] == "RealAuthor"
+
+    # 3. Quoted header path with escaped quote and trailing quoted timestamp comment
+    assert _extract_diff_header_path('"a/foo\\"bar.py"\t2026-01-01 "tz"') == 'a/foo"bar.py'
+
+    # 4. Whitespace-stripped empty context line does not prematurely end hunk tracking
+    empty_ctx_diff = (
+        "diff --git a/real.py b/real.py\n"
+        "--- a/real.py\n"
+        "+++ b/real.py\n"
+        "@@ -1,3 +1,3 @@\n"
+        " line1\n"
+        "\n"
+        "-old\n"
+        "+--- a/fake.py\n"
+    )
+    parsed_empty_ctx = parse_git_diff_hunks(empty_ctx_diff)
+    assert "fake.py" not in parsed_empty_ctx
+    assert parsed_empty_ctx == {"real.py": [(1, 3)]}
+
+    # 5. --no-prefix rename inside a directory named 'b/' preserves the 'b/' prefix
+    no_prefix_b_rename = (
+        "--- b/old_mod.py\n"
+        "+++ b/new_mod.py\n"
+        "@@ -1,1 +1,2 @@\n"
+        "+x = 1\n"
+    )
+    assert parse_git_diff_hunks(no_prefix_b_rename) == {"b/new_mod.py": [(1, 2)]}

@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from pydoppelgangerhunt.config import canonical_path_key
-from pydoppelgangerhunt.source_lines import resolve_unit_line_bounds
+from pydoppelgangerhunt.source_lines import (
+    parse_unit_coord,
+    resolve_unit_line_bounds,
+    unit_file_str,
+)
 
 
 class UnionFind:
@@ -43,14 +48,21 @@ class UnionFind:
 
 
 def _normalize_unit_file(unit: Dict[str, Any]) -> str:
-    return canonical_path_key(str(unit.get("file") or ""), strip_anchor=True)
+    return canonical_path_key(unit_file_str(unit), strip_anchor=True)
 
 
 def unit_key(unit: Dict[str, Any]) -> str:
     """Generates unique deterministic string key for an AST unit."""
-    norm_file = canonical_path_key(str(unit.get("file") or ""), strip_anchor=False)
+    norm_file = canonical_path_key(unit_file_str(unit), strip_anchor=False)
     s, e = resolve_unit_line_bounds(unit)
     name = str(unit.get("name") or "unit")
+    try:
+        sc = parse_unit_coord(unit, "start_col", default=None)
+        ec = parse_unit_coord(unit, "end_col", default=None)
+    except (ValueError, TypeError):
+        sc, ec = None, None
+    if sc is not None and ec is not None:
+        return f"{norm_file}:{s}:{sc}-{e}:{ec}:{name}"
     return f"{norm_file}:{s}-{e}:{name}"
 
 
@@ -142,6 +154,20 @@ def cluster_clone_families(
     - 'medoid': Centroid-based agglomerative clustering tracking a dynamic medoid and requiring
       similarity to medoid >= min_similarity_floor.
     """
+    def _validate_finite_float(name: str, val: Any, *, non_negative: bool = False) -> None:
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or not math.isfinite(val)
+            or (non_negative and val < 0.0)
+        ):
+            qual = "non-negative finite" if non_negative else "finite"
+            raise ValueError(f"{name} must be a {qual} number, got {val!r}")
+
+    if min_similarity_floor is not None:
+        _validate_finite_float("min_similarity_floor", min_similarity_floor)
+    _validate_finite_float("linkage_tolerance", linkage_tolerance, non_negative=True)
+
     if not clones:
         return []
 
@@ -150,15 +176,23 @@ def cluster_clone_families(
     deduped_pairs: Dict[Tuple[str, str], float] = {}
 
     for sim, u1, u2 in clones:
+        if isinstance(sim, bool) or not isinstance(sim, (int, float)) or not math.isfinite(sim):
+            continue
         k1 = unit_key(u1)
         k2 = unit_key(u2)
+        if k1 == k2:
+            continue
+        sim_val = float(sim)
         unit_map[k1] = u1
         unit_map[k2] = u2
-        sim_matrix[(k1, k2)] = max(sim_matrix.get((k1, k2), 0.0), sim)
-        sim_matrix[(k2, k1)] = max(sim_matrix.get((k2, k1), 0.0), sim)
+        sim_matrix[(k1, k2)] = max(sim_matrix.get((k1, k2), 0.0), sim_val)
+        sim_matrix[(k2, k1)] = max(sim_matrix.get((k2, k1), 0.0), sim_val)
 
         edge_key = (k1, k2) if k1 <= k2 else (k2, k1)
-        deduped_pairs[edge_key] = max(deduped_pairs.get(edge_key, 0.0), sim)
+        deduped_pairs[edge_key] = max(deduped_pairs.get(edge_key, 0.0), sim_val)
+
+    if not deduped_pairs:
+        return []
 
     all_keys = sorted(unit_map.keys())
 
@@ -175,22 +209,24 @@ def cluster_clone_families(
     ]
 
     floor = (
-        min_similarity_floor
+        float(min_similarity_floor)
         if min_similarity_floor is not None
-        else (min(sim for sim, _, _ in clones) if clones else 0.0)
+        else min(deduped_pairs.values())
     )
 
     effective_tolerance = linkage_tolerance
     if linkage == "quasi_complete" and effective_tolerance == 0.0:
         effective_tolerance = 0.05
 
+    _cluster_eps = 1e-12
     raw_clusters: List[List[str]] = []
     medoid_cache: Dict[Tuple[str, ...], Tuple[str, float]] = {}
 
     if linkage == "single":
         uf = UnionFind()
-        for _, k1, k2 in sorted_pairs:
-            uf.union(k1, k2)
+        for sim, k1, k2 in sorted_pairs:
+            if sim + _cluster_eps >= floor:
+                uf.union(k1, k2)
 
         groups: Dict[str, List[str]] = {}
         for k in all_keys:
@@ -213,8 +249,11 @@ def cluster_clone_families(
             total_cross_sim = 0.0
             for u in c1:
                 for v in c2:
-                    edge_sim = sim_matrix.get((u, v), 0.0)
-                    if edge_sim < min_allowed_edge:
+                    if (u, v) not in sim_matrix:
+                        can_merge = False
+                        break
+                    edge_sim = sim_matrix[(u, v)]
+                    if edge_sim + _cluster_eps < min_allowed_edge:
                         can_merge = False
                         break
                     total_cross_sim += edge_sim
@@ -223,7 +262,7 @@ def cluster_clone_families(
 
             if can_merge and effective_tolerance > 0.0:
                 avg_cross_sim = total_cross_sim / (len(c1) * len(c2))
-                if avg_cross_sim < floor:
+                if avg_cross_sim + _cluster_eps < floor:
                     can_merge = False
 
             if can_merge:
@@ -245,7 +284,7 @@ def cluster_clone_families(
             total_cross_sim = sum(sim_matrix.get((u, v), 0.0) for u in c1 for v in c2)
             avg_cross_sim = total_cross_sim / (len(c1) * len(c2))
 
-            if avg_cross_sim >= floor:
+            if avg_cross_sim + _cluster_eps >= floor:
                 merged = c1 | c2
                 for node in merged:
                     cluster_map[node] = merged
@@ -267,7 +306,7 @@ def cluster_clone_families(
             )
 
             can_merge = all(
-                (node == cand_medoid or sim_matrix.get((node, cand_medoid), 0.0) >= floor)
+                (node == cand_medoid or sim_matrix.get((node, cand_medoid), 0.0) + _cluster_eps >= floor)
                 for node in candidate_merged
             )
 
@@ -280,7 +319,7 @@ def cluster_clone_families(
 
     else:
         raise ValueError(
-            f"Unsupported linkage strategy '{linkage}'. Expected 'single', 'complete', 'quasi_complete', 'average', or 'medoid'."
+            f"Unsupported linkage strategy '{linkage}'. Expected 'single', 'complete', 'quasi_complete', 'average', 'medoid', or 'centroid'."
         )
 
     clusters = [m for m in raw_clusters if len(m) >= 2]
@@ -290,7 +329,7 @@ def cluster_clone_families(
         members = [unit_map[k] for k in member_keys]
         members.sort(
             key=lambda u: (
-                canonical_path_key(str(u.get("file") or ""), strip_anchor=False),
+                canonical_path_key(unit_file_str(u), strip_anchor=False),
                 resolve_unit_line_bounds(u)[0],
             )
         )
@@ -330,7 +369,7 @@ def cluster_clone_families(
         key=lambda f: (
             -f["member_count"],
             -round(f["avg_similarity"], 9),
-            _normalize_unit_file(f["members"][0]),
+            canonical_path_key(unit_file_str(f["members"][0]), strip_anchor=False),
             resolve_unit_line_bounds(f["members"][0])[0],
             str(f["medoid"].get("name") or "") if isinstance(f.get("medoid"), dict) else "",
         )

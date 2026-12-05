@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import logging
 import math
@@ -20,14 +21,22 @@ from pydoppelgangerhunt.config import (
     find_python_files,
 )
 from pydoppelgangerhunt.git_diff import get_git_repo_root
-from pydoppelgangerhunt.source_lines import parse_unit_coord, resolve_unit_line_bounds
-from pydoppelgangerhunt.baseline import (
-    HARVEST_BOOLEAN_MODES,
+from pydoppelgangerhunt.source_lines import (
+    coerce_unit_file_str,
+    parse_unit_coord,
+    resolve_unit_line_bounds,
+    unit_file_str,
+)
+from pydoppelgangerhunt._baseline_calibration import (
     _safe_bool,
     _safe_index_frequency,
     _safe_int,
     _safe_min_corpus,
     _safe_total_units,
+    normalize_calibration_max_index_frequency,
+)
+from pydoppelgangerhunt.baseline import (
+    HARVEST_BOOLEAN_MODES,
     compute_calibration_config_hash,
 )
 from pydoppelgangerhunt.parser import harvest_file_units
@@ -79,17 +88,24 @@ def get_boilerplate_stop_shingles() -> Set[Tuple[str, ...]]:
     return set(DEFAULT_STOP_SHINGLES)
 
 
-def _normalize_matcher_file(file_str: Optional[str]) -> str:
-    """Normalizes unit file path string for robust matching, preserving cell anchors."""
-    return canonical_path_key(file_str, strip_anchor=False)
+def _normalize_matcher_file(file_str: Any) -> str:
+    """Normalizes unit file path string (or os.PathLike) for robust matching, preserving cell anchors."""
+    return canonical_path_key(coerce_unit_file_str(file_str), strip_anchor=False)
 
 
 def _split_exemption_endpoint(ep: str) -> Tuple[str, Optional[str]]:
-    """Splits an exemption endpoint into (file_path, symbol_name), accounting for Windows drive letters."""
+    """Splits an exemption endpoint into (file_path, symbol_name), accounting for Windows drive letters, colon-containing directory names, and colon-containing unit names."""
     if ":" not in ep:
         return ep, None
-    f_part, sym_part = ep.rsplit(":", 1)
-    if "/" in sym_part or "\\" in sym_part or (len(f_part) == 1 and f_part.isalpha()):
+    drive_start = 2 if (len(ep) >= 3 and ep[0].isalpha() and ep[1] == ":" and ep[2] in ("/", "\\")) else 0
+    last_sep = max(ep.rfind("/"), ep.rfind("\\"))
+    search_start = max(drive_start, last_sep + 1)
+    colon_idx = ep.find(":", search_start)
+    if colon_idx < 0:
+        return ep, None
+    f_part = ep[:colon_idx]
+    sym_part = ep[colon_idx + 1 :]
+    if not f_part or not sym_part or "/" in sym_part or "\\" in sym_part:
         return ep, None
     return f_part, sym_part
 
@@ -126,6 +142,9 @@ def _shingle_sort_key(k: Any) -> Tuple[int, Any]:
 
 
 
+_BOUND_EPS = 1e-12
+
+
 def lcs_alignment_similarity(
     tokens_a: Sequence[str],
     tokens_b: Sequence[str],
@@ -138,7 +157,7 @@ def lcs_alignment_similarity(
     len_b = len(tokens_b)
     # SourcererCC theoretical upper-bound check: max possible similarity
     max_possible = (2.0 * min(len_a, len_b)) / (len_a + len_b)
-    if threshold is not None and max_possible < threshold:
+    if threshold is not None and max_possible + _BOUND_EPS < threshold:
         return 0.0
 
     if len_a < len_b:
@@ -227,10 +246,17 @@ def compute_pair_similarity(
 
     len1 = u1.get("token_count", len(u1.get("tokens", [])))
     len2 = u2.get("token_count", len(u2.get("tokens", [])))
-    if threshold is not None and len1 > 0 and len2 > 0:
-        max_possible = (2.0 * min(len1, len2)) / (len1 + len2)
-        if max_possible < threshold:
-            return 0.0
+    if threshold is not None and not tfidf:
+        if (gapped_tolerance or bag_of_tokens) and len1 > 0 and len2 > 0:
+            max_possible = (2.0 * min(len1, len2)) / (len1 + len2)
+            if max_possible + _BOUND_EPS < threshold:
+                return 0.0
+        elif not gapped_tolerance and not bag_of_tokens:
+            s1_len = len(u1.get("shingles") or ())
+            s2_len = len(u2.get("shingles") or ())
+            if s1_len > 0 and s2_len > 0:
+                if (min(s1_len, s2_len) / max(s1_len, s2_len)) + _BOUND_EPS < threshold:
+                    return 0.0
 
     if tfidf and idf_weights is not None:
         if bag_of_tokens:
@@ -242,10 +268,10 @@ def compute_pair_similarity(
         )
     if gapped_tolerance:
         # SourcererCC Theorem: LCS similarity >= T requires Multiset Jaccard >= T / (2 - T)
-        if threshold is not None and threshold > 0:
+        if threshold is not None and 0 < threshold < 2.0 and u1.get("vector") and u2.get("vector"):
             min_m_jaccard = threshold / (2.0 - threshold)
             m_jaccard = multiset_jaccard_similarity(u1.get("vector", {}), u2.get("vector", {}))
-            if m_jaccard < min_m_jaccard:
+            if m_jaccard + _BOUND_EPS < min_m_jaccard:
                 return 0.0
         return lcs_alignment_similarity(
             u1.get("tokens", []), u2.get("tokens", []), threshold=threshold
@@ -264,19 +290,26 @@ def _update_merged_unit_columns(
     donor_end: int,
 ) -> None:
     """Propagates outer column boundaries when merging two adjacent or overlapping units."""
-    for key, d_pos, t_pos, is_expanded, agg in (
-        ("start_col", donor_start, target_start, donor_start < target_start, min),
-        ("end_col", donor_end, target_end, donor_end > target_end, max),
+    for key, aliases, d_pos, t_pos, is_expanded, agg in (
+        ("start_col", ("start_col_offset", "col_offset"), donor_start, target_start, donor_start < target_start, min),
+        ("end_col", ("end_col_offset",), donor_end, target_end, donor_end > target_end, max),
     ):
+        donor_val = parse_unit_coord(donor_unit, key, default=None)
         if is_expanded:
-            target_unit[key] = donor_unit.get(key)
-        elif d_pos == t_pos and donor_unit.get(key) is not None:
+            target_unit[key] = donor_val
+            for alias in aliases:
+                target_unit.pop(alias, None)
+        elif d_pos == t_pos:
             curr_val = parse_unit_coord(target_unit, key, default=None)
-            donor_val = parse_unit_coord(donor_unit, key, default=None)
             if curr_val is not None and donor_val is not None:
                 target_unit[key] = agg(curr_val, donor_val)
-            elif donor_val is not None:
-                target_unit[key] = donor_val
+                for alias in aliases:
+                    target_unit.pop(alias, None)
+            elif curr_val is not None:
+                # donor_val is None (unbounded): widen target boundary to unbounded
+                target_unit[key] = None
+                for alias in aliases:
+                    target_unit.pop(alias, None)
 
 
 def _check_column_bounds_relationship(
@@ -297,12 +330,13 @@ def _check_column_bounds_relationship(
     p_ec = parse_unit_coord(p_unit, "end_col", default=None)
     c_ec = parse_unit_coord(c_unit, "end_col", default=None)
 
-    if c_start == p_start and p_sc is not None and c_sc is not None:
-        if c_sc < p_sc:
+    if c_start == p_start and p_sc is not None:
+        eff_c_sc = 0 if c_sc is None else c_sc
+        if eff_c_sc < p_sc:
             return False, False
 
-    if c_end == p_end and p_ec is not None and c_ec is not None:
-        if c_ec > p_ec:
+    if c_end == p_end and p_ec is not None:
+        if c_ec is None or c_ec > p_ec:
             return False, False
 
     strictly_smaller = (
@@ -310,6 +344,209 @@ def _check_column_bounds_relationship(
         or (c_end == p_end and p_ec is not None and c_ec is not None and c_ec < p_ec)
     )
     return True, strictly_smaller
+
+
+_NON_MERGEABLE_UNIT_KINDS = frozenset(
+    {"complex_expr", "comprehension", "class", "data_table", "closure"}
+)
+_NON_MERGEABLE_NAME_PREFIXES = ("expr:", "comp:", "class:", "data_table:")
+
+
+def _merge_owner_prefix(
+    unit: Dict[str, Any],
+) -> Optional[Tuple[Optional[str], Optional[int], str]]:
+    """Returns the enclosing owner identity (class, class_start, fn_prefix), or None if non-mergeable."""
+    kind = str(unit.get("kind") or unit.get("type") or "")
+    name = str(unit.get("name") or "")
+    if (
+        not name
+        or kind in _NON_MERGEABLE_UNIT_KINDS
+        or name.startswith(_NON_MERGEABLE_NAME_PREFIXES)
+    ):
+        return None
+    fn_owner = name.rsplit(":", 1)[0] if ":" in name else name
+    enc_class_raw = unit.get("enclosing_class")
+    enc_class = str(enc_class_raw) if enc_class_raw else None
+    enc_class_start = parse_unit_coord(unit, "enclosing_class_start", default=None)
+    return (enc_class, enc_class_start, fn_owner)
+
+
+def _merge_overlapping_sequence(
+    first_seq: List[Any], second_seq: List[Any]
+) -> Tuple[List[Any], int]:
+    """Concatenates two ordered sequences from overlapping spans without duplicating suffix-prefix overlap."""
+    max_ov = min(len(first_seq), len(second_seq))
+    for ov in range(max_ov, 0, -1):
+        if first_seq[-ov:] == second_seq[:ov]:
+            return first_seq + second_seq[ov:], ov
+    return first_seq + second_seq, 0
+
+
+def _merge_unit_into(
+    target_unit: Dict[str, Any],
+    donor_unit: Dict[str, Any],
+    target_start: int,
+    target_end: int,
+    donor_start: int,
+    donor_end: int,
+    fn_prefix: str,
+) -> None:
+    """Merges donor unit boundaries, tokens, shingles, vectors, and hashes into target_unit in place."""
+    t_sc = parse_unit_coord(target_unit, "start_col", default=None)
+    t_ec = parse_unit_coord(target_unit, "end_col", default=None)
+    d_sc = parse_unit_coord(donor_unit, "start_col", default=None)
+    d_ec = parse_unit_coord(donor_unit, "end_col", default=None)
+    t_order = (
+        target_start,
+        t_sc if t_sc is not None else -1,
+        -target_end,
+        (0, 0) if t_ec is None else (1, -t_ec),
+    )
+    d_order = (
+        donor_start,
+        d_sc if d_sc is not None else -1,
+        -donor_end,
+        (0, 0) if d_ec is None else (1, -d_ec),
+    )
+    if t_order <= d_order:
+        first_u, first_s, first_e, first_sc, first_ec = (
+            target_unit,
+            target_start,
+            target_end,
+            t_sc,
+            t_ec,
+        )
+        second_u, second_s, second_e, second_sc, second_ec = (
+            donor_unit,
+            donor_start,
+            donor_end,
+            d_sc,
+            d_ec,
+        )
+    else:
+        first_u, first_s, first_e, first_sc, first_ec = (
+            donor_unit,
+            donor_start,
+            donor_end,
+            d_sc,
+            d_ec,
+        )
+        second_u, second_s, second_e, second_sc, second_ec = (
+            target_unit,
+            target_start,
+            target_end,
+            t_sc,
+            t_ec,
+        )
+
+    first_tokens = list(first_u.get("tokens") or [])
+    second_tokens = list(second_u.get("tokens") or [])
+    first_calls = list(first_u.get("calls") or [])
+    second_calls = list(second_u.get("calls") or [])
+    v_a = first_u.get("vector") or {}
+    v_b = second_u.get("vector") or {}
+
+    spans_overlap = _spans_overlap_2d(
+        first_s, first_e, first_u, second_s, second_e, second_u
+    )
+    col_enclosed = (
+        _check_column_bounds_relationship(
+            first_s, first_e, second_s, second_e, first_u, second_u
+        )[0]
+        if spans_overlap
+        else False
+    )
+    unbounded_second_exceeds_first = (
+        (first_s == second_s and first_sc is not None and second_sc is None)
+        or (first_e == second_e and first_ec is not None and second_ec is None)
+    )
+    contains_second = (
+        spans_overlap
+        and first_s <= second_s
+        and second_e <= first_e
+        and col_enclosed
+        and not unbounded_second_exceeds_first
+    )
+
+    if contains_second:
+        merged_tokens = first_tokens if first_tokens else second_tokens
+        merged_calls = first_calls if first_calls else second_calls
+        merged_vec = dict(v_a) if v_a else dict(v_b)
+    elif spans_overlap:
+        merged_tokens, tok_ov = _merge_overlapping_sequence(first_tokens, second_tokens)
+        merged_calls, _ = _merge_overlapping_sequence(first_calls, second_calls)
+        if tok_ov > 0 and v_a and v_b:
+            ov_counts: Dict[Any, int] = {}
+            for tok in first_tokens[-tok_ov:]:
+                ov_counts[tok] = ov_counts.get(tok, 0) + 1
+            merged_vec = {}
+            for k in set(v_a).union(v_b):
+                val = v_a.get(k, 0) + v_b.get(k, 0) - ov_counts.get(k, 0)
+                if val > 0:
+                    merged_vec[k] = val
+        elif v_a and v_b:
+            merged_vec = {
+                k: max(v_a.get(k, 0), v_b.get(k, 0)) for k in set(v_a).union(v_b)
+            }
+        else:
+            merged_vec = dict(v_a) if v_a else dict(v_b)
+    else:
+        merged_tokens = first_tokens + second_tokens
+        merged_calls = first_calls + second_calls
+        merged_vec = {k: v_a.get(k, 0) + v_b.get(k, 0) for k in set(v_a).union(v_b)}
+
+    _update_merged_unit_columns(
+        target_unit, donor_unit, target_start, target_end, donor_start, donor_end
+    )
+    target_unit["start"] = min(target_start, donor_start)
+    target_unit["end"] = max(target_end, donor_end)
+    target_unit.pop("lineno", None)
+    target_unit.pop("end_lineno", None)
+    target_unit["lines"] = target_unit["end"] - target_unit["start"] + 1
+    target_unit["shingles"] = set(target_unit.get("shingles") or set()).union(
+        donor_unit.get("shingles") or set()
+    )
+    target_unit["tokens"] = merged_tokens
+    target_unit["token_count"] = (
+        len(merged_tokens)
+        if merged_tokens
+        else max(
+            int(target_unit.get("token_count") or 0),
+            int(donor_unit.get("token_count") or 0),
+        )
+    )
+    if merged_tokens:
+        target_unit["structural_hash"] = hashlib.sha256(
+            " ".join(merged_tokens).encode("utf-8")
+        ).hexdigest()[:16]
+    else:
+        target_unit.pop("structural_hash", None)
+    if "calls" in target_unit or "calls" in donor_unit:
+        target_unit["calls"] = merged_calls
+    target_unit["name"] = f"{fn_prefix}:merged_{target_unit['start']}-{target_unit['end']}"
+    target_unit["vector"] = merged_vec
+
+
+def _spans_overlap_2d(
+    u1_start: int,
+    u1_end: int,
+    u1: Dict[str, Any],
+    u2_start: int,
+    u2_end: int,
+    u2: Dict[str, Any],
+) -> bool:
+    """Returns True when two unit spans overlap in (line, col) coordinates."""
+    if u1_end < u2_start or u2_end < u1_start:
+        return False
+    u1_sc = parse_unit_coord(u1, "start_col", default=None)
+    u1_ec = parse_unit_coord(u1, "end_col", default=None)
+    u2_sc = parse_unit_coord(u2, "start_col", default=None)
+    u2_ec = parse_unit_coord(u2, "end_col", default=None)
+    if u1_end == u2_start and u1_ec is not None and u2_sc is not None and u1_ec <= u2_sc:
+        return False
+    if u2_end == u1_start and u2_ec is not None and u1_sc is not None and u2_ec <= u1_sc:
+        return False
+    return True
 
 
 def merge_adjacent_clones(
@@ -320,6 +557,7 @@ def merge_adjacent_clones(
     tfidf: bool = False,
     idf_weights: Optional[Dict[Any, float]] = None,
     gapped_tolerance: bool = False,
+    call_sequences: bool = False,
 ) -> List[Tuple[float, Dict[str, Any], Dict[str, Any]]]:
     """Merges adjacent and overlapping clone pairs into maximal continuous clone regions."""
     if not clones:
@@ -364,11 +602,16 @@ def merge_adjacent_clones(
                 if f1_curr != f1_b or f2_curr != f2_b:
                     continue
 
-                fn1_a = str(current_u1.get("name") or "").split(":", maxsplit=1)[0]
-                fn1_b = str(u1_b.get("name") or "").split(":", maxsplit=1)[0]
-                fn2_a = str(current_u2.get("name") or "").split(":", maxsplit=1)[0]
-                fn2_b = str(u2_b.get("name") or "").split(":", maxsplit=1)[0]
-                if fn1_a != fn1_b or fn2_a != fn2_b:
+                fn1_a = _merge_owner_prefix(current_u1)
+                fn1_b = _merge_owner_prefix(u1_b)
+                fn2_a = _merge_owner_prefix(current_u2)
+                fn2_b = _merge_owner_prefix(u2_b)
+                if (
+                    fn1_a is None
+                    or fn2_a is None
+                    or fn1_a != fn1_b
+                    or fn2_a != fn2_b
+                ):
                     continue
 
                 u1_b_start, u1_b_end = resolve_unit_line_bounds(u1_b)
@@ -387,61 +630,64 @@ def merge_adjacent_clones(
                 if not (adj1 and adj2):
                     continue
 
-                _update_merged_unit_columns(
-                    current_u1, u1_b, curr_u1_start, curr_u1_end, u1_b_start, u1_b_end
-                )
-                current_u1["start"] = min(curr_u1_start, u1_b_start)
-                current_u1["end"] = max(curr_u1_end, u1_b_end)
-                current_u1["lines"] = current_u1["end"] - current_u1["start"] + 1
-                current_u1["shingles"] = set(current_u1.get("shingles") or set()).union(
-                    u1_b.get("shingles") or set()
-                )
-                current_u1["token_count"] = max(
-                    int(current_u1.get("token_count") or 0),
-                    int(u1_b.get("token_count") or 0),
-                )
-                current_u1["tokens"] = list(current_u1.get("tokens") or []) + list(
-                    u1_b.get("tokens") or []
-                )
-                current_u1["name"] = f"{fn1_a}:merged_{current_u1['start']}-{current_u1['end']}"
-                v1_a = current_u1.get("vector", {})
-                v1_b = u1_b.get("vector", {})
-                current_u1["vector"] = {k: v1_a.get(k, 0) + v1_b.get(k, 0) for k in set(v1_a).union(v1_b)}
+                if f1_curr == f2_curr and not _spans_overlap_2d(
+                    curr_u1_start,
+                    curr_u1_end,
+                    current_u1,
+                    curr_u2_start,
+                    curr_u2_end,
+                    current_u2,
+                ):
+                    cand_u1 = dict(current_u1)
+                    cand_u2 = dict(current_u2)
+                    _update_merged_unit_columns(
+                        cand_u1,
+                        u1_b,
+                        curr_u1_start,
+                        curr_u1_end,
+                        u1_b_start,
+                        u1_b_end,
+                    )
+                    _update_merged_unit_columns(
+                        cand_u2,
+                        u2_b,
+                        curr_u2_start,
+                        curr_u2_end,
+                        u2_b_start,
+                        u2_b_end,
+                    )
+                    if _spans_overlap_2d(
+                        min(curr_u1_start, u1_b_start),
+                        max(curr_u1_end, u1_b_end),
+                        cand_u1,
+                        min(curr_u2_start, u2_b_start),
+                        max(curr_u2_end, u2_b_end),
+                        cand_u2,
+                    ):
+                        continue
 
-                _update_merged_unit_columns(
-                    current_u2, u2_b, curr_u2_start, curr_u2_end, u2_b_start, u2_b_end
+                _merge_unit_into(
+                    current_u1, u1_b, curr_u1_start, curr_u1_end, u1_b_start, u1_b_end, fn1_a[2]
                 )
-                current_u2["start"] = min(curr_u2_start, u2_b_start)
-                current_u2["end"] = max(curr_u2_end, u2_b_end)
-                current_u2["lines"] = current_u2["end"] - current_u2["start"] + 1
-                current_u2["shingles"] = set(current_u2.get("shingles") or set()).union(
-                    u2_b.get("shingles") or set()
+                _merge_unit_into(
+                    current_u2, u2_b, curr_u2_start, curr_u2_end, u2_b_start, u2_b_end, fn2_a[2]
                 )
-                current_u2["token_count"] = max(
-                    int(current_u2.get("token_count") or 0),
-                    int(u2_b.get("token_count") or 0),
-                )
-                current_u2["tokens"] = list(current_u2.get("tokens") or []) + list(
-                    u2_b.get("tokens") or []
-                )
-                current_u2["name"] = f"{fn2_a}:merged_{current_u2['start']}-{current_u2['end']}"
-                v2_a = current_u2.get("vector", {})
-                v2_b = u2_b.get("vector", {})
-                current_u2["vector"] = {k: v2_a.get(k, 0) + v2_b.get(k, 0) for k in set(v2_a).union(v2_b)}
 
                 skip.add(j)
                 changed = True
                 merged_with_any = True
 
-            combined_sim = compute_pair_similarity(
-                current_u1,
-                current_u2,
-                bag_of_tokens=bag_of_tokens,
-                tfidf=tfidf,
-                gapped_tolerance=gapped_tolerance,
-                idf_weights=idf_weights,
-            )
-            if not merged_with_any:
+            if merged_with_any:
+                combined_sim = compute_pair_similarity(
+                    current_u1,
+                    current_u2,
+                    bag_of_tokens=bag_of_tokens,
+                    tfidf=tfidf,
+                    gapped_tolerance=gapped_tolerance,
+                    call_sequences=call_sequences,
+                    idf_weights=idf_weights,
+                )
+            else:
                 combined_sim = sim_a
             new_clones.append((combined_sim, current_u1, current_u2))
 
@@ -479,44 +725,49 @@ def suppress_subclones(
             direct_match = (f1_p == f1_c and f2_p == f2_c)
             reverse_match = (f1_p == f2_c and f2_p == f1_c)
 
-            if not (direct_match or reverse_match):
+            orientations: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+            if direct_match:
+                orientations.append((c1, c2))
+            if reverse_match:
+                orientations.append((c2, c1))
+            if not orientations:
                 continue
-
-            c1_corr = c1 if direct_match else c2
-            c2_corr = c2 if direct_match else c1
 
             p1_start, p1_end = resolve_unit_line_bounds(p1)
             p2_start, p2_end = resolve_unit_line_bounds(p2)
-            c1_start, c1_end = resolve_unit_line_bounds(c1_corr)
-            c2_start, c2_end = resolve_unit_line_bounds(c2_corr)
 
-            c1_enclosed = p1_start <= c1_start and c1_end <= p1_end
-            c2_enclosed = p2_start <= c2_start and c2_end <= p2_end
+            for c1_corr, c2_corr in orientations:
+                c1_start, c1_end = resolve_unit_line_bounds(c1_corr)
+                c2_start, c2_end = resolve_unit_line_bounds(c2_corr)
 
-            if not (c1_enclosed and c2_enclosed):
-                continue
+                c1_enclosed = p1_start <= c1_start and c1_end <= p1_end
+                c2_enclosed = p2_start <= c2_start and c2_end <= p2_end
 
-            enc1, small1 = _check_column_bounds_relationship(
-                p1_start, p1_end, c1_start, c1_end, p1, c1_corr
-            )
-            if not enc1:
-                continue
+                if not (c1_enclosed and c2_enclosed):
+                    continue
 
-            enc2, small2 = _check_column_bounds_relationship(
-                p2_start, p2_end, c2_start, c2_end, p2, c2_corr
-            )
-            if not enc2:
-                continue
+                enc1, small1 = _check_column_bounds_relationship(
+                    p1_start, p1_end, c1_start, c1_end, p1, c1_corr
+                )
+                if not enc1:
+                    continue
 
-            is_strictly_smaller = (
-                (c1_start > p1_start or c1_end < p1_end or small1)
-                or (c2_start > p2_start or c2_end < p2_end or small2)
-            )
-            if not is_strictly_smaller:
-                continue
+                enc2, small2 = _check_column_bounds_relationship(
+                    p2_start, p2_end, c2_start, c2_end, p2, c2_corr
+                )
+                if not enc2:
+                    continue
 
-            if sim_parent >= sim_child - sim_tolerance:
-                suppressed_indices.add(j)
+                is_strictly_smaller = (
+                    (c1_start > p1_start or c1_end < p1_end or small1)
+                    or (c2_start > p2_start or c2_end < p2_end or small2)
+                )
+                if not is_strictly_smaller:
+                    continue
+
+                if sim_parent + _BOUND_EPS >= sim_child - sim_tolerance:
+                    suppressed_indices.add(j)
+                    break
 
     return [c for idx, c in enumerate(clones) if idx not in suppressed_indices]
 
@@ -527,9 +778,13 @@ def _lookup_calib_freq(calib_freqs: Optional[Dict[Any, Any]], key: Any) -> Optio
     """Looks up a shingle key in calibration frequencies supporting tuples, tagged keys, and legacy keys."""
     if not calib_freqs or not isinstance(calib_freqs, dict):
         return None
-    val = calib_freqs.get(key)
-    if val is not None:
-        return val
+    if not isinstance(key, list):
+        try:
+            val = calib_freqs.get(key)
+        except TypeError:
+            val = None
+        if val is not None:
+            return val
     if isinstance(key, (tuple, list)):
         try:
             dumped = json.dumps(list(key))
@@ -705,9 +960,33 @@ def _find_calibration_mode_mismatch(
         for x in (excludes or [])
         if str(x).strip()
     })
+    int_bounds = (
+        (None, "min_lines", 8),
+        (None, "min_tokens", 15),
+        ("sliding_window", "window_size", 5),
+        ("complex_expressions", "min_expr_complexity", 4),
+    )
+
+    def _find_int_bounds_mismatch() -> Optional[str]:
+        for flag_active, int_key, default_int in int_bounds:
+            if flag_active is None or kwargs.get(flag_active, False):
+                c_raw = calib.get(int_key, default_int)
+                s_raw = kwargs.get(int_key, default_int)
+                if isinstance(c_raw, bool) or isinstance(s_raw, bool):
+                    return f"{int_key} (malformed integer)"
+                try:
+                    if int(c_raw) != int(s_raw):
+                        return f"{int_key} (calibrated: {c_raw}, scan: {s_raw})"
+                except (ValueError, TypeError, OverflowError):
+                    return f"{int_key} (malformed integer)"
+        return None
+
+    hash_tampered = False
     if calib_hash:
         persisted_calib_hash = compute_calibration_config_hash(calib)
-        if calib_hash == persisted_calib_hash:
+        if calib_hash != persisted_calib_hash:
+            hash_tampered = True
+        else:
             effective_mcs = min_corpus_size if min_corpus_size is not None else calib.get("min_corpus_size")
             active_cfg = dict(kwargs)
             active_cfg.update({
@@ -716,13 +995,16 @@ def _find_calibration_mode_mismatch(
                 "filter_stop_shingles": filter_stop_shingles,
                 "audit_tests": audit_tests,
                 "include_notebooks": include_notebooks,
-                "max_index_frequency": max_index_frequency,
+                "max_index_frequency": _safe_index_frequency(max_index_frequency),
                 "min_corpus_size": effective_mcs,
                 "min_frequency": min_frequency,
                 "excludes": clean_active_ex,
                 "scope": target_scope,
             })
-            if calib_hash == compute_calibration_config_hash(active_cfg):
+            if (
+                calib_hash == compute_calibration_config_hash(active_cfg)
+                and _find_int_bounds_mismatch() is None
+            ):
                 return None
     if _safe_bool(calib.get("bag_of_tokens", False)) != bool(bag_of_tokens):
         return f"bag_of_tokens (calibrated: {calib.get('bag_of_tokens', False)}, scan: {bag_of_tokens})"
@@ -750,15 +1032,12 @@ def _find_calibration_mode_mismatch(
 
     if min_corpus_size is not None:
         scan_mcs = _safe_min_corpus(min_corpus_size, filter_stop_shingles)
-        calib_mcs = _safe_min_corpus(calib.get("min_corpus_size"), filter_stop_shingles)
+        calib_filter_stops = _safe_bool(calib.get("filter_stop_shingles", False))
+        calib_mcs = _safe_min_corpus(calib.get("min_corpus_size"), calib_filter_stops)
         if scan_mcs != calib_mcs:
             return f"min_corpus_size (calibrated: {calib_mcs}, scan: {scan_mcs})"
 
-    calib_freq = (
-        _safe_index_frequency(calib["max_index_frequency"])
-        if "max_index_frequency" in calib
-        else 0.25
-    )
+    calib_freq = normalize_calibration_max_index_frequency(calib)
     active_freq = _safe_index_frequency(max_index_frequency)
     if (calib_freq is None) != (active_freq is None):
         return f"max_index_frequency (calibrated: {calib_freq}, scan: {active_freq})"
@@ -779,19 +1058,9 @@ def _find_calibration_mode_mismatch(
         if _safe_bool(calib.get(flag, default_val)) != bool(scan_val):
             return f"{flag} (calibrated: {calib.get(flag, default_val)}, scan: {scan_val})"
 
-    int_bounds = (
-        (None, "min_lines", 8),
-        (None, "min_tokens", 15),
-        ("sliding_window", "window_size", 5),
-        ("complex_expressions", "min_expr_complexity", 4),
-    )
-    for flag_active, int_key, default_int in int_bounds:
-        if flag_active is None or kwargs.get(flag_active, False):
-            try:
-                if int(calib.get(int_key, default_int)) != int(kwargs.get(int_key, default_int)):
-                    return f"{int_key} (calibrated: {calib.get(int_key, default_int)}, scan: {kwargs.get(int_key, default_int)})"
-            except (ValueError, TypeError, OverflowError):
-                return f"{int_key} (malformed integer)"
+    int_mismatch = _find_int_bounds_mismatch()
+    if int_mismatch is not None:
+        return int_mismatch
 
     calib_scope = calib.get("scope") or calib.get("target_repo_relative")
     norm_calib_scope = (
@@ -813,7 +1082,7 @@ def _find_calibration_mode_mismatch(
     if norm_calib_scope != norm_target_scope:
         return f"scope (calibrated: '{norm_calib_scope}', scan: '{norm_target_scope}')"
 
-    if calib_hash:
+    if hash_tampered:
         return f"config_hash mismatch (calibrated: {calib_hash})"
 
     return None
@@ -858,6 +1127,521 @@ def _is_calibration_mode_compatible(
 def _worker_harvest_file(task_kwargs: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Worker task wrapper for process pool executor."""
     return harvest_file_units(**task_kwargs)
+
+
+def _resolve_scan_roots(
+    target_dir: Union[str, Path],
+    repo_root: Optional[Union[str, Path]],
+) -> Tuple[Path, Path, Optional[Path]]:
+    """Resolves (target_root_dir, effective_repo_root, git_root_resolved) for a scan."""
+    try:
+        res_target_dir = Path(target_dir).resolve()
+    except (ValueError, OSError, RuntimeError):
+        res_target_dir = Path(target_dir)
+
+    target_root_dir = (
+        res_target_dir if res_target_dir.is_dir() else res_target_dir.parent
+    )
+    git_root_resolved = _resolve_git_root_path(target_root_dir)
+
+    if repo_root is not None:
+        try:
+            effective_repo_root = Path(repo_root).resolve()
+        except (ValueError, OSError, RuntimeError):
+            effective_repo_root = Path(repo_root)
+    elif git_root_resolved is not None:
+        effective_repo_root = git_root_resolved
+    else:
+        try:
+            cwd = Path.cwd().resolve()
+            try:
+                target_root_dir.relative_to(cwd)
+                effective_repo_root = cwd
+            except ValueError:
+                effective_repo_root = target_root_dir
+        except (ValueError, OSError):
+            effective_repo_root = Path.cwd()
+    return target_root_dir, effective_repo_root, git_root_resolved
+
+
+def _harvest_target_units(
+    file_list: Sequence[Path],
+    effective_repo_root: Path,
+    harvest_mode_opts: Dict[str, Any],
+    *,
+    workers: Optional[int],
+) -> List[Dict[str, Any]]:
+    """Harvests AST units across file_list, using a process pool when requested on larger repos."""
+    units: List[Dict[str, Any]] = []
+    effective_workers = workers if workers is not None else 1
+    if effective_workers > 1 and len(file_list) >= 10:
+        task_list = [
+            {
+                "file_path": str(p),
+                "repo_root": str(effective_repo_root),
+                **harvest_mode_opts,
+            }
+            for p in file_list
+        ]
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=effective_workers
+        ) as executor:
+            for file_units in executor.map(_worker_harvest_file, task_list):
+                units.extend(file_units)
+    else:
+        for p in file_list:
+            units.extend(
+                harvest_file_units(
+                    str(p),
+                    str(effective_repo_root),
+                    **harvest_mode_opts,
+                )
+            )
+    return units
+
+
+def _resolve_diff_unit_indices(
+    units: Sequence[Dict[str, Any]],
+    diff_files: Sequence[str],
+    resolver: CanonicalPathResolver,
+    *,
+    is_target_relative_harvest: bool,
+) -> Set[int]:
+    """Returns indices of units belonging to files matched by diff_files."""
+    diff_keys = build_diff_path_keys(diff_files, resolver)
+    unit_file_strs = [unit_file_str(u) for u in units]
+    unique_unit_files = {f for f in unit_file_strs if f}
+    unit_basis = "target" if is_target_relative_harvest else "repo"
+    has_tagged = any(k.startswith(("repo:", "target:")) for k in diff_keys)
+    matching_files = {
+        f
+        for f in unique_unit_files
+        if resolver.matches_diff(
+            f,
+            diff_keys,
+            basis=unit_basis,
+            has_tagged=has_tagged,
+            diff_target_keys=resolver.diff_target_keys,
+            diff_repo_keys=resolver.diff_repo_keys,
+        )
+    }
+    return {idx for idx, f in enumerate(unit_file_strs) if f and f in matching_files}
+
+
+def _prepare_scan_calibration_and_stops(
+    units: Sequence[Dict[str, Any]],
+    corpus_calibration: Optional[Dict[str, Any]],
+    *,
+    filter_stop_shingles: bool,
+    stop_shingles: Optional[Set[Any]],
+    bag_of_tokens: bool,
+    call_sequences: bool,
+    audit_tests: bool,
+    include_notebooks: bool,
+    max_index_frequency: Optional[float],
+    min_corpus_size: Optional[int],
+    excludes: Optional[List[str]],
+    target_scope: Optional[str],
+    effective_min_freq: int,
+    harvest_mode_opts: Dict[str, Any],
+) -> Tuple[Set[Any], Optional[Dict[str, Any]]]:
+    """Validates baseline corpus calibration compatibility and builds the active stop-shingle set."""
+    effective_stop_shingles: Set[Any] = set()
+    if filter_stop_shingles:
+        effective_stop_shingles.update(DEFAULT_STOP_SHINGLES)
+    if stop_shingles is not None:
+        effective_stop_shingles.update(stop_shingles)
+    if not isinstance(corpus_calibration, dict):
+        return effective_stop_shingles, None
+
+    calib_mismatch = _find_calibration_mode_mismatch(
+        corpus_calibration,
+        bag_of_tokens=bag_of_tokens,
+        call_sequences=call_sequences,
+        filter_stop_shingles=filter_stop_shingles,
+        audit_tests=audit_tests,
+        include_notebooks=include_notebooks,
+        max_index_frequency=max_index_frequency,
+        min_corpus_size=min_corpus_size,
+        excludes=excludes,
+        target_scope=target_scope,
+        min_frequency=effective_min_freq,
+        **harvest_mode_opts,
+    )
+    if calib_mismatch is not None:
+        logger.info(
+            "Corpus calibration was discarded due to configuration mismatch (%s); falling back to full corpus scan.",
+            calib_mismatch,
+        )
+        try:
+            corpus_calibration["discarded_mismatch"] = calib_mismatch
+        except (TypeError, ValueError):
+            pass
+        return effective_stop_shingles, None
+
+    calib_total = _safe_total_units(corpus_calibration.get("total_units"))
+    if calib_total > 0:
+        corpus_calibration["current_units"] = len(units)
+        corpus_calibration["unit_drift"] = round(
+            abs(len(units) - calib_total) / calib_total, 4
+        )
+    calib_stops = corpus_calibration.get("global_stop_shingles")
+    if calib_stops and isinstance(calib_stops, (list, set, tuple)):
+        from pydoppelgangerhunt._baseline_calibration import (  # pylint: disable=import-outside-toplevel
+            _deep_tuple,
+        )
+
+        for s in calib_stops:
+            try:
+                effective_stop_shingles.add(_deep_tuple(s))
+            except (TypeError, ValueError, RecursionError):
+                continue
+    return effective_stop_shingles, corpus_calibration
+
+
+def _collect_candidate_pairs_from_index(
+    units: Sequence[Dict[str, Any]],
+    shingle_index: Dict[Any, List[int]],
+    diff_unit_indices: Optional[Set[int]],
+    corpus_calibration: Optional[Dict[str, Any]],
+    *,
+    max_index_frequency: Optional[float],
+    min_corpus_size: Optional[int],
+    filter_stop_shingles: bool,
+    effective_novel_budget: int,
+) -> Set[Tuple[int, int]]:
+    """Generates bounded candidate unit index pairs from the inverted shingle index."""
+    raw_min_corpus = (
+        min_corpus_size
+        if min_corpus_size is not None
+        else (
+            corpus_calibration.get("min_corpus_size")
+            if corpus_calibration is not None and "min_corpus_size" in corpus_calibration
+            else None
+        )
+    )
+    effective_min_corpus = _safe_min_corpus(raw_min_corpus, filter_stop_shingles)
+
+    candidate_pairs: Set[Tuple[int, int]] = set()
+    calib_freqs_map: Optional[Dict[Any, Any]] = None
+    calib_units = 0
+    active_max_freq = _safe_index_frequency(max_index_frequency)
+    if corpus_calibration is not None:
+        calib_units = _safe_total_units(corpus_calibration.get("total_units"))
+        total_corpus_units = max(len(units), calib_units)
+        calib_freqs_raw = corpus_calibration.get("shingle_frequencies")
+        calib_freqs_map = (
+            calib_freqs_raw if isinstance(calib_freqs_raw, dict) else None
+        )
+        max_posting_len = _compute_max_posting_len(
+            total_corpus_units, active_max_freq, effective_min_corpus, fallback=None
+        )
+    else:
+        max_posting_len = _compute_max_posting_len(
+            len(units), active_max_freq, effective_min_corpus, fallback=len(units) + 1
+        ) or (len(units) + 1)
+
+    effective_max_posting = max_posting_len
+    if (
+        effective_max_posting is None
+        and active_max_freq is not None
+        and len(units) >= effective_min_corpus
+    ):
+        effective_max_posting = _compute_max_posting_len(
+            len(units), active_max_freq, effective_min_corpus, fallback=None
+        )
+
+    remaining_novel_pair_budget: int = effective_novel_budget
+    skipped_novel_shingles: int = 0
+
+    for sh in sorted(shingle_index.keys(), key=_shingle_sort_key):
+        u_indices = shingle_index[sh]
+        if len(u_indices) <= 1:
+            continue
+        if diff_unit_indices is not None:
+            df_local = sum(1 for idx in u_indices if idx in diff_unit_indices)
+            if df_local == 0:
+                continue
+        else:
+            df_local = len(u_indices)
+
+        is_global_shingle = False
+        if calib_freqs_map is not None:
+            raw_global = _lookup_calib_freq(calib_freqs_map, sh)
+            df_global = 0
+            if raw_global is not None and not isinstance(raw_global, bool):
+                try:
+                    val = int(raw_global)
+                    if calib_units > 0 and val > 0:
+                        is_global_shingle = True
+                        df_global = min(calib_units, val)
+                except (ValueError, TypeError, OverflowError):
+                    df_global = 0
+            if diff_unit_indices is not None:
+                # Conservative Candidate Pruning (Mathematical Derivation):
+                # unchanged_units = len(units) - len(diff_unit_indices).
+                # If calib_units >= unchanged_units, at most
+                #   max_removals = max((calib_units - unchanged_units) - df_local, 0)
+                # baseline occurrences could have been removed, so
+                #   pruning_df = max(len(u_indices), df_global - max_removals)
+                # is a guaranteed lower bound on current occurrences.
+                unchanged_units = max(0, len(units) - len(diff_unit_indices))
+                if calib_units > 0 and calib_units >= unchanged_units:
+                    max_touched = calib_units - unchanged_units
+                    max_removals = max(max_touched - df_local, 0)
+                    pruning_df = max(len(u_indices), df_global - max_removals)
+                else:
+                    pruning_df = len(u_indices)
+            else:
+                # Full-scan replacement model reconciles global baseline and local counts.
+                pruning_df = max(df_local, df_global)
+        else:
+            pruning_df = len(u_indices)
+
+        is_novel = calib_freqs_map is not None and not is_global_shingle
+        if is_novel:
+            if diff_unit_indices is not None:
+                df_unmodified = len(u_indices) - df_local
+                if effective_max_posting is not None and df_unmodified > effective_max_posting:
+                    continue
+                potential_pairs = (df_local * (df_local - 1)) // 2 + df_local * df_unmodified
+            else:
+                if effective_max_posting is not None and pruning_df > effective_max_posting:
+                    continue
+                potential_pairs = (len(u_indices) * (len(u_indices) - 1)) // 2
+            if potential_pairs > remaining_novel_pair_budget:
+                skipped_novel_shingles += 1
+                logger.debug(
+                    "Novel shingle pair budget exceeded (needed %d, remaining %d); skipping novel shingle pairs",
+                    potential_pairs,
+                    remaining_novel_pair_budget,
+                )
+                continue
+        elif effective_max_posting is not None and pruning_df > effective_max_posting:
+            continue
+
+        pairs_before = len(candidate_pairs) if is_novel else 0
+        _add_candidate_pairs(candidate_pairs, u_indices, diff_unit_indices)
+        if is_novel:
+            added_pairs = len(candidate_pairs) - pairs_before
+            remaining_novel_pair_budget = max(0, remaining_novel_pair_budget - added_pairs)
+
+    if skipped_novel_shingles > 0:
+        logger.info(
+            "Novel shingle pair budget reached: %d high-density novel shingle(s) skipped to limit quadratic candidate expansion. "
+            "Consider re-recording baseline calibration to index new symbols.",
+            skipped_novel_shingles,
+        )
+        if corpus_calibration is not None:
+            corpus_calibration["skipped_novel_shingles"] = skipped_novel_shingles
+    return candidate_pairs
+
+
+def _compute_scan_idf_weights(
+    units: Sequence[Dict[str, Any]],
+    candidate_pairs: Set[Tuple[int, int]],
+    diff_unit_indices: Optional[Set[int]],
+    corpus_calibration: Optional[Dict[str, Any]],
+    effective_stop_shingles: Set[Any],
+    *,
+    call_sequences: bool,
+    bag_of_tokens: bool,
+) -> Dict[Any, float]:
+    """Computes TF-IDF shingle weights for active candidate units using optional baseline calibration."""
+    if not units or not candidate_pairs:
+        return {}
+    if corpus_calibration is not None:
+        calib_units_tfidf = _safe_total_units(corpus_calibration.get("total_units"))
+        corpus_size = max(len(units), calib_units_tfidf)
+        active_indices: Union[Set[int], range] = (
+            diff_unit_indices if diff_unit_indices is not None else range(len(units))
+        )
+        calib_freqs_raw = corpus_calibration.get("shingle_frequencies")
+        calib_freqs: Dict[Any, Any] = (
+            calib_freqs_raw if isinstance(calib_freqs_raw, dict) else {}
+        )
+    else:
+        calib_units_tfidf = 0
+        corpus_size = len(units)
+        active_indices = range(len(units))
+        calib_freqs = {}
+
+    df_counts: Dict[Any, int] = {}
+    for idx in active_indices:
+        keys = _extract_unit_shingle_keys(
+            units[idx], call_sequences=call_sequences, bag_of_tokens=bag_of_tokens
+        )
+        for k in keys:
+            if not (effective_stop_shingles and k in effective_stop_shingles):
+                df_counts[k] = df_counts.get(k, 0) + 1
+
+    keys_to_weight: Set[Any] = set(df_counts.keys())
+    for u_idx in {idx for pair in candidate_pairs for idx in pair}:
+        for k in _extract_unit_shingle_keys(
+            units[u_idx], call_sequences=call_sequences, bag_of_tokens=bag_of_tokens
+        ):
+            if not (effective_stop_shingles and k in effective_stop_shingles):
+                keys_to_weight.add(k)
+
+    idf_weights: Dict[Any, float] = {}
+    for k in keys_to_weight:
+        df = df_counts.get(k, 0)
+        valid_calib_df = 0
+        if calib_units_tfidf > 0 and calib_freqs:
+            calib_df = _lookup_calib_freq(calib_freqs, k)
+            if calib_df is not None and not isinstance(calib_df, bool):
+                try:
+                    parsed_calib = int(calib_df)
+                    if parsed_calib > 0:
+                        valid_calib_df = min(calib_units_tfidf, parsed_calib)
+                except (ValueError, TypeError, OverflowError):
+                    valid_calib_df = 0
+        combined_df = max(df, valid_calib_df)
+        try:
+            weight = math.log((1.0 + corpus_size) / (1.0 + combined_df)) + 1.0
+            idf_weights[k] = max(0.0, weight)
+        except (ValueError, TypeError, OverflowError):
+            idf_weights[k] = 1.0
+    return idf_weights
+
+
+def _build_exemption_sets(
+    exemptions: Optional[List[Tuple[str, str]]],
+    effective_repo_root: Path,
+) -> Tuple[Set[Tuple[str, str]], Set[Tuple[str, str]]]:
+    """Normalizes configured exemption pairs into full-path and basename lookup sets."""
+    normalized_exemptions: Set[Tuple[str, str]] = set()
+    basename_exemptions: Set[Tuple[str, str]] = set()
+    for pair in exemptions or []:
+        if len(pair) != 2:
+            continue
+        k1, k2 = pair
+        ep1 = _normalize_exemption_endpoint(k1, repo_root=effective_repo_root)
+        ep2 = _normalize_exemption_endpoint(k2, repo_root=effective_repo_root)
+        normalized_exemptions.add(_sorted_pair(ep1, ep2))
+        f1_part, sym1 = _split_exemption_endpoint(ep1)
+        f2_part, sym2 = _split_exemption_endpoint(ep2)
+        k1_file, _ = _split_exemption_endpoint(k1)
+        k2_file, _ = _split_exemption_endpoint(k2)
+        has_dir1 = ("/" in k1_file or "\\" in k1_file) and not (
+            len(k1_file) == 1 and k1_file.isalpha()
+        )
+        has_dir2 = ("/" in k2_file or "\\" in k2_file) and not (
+            len(k2_file) == 1 and k2_file.isalpha()
+        )
+        if not has_dir1 and not has_dir2:
+            base_f1 = os.path.basename(f1_part)
+            base_f2 = os.path.basename(f2_part)
+            b1 = f"{base_f1}:{sym1}" if sym1 is not None else base_f1
+            b2 = f"{base_f2}:{sym2}" if sym2 is not None else base_f2
+            basename_exemptions.add(_sorted_pair(b1, b2))
+    return normalized_exemptions, basename_exemptions
+
+
+def _score_and_filter_candidate_pairs(
+    units: Sequence[Dict[str, Any]],
+    candidate_pairs: Set[Tuple[int, int]],
+    *,
+    target_dir: Union[str, os.PathLike[str]],
+    effective_repo_root: Path,
+    exemptions: Optional[List[Tuple[str, str]]],
+    audit_tests: bool,
+    call_sequences: bool,
+    bag_of_tokens: bool,
+    tfidf: bool,
+    gapped_tolerance: bool,
+    idf_weights: Dict[Any, float],
+    threshold: float,
+) -> List[Tuple[float, Dict[str, Any], Dict[str, Any]]]:
+    """Filters candidate pairs by overlap, bounds, and exemptions, then scores passing pairs."""
+    normalized_exemptions, basename_exemptions = _build_exemption_sets(
+        exemptions, effective_repo_root
+    )
+    target_p = Path(target_dir)
+    target_root_dir = target_p.parent if target_p.is_file() else target_p
+    target_norm = ""
+    try:
+        rel_target = target_root_dir.resolve().relative_to(effective_repo_root.resolve())
+        rel_str = rel_target.as_posix().rstrip("/")
+        if rel_str and rel_str != ".":
+            target_norm = canonical_path_key(rel_str, strip_anchor=True).rstrip("/")
+    except (ValueError, OSError, RuntimeError):
+        raw_target_norm = canonical_path_key(
+            coerce_unit_file_str(target_dir), strip_anchor=True
+        ).rstrip("/")
+        if raw_target_norm and raw_target_norm != ".":
+            target_norm = raw_target_norm
+    target_pfx = f"{target_norm}/" if target_norm else ""
+
+    clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]] = []
+    # Sort (i, j) pairs explicitly for deterministic cross-platform ordering.
+    for i, j in sorted(candidate_pairs):
+        u1, u2 = units[i], units[j]
+        if audit_tests and not (
+            u1["name"].startswith("test_") and u2["name"].startswith("test_")
+        ):
+            continue
+
+        f1 = _normalize_matcher_file(u1.get("file"))
+        f2 = _normalize_matcher_file(u2.get("file"))
+        if f1 == f2:
+            u1_s, u1_e = resolve_unit_line_bounds(u1)
+            u2_s, u2_e = resolve_unit_line_bounds(u2)
+            if _spans_overlap_2d(u1_s, u1_e, u1, u2_s, u2_e, u2):
+                continue
+
+        t_count1 = u1["token_count"]
+        t_count2 = u2["token_count"]
+        if not call_sequences and not tfidf:
+            if gapped_tolerance:
+                if t_count1 > 0 and t_count2 > 0:
+                    if (2.0 * min(t_count1, t_count2)) / (t_count1 + t_count2) + _BOUND_EPS < threshold:
+                        continue
+            elif bag_of_tokens:
+                if t_count1 > 0 and t_count2 > 0:
+                    if (min(t_count1, t_count2) / max(t_count1, t_count2)) + _BOUND_EPS < threshold:
+                        continue
+            else:
+                s1_len = len(u1.get("shingles") or ())
+                s2_len = len(u2.get("shingles") or ())
+                if s1_len > 0 and s2_len > 0:
+                    if (min(s1_len, s2_len) / max(s1_len, s2_len)) + _BOUND_EPS < threshold:
+                        continue
+
+        f1_pkg = f1[len(target_pfx) :] if target_pfx and f1.startswith(target_pfx) else f1
+        f2_pkg = f2[len(target_pfx) :] if target_pfx and f2.startswith(target_pfx) else f2
+
+        if (
+            _sorted_pair(f"{f1}:{u1['name']}", f"{f2}:{u2['name']}") in normalized_exemptions
+            or _sorted_pair(f"{f1_pkg}:{u1['name']}", f"{f2_pkg}:{u2['name']}") in normalized_exemptions
+            or _sorted_pair(f1, f2) in normalized_exemptions
+            or _sorted_pair(f1_pkg, f2_pkg) in normalized_exemptions
+        ):
+            continue
+        if basename_exemptions and (
+            _sorted_pair(
+                f"{os.path.basename(f1)}:{u1['name']}",
+                f"{os.path.basename(f2)}:{u2['name']}",
+            )
+            in basename_exemptions
+            or _sorted_pair(os.path.basename(f1), os.path.basename(f2))
+            in basename_exemptions
+        ):
+            continue
+
+        sim = compute_pair_similarity(
+            u1,
+            u2,
+            bag_of_tokens=bag_of_tokens,
+            tfidf=tfidf,
+            gapped_tolerance=gapped_tolerance,
+            call_sequences=call_sequences,
+            idf_weights=idf_weights if tfidf else None,
+            threshold=threshold,
+        )
+        if sim >= threshold:
+            clones.append((sim, u1, u2))
+    return clones
 
 
 @overload
@@ -967,32 +1751,9 @@ def scan_target(
     if effective_novel_budget is None:
         effective_novel_budget = MAX_NOVEL_SHINGLE_PAIR_BUDGET
 
-    units: List[Dict[str, Any]] = []
-    try:
-        res_target_dir = Path(target_dir).resolve()
-    except (ValueError, OSError, RuntimeError):
-        res_target_dir = Path(target_dir)
-
-    target_root_dir = res_target_dir if res_target_dir.is_dir() else res_target_dir.parent
-    git_root_resolved = _resolve_git_root_path(target_root_dir)
-
-    if repo_root is not None:
-        try:
-            effective_repo_root = Path(repo_root).resolve()
-        except (ValueError, OSError, RuntimeError):
-            effective_repo_root = Path(repo_root)
-    elif git_root_resolved is not None:
-        effective_repo_root = git_root_resolved
-    else:
-        try:
-            cwd = Path.cwd().resolve()
-            try:
-                target_root_dir.relative_to(cwd)
-                effective_repo_root = cwd
-            except ValueError:
-                effective_repo_root = target_root_dir
-        except (ValueError, OSError):
-            effective_repo_root = Path.cwd()
+    target_root_dir, effective_repo_root, git_root_resolved = _resolve_scan_roots(
+        target_dir, repo_root
+    )
     if diff_files is not None and not diff_files and not return_calibration:
         return []
     file_list = find_python_files(
@@ -1001,8 +1762,6 @@ def scan_target(
         audit_tests=audit_tests,
         include_notebooks=include_notebooks,
     )
-
-    effective_workers = workers if workers is not None else 1
     harvest_mode_opts: Dict[str, Any] = {
         "min_lines": min_lines,
         "min_tokens": min_tokens,
@@ -1026,29 +1785,9 @@ def scan_target(
         "abstract_expressions": abstract_expressions,
         "strip_docstrings": strip_docstrings,
     }
-    # Multi-core process pool when requested or on large repos
-    if effective_workers > 1 and len(file_list) >= 10:
-        task_list = [
-            {
-                "file_path": str(p),
-                "repo_root": str(effective_repo_root),
-                **harvest_mode_opts,
-            }
-            for p in file_list
-        ]
-        with concurrent.futures.ProcessPoolExecutor(max_workers=effective_workers) as executor:
-            for file_units in executor.map(_worker_harvest_file, task_list):
-                units.extend(file_units)
-    else:
-        for p in file_list:
-            units.extend(
-                harvest_file_units(
-                    str(p),
-                    str(effective_repo_root),
-                    **harvest_mode_opts,
-                )
-            )
-
+    units = _harvest_target_units(
+        file_list, effective_repo_root, harvest_mode_opts, workers=workers
+    )
     effective_repo = (
         effective_repo_root
         if repo_root is not None
@@ -1056,465 +1795,8 @@ def scan_target(
     )
     resolver = CanonicalPathResolver(target_root=target_root_dir, repo_root=effective_repo)
 
-    diff_unit_indices: Optional[Set[int]] = None
-    if diff_files is not None:
-        diff_keys = build_diff_path_keys(diff_files, resolver)
-        unique_unit_files = {u.get("file") for u in units if u.get("file")}
-        is_target_relative_harvest = (
-            effective_repo_root == target_root_dir
-        )
-        unit_basis = "target" if is_target_relative_harvest else "repo"
-        has_tagged = any(k.startswith(("repo:", "target:")) for k in diff_keys)
-        matching_files = {
-            f
-            for f in unique_unit_files
-            if resolver.matches_diff(
-                f,
-                diff_keys,
-                basis=unit_basis,
-                has_tagged=has_tagged,
-                diff_target_keys=resolver.diff_target_keys,
-                diff_repo_keys=resolver.diff_repo_keys,
-            )
-        }
-
-        diff_unit_indices = {
-            idx
-            for idx, u in enumerate(units)
-            if u.get("file") in matching_files
-        }
-        if not diff_unit_indices:
-            if return_calibration:
-                return [], _build_calibration_metadata(
-                    units,
-                    max_index_frequency=max_index_frequency,
-                    min_corpus_size=min_corpus_size,
-                    filter_stop_shingles=filter_stop_shingles,
-                    stop_shingles=stop_shingles,
-                    bag_of_tokens=bag_of_tokens,
-                    call_sequences=call_sequences,
-                    audit_tests=audit_tests,
-                    include_notebooks=include_notebooks,
-                    excludes=excludes,
-                    scope=resolver.target_in_repo,
-                    target_repo_relative=resolver.target_in_repo,
-                    min_frequency=effective_min_freq,
-                    **harvest_mode_opts,
-                )
-            return []
-
-    effective_stop_shingles: Set[Any] = set()
-    if filter_stop_shingles:
-        effective_stop_shingles.update(DEFAULT_STOP_SHINGLES)
-    if stop_shingles is not None:
-        effective_stop_shingles.update(stop_shingles)
-    if not isinstance(corpus_calibration, dict):
-        corpus_calibration = None
-    else:
-        calib_mismatch = _find_calibration_mode_mismatch(
-            corpus_calibration,
-            bag_of_tokens=bag_of_tokens,
-            call_sequences=call_sequences,
-            filter_stop_shingles=filter_stop_shingles,
-            audit_tests=audit_tests,
-            include_notebooks=include_notebooks,
-            max_index_frequency=max_index_frequency,
-            min_corpus_size=min_corpus_size,
-            excludes=excludes,
-            target_scope=resolver.target_in_repo,
-            min_frequency=effective_min_freq,
-            **harvest_mode_opts,
-        )
-        if calib_mismatch is not None:
-            logger.info(
-                "Corpus calibration was discarded due to configuration mismatch (%s); falling back to full corpus scan.",
-                calib_mismatch,
-            )
-            try:
-                corpus_calibration["discarded_mismatch"] = calib_mismatch
-            except (TypeError, ValueError):
-                pass
-            corpus_calibration = None
-    if corpus_calibration is not None:
-        calib_total = _safe_total_units(corpus_calibration.get("total_units"))
-        if calib_total > 0:
-            corpus_calibration["current_units"] = len(units)
-            corpus_calibration["unit_drift"] = round(abs(len(units) - calib_total) / calib_total, 4)
-        calib_stops = corpus_calibration.get("global_stop_shingles")
-        if calib_stops and isinstance(calib_stops, (list, set, tuple)):
-            from pydoppelgangerhunt.baseline import _deep_tuple
-            for s in calib_stops:
-                try:
-                    effective_stop_shingles.add(_deep_tuple(s))
-                except (TypeError, ValueError, RecursionError):
-                    continue
-
-    idf_weights: Dict[Any, float] = {}
-    df_counts: Dict[Any, int] = {}
-    calib_units_tfidf = 0
-    corpus_size = len(units)
-    calib_freqs: Dict[Any, Any] = {}
-    if tfidf and units:
-        if corpus_calibration is not None:
-            calib_units_tfidf = _safe_total_units(corpus_calibration.get("total_units"))
-            corpus_size = max(len(units), calib_units_tfidf)
-            active_indices: Union[Set[int], range] = (
-                diff_unit_indices if diff_unit_indices is not None else range(len(units))
-            )
-        else:
-            corpus_size = len(units)
-            active_indices = range(len(units))
-            calib_units_tfidf = 0
-
-        for idx in active_indices:
-            u = units[idx]
-            keys = _extract_unit_shingle_keys(
-                u, call_sequences=call_sequences, bag_of_tokens=bag_of_tokens
-            )
-            for k in keys:
-                if effective_stop_shingles and k in effective_stop_shingles:
-                    continue
-                df_counts[k] = df_counts.get(k, 0) + 1
-        calib_freqs_raw = (
-            corpus_calibration.get("shingle_frequencies")
-            if corpus_calibration is not None
-            else None
-        )
-        calib_freqs = (
-            calib_freqs_raw if isinstance(calib_freqs_raw, dict) else {}
-        )
-
-    shingle_index: Dict[Any, List[int]] = {}
-    for idx, u in enumerate(units):
-        index_keys = _extract_unit_shingle_keys(
-            u, call_sequences=call_sequences, bag_of_tokens=bag_of_tokens
-        )
-        for sh in index_keys:
-            if effective_stop_shingles and sh in effective_stop_shingles:
-                continue
-            shingle_index.setdefault(sh, []).append(idx)
-
-    raw_min_corpus = (
-        min_corpus_size
-        if min_corpus_size is not None
-        else (
-            corpus_calibration.get("min_corpus_size")
-            if corpus_calibration is not None and "min_corpus_size" in corpus_calibration
-            else None
-        )
-    )
-    effective_min_corpus = _safe_min_corpus(raw_min_corpus, filter_stop_shingles)
-
-    candidate_pairs: Set[Tuple[int, int]] = set()
-    calib_freqs_map: Optional[Dict[Any, Any]] = None
-    calib_units = 0
-    active_max_freq = _safe_index_frequency(max_index_frequency)
-    if corpus_calibration is not None:
-        calib_units = _safe_total_units(corpus_calibration.get("total_units"))
-        total_corpus_units = max(len(units), calib_units)
-        calib_freqs_raw = corpus_calibration.get("shingle_frequencies")
-        calib_freqs_map = (
-            calib_freqs_raw if isinstance(calib_freqs_raw, dict) else None
-        )
-        max_posting_len = _compute_max_posting_len(
-            total_corpus_units, active_max_freq, effective_min_corpus, fallback=None
-        )
-    else:
-        max_posting_len = _compute_max_posting_len(
-            len(units), active_max_freq, effective_min_corpus, fallback=len(units) + 1
-        ) or (len(units) + 1)
-
-    effective_max_posting = max_posting_len
-    if (
-        effective_max_posting is None
-        and active_max_freq is not None
-        and len(units) >= effective_min_corpus
-    ):
-        effective_max_posting = _compute_max_posting_len(
-            len(units), active_max_freq, effective_min_corpus, fallback=None
-        )
-
-    remaining_novel_pair_budget: int = effective_novel_budget
-    skipped_novel_shingles: int = 0
-
-    sorted_shingle_keys = sorted(shingle_index.keys(), key=_shingle_sort_key)
-    for sh in sorted_shingle_keys:
-        u_indices = shingle_index[sh]
-        if len(u_indices) <= 1:
-            continue
-        if diff_unit_indices is not None:
-            df_local = sum(1 for idx in u_indices if idx in diff_unit_indices)
-            if df_local == 0:
-                continue
-        else:
-            df_local = len(u_indices)
-
-        is_global_shingle = False
-        if calib_freqs_map is not None:
-            raw_global = _lookup_calib_freq(calib_freqs_map, sh)
-            if raw_global is not None:
-                try:
-                    val = int(raw_global)
-                    if calib_units > 0 and val > 0:
-                        is_global_shingle = True
-                        df_global = min(calib_units, val)
-                    else:
-                        df_global = 0
-                except (ValueError, TypeError, OverflowError):
-                    df_global = 0
-            else:
-                df_global = 0
-            if diff_unit_indices is not None:
-                # Conservative Candidate Pruning (Mathematical Derivation):
-                # --------------------------------------------------------
-                # In differential mode, diff_unit_indices contains current active units
-                # from modified or added files; all other harvested units belong to unchanged files.
-                #
-                # Let unchanged_units = len(units) - len(diff_unit_indices).
-                # These units were untouched by the diff, so at baseline the unchanged files
-                # contained at least unchanged_units units.
-                #
-                # If baseline calibration total_units (calib_units) is available and
-                # calib_units >= unchanged_units, the maximum number of baseline units that
-                # could have belonged to changed or deleted files is:
-                #   max_touched = calib_units - unchanged_units
-                #
-                # Therefore, between baseline and current state, at most
-                #   max_removals = max(max_touched - df_local, 0)
-                # occurrences of shingle `sh` could have been removed across the entire repository.
-                #
-                # The guaranteed lower bound on current occurrences is:
-                #   pruning_df = max(len(u_indices), df_global - max_removals)
-                #
-                # If reliable baseline counts are unavailable (calib_units <= 0 or
-                # calib_units < unchanged_units), calibrated pruning is disabled to prevent
-                # false negatives, falling back to directly observed units:
-                #   pruning_df = len(u_indices)
-                unchanged_units = max(0, len(units) - len(diff_unit_indices))
-                if calib_units > 0 and calib_units >= unchanged_units:
-                    max_touched = calib_units - unchanged_units
-                    max_removals = max(max_touched - df_local, 0)
-                    pruning_df = max(len(u_indices), df_global - max_removals)
-                else:
-                    pruning_df = len(u_indices)
-            else:
-                # Full-Scan Candidate Pruning (Replacement Model):
-                # combined_df reconciles global baseline calibration frequency with local scan counts
-                # without double-counting (only used for full-scan pruning).
-                combined_df = max(df_local, df_global)
-                pruning_df = combined_df
-        else:
-            pruning_df = len(u_indices)
-
-        is_novel = calib_freqs_map is not None and not is_global_shingle
-
-        if is_novel:
-            if diff_unit_indices is not None:
-                df_unmodified = len(u_indices) - df_local
-                if effective_max_posting is not None and df_unmodified > effective_max_posting:
-                    continue
-                potential_pairs = (df_local * (df_local - 1)) // 2 + df_local * df_unmodified
-            else:
-                if effective_max_posting is not None and pruning_df > effective_max_posting:
-                    continue
-                potential_pairs = (len(u_indices) * (len(u_indices) - 1)) // 2
-            if potential_pairs > remaining_novel_pair_budget:
-                skipped_novel_shingles += 1
-                logger.debug(
-                    "Novel shingle pair budget exceeded (needed %d, remaining %d); skipping novel shingle pairs",
-                    potential_pairs,
-                    remaining_novel_pair_budget,
-                )
-                continue
-        elif effective_max_posting is not None and pruning_df > effective_max_posting:
-            continue
-
-        pairs_before = len(candidate_pairs) if is_novel else 0
-        _add_candidate_pairs(candidate_pairs, u_indices, diff_unit_indices)
-        if is_novel:
-            added_pairs = len(candidate_pairs) - pairs_before
-            remaining_novel_pair_budget = max(0, remaining_novel_pair_budget - added_pairs)
-
-    if skipped_novel_shingles > 0:
-        logger.info(
-            "Novel shingle pair budget reached: %d high-density novel shingle(s) skipped to limit quadratic candidate expansion. "
-            "Consider re-recording baseline calibration to index new symbols.",
-            skipped_novel_shingles,
-        )
-        if corpus_calibration is not None:
-            corpus_calibration["skipped_novel_shingles"] = skipped_novel_shingles
-
-    if tfidf and units and candidate_pairs:
-        keys_to_weight: Set[Any] = set(df_counts.keys())
-        active_candidate_units = {idx for pair in candidate_pairs for idx in pair}
-        for u_idx in active_candidate_units:
-            u = units[u_idx]
-            u_keys = _extract_unit_shingle_keys(
-                u, call_sequences=call_sequences, bag_of_tokens=bag_of_tokens
-            )
-            for k in u_keys:
-                if not (effective_stop_shingles and k in effective_stop_shingles):
-                    keys_to_weight.add(k)
-
-        for k in keys_to_weight:
-            df = df_counts.get(k, 0)
-            if calib_units_tfidf > 0 and calib_freqs:
-                calib_df = _lookup_calib_freq(calib_freqs, k)
-                try:
-                    parsed_calib = int(calib_df or 0)
-                    valid_calib_df = min(calib_units_tfidf, parsed_calib) if parsed_calib > 0 else 0
-                except (ValueError, TypeError, OverflowError):
-                    valid_calib_df = 0
-            else:
-                valid_calib_df = 0
-            # Empirical calibration frequency estimation for TF-IDF weights (Approximate Replacement Model):
-            # Uses max(df, valid_calib_df) to approximate current corpus document frequency without
-            # double-counting modified units that were already indexed in the global baseline.
-            combined_df = max(df, valid_calib_df)
-            try:
-                weight = math.log((1.0 + corpus_size) / (1.0 + combined_df)) + 1.0
-                idf_weights[k] = max(0.0, weight)
-            except (ValueError, TypeError, OverflowError):
-                idf_weights[k] = 1.0
-
-    raw_exemptions = exemptions if exemptions is not None else []
-    normalized_exemptions: Set[Tuple[str, str]] = set()
-    basename_exemptions: Set[Tuple[str, str]] = set()
-    for pair in raw_exemptions:
-        if len(pair) == 2:
-            k1, k2 = pair
-            ep1 = _normalize_exemption_endpoint(k1, repo_root=effective_repo_root)
-            ep2 = _normalize_exemption_endpoint(k2, repo_root=effective_repo_root)
-            normalized_exemptions.add(_sorted_pair(ep1, ep2))
-            f1_part, sym1 = _split_exemption_endpoint(ep1)
-            f2_part, sym2 = _split_exemption_endpoint(ep2)
-            k1_file, _ = _split_exemption_endpoint(k1)
-            k2_file, _ = _split_exemption_endpoint(k2)
-            has_dir1 = ("/" in k1_file or "\\" in k1_file) and not (len(k1_file) == 1 and k1_file.isalpha())
-            has_dir2 = ("/" in k2_file or "\\" in k2_file) and not (len(k2_file) == 1 and k2_file.isalpha())
-            if not has_dir1 and not has_dir2:
-                base_f1 = os.path.basename(f1_part)
-                base_f2 = os.path.basename(f2_part)
-                b1 = f"{base_f1}:{sym1}" if sym1 is not None else base_f1
-                b2 = f"{base_f2}:{sym2}" if sym2 is not None else base_f2
-                basename_exemptions.add(_sorted_pair(b1, b2))
-
-    target_norm = str(target_dir).replace("\\", "/").strip("./").rstrip("/")
-    target_pfx = f"{target_norm}/" if target_norm and target_norm != "." else ""
-    target_prefixes = (
-        (target_pfx, "src/", "pydoppelgangerhunt/")
-        if target_pfx
-        else ("src/", "pydoppelgangerhunt/")
-    )
-
-    clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]] = []
-    # Determinism vs Scaling Rationale:
-    # candidate_pairs is explicitly sorted by (i, j) index tuples to guarantee 100% deterministic,
-    # reproducible clone detection orders across OS platforms, Python hash seeds, and thread scheduling.
-    # While sorting O(P log P) introduces minor overhead for very large pair sets, P is bounded by
-    # index posting limits and the novel shingle budget, making deterministic ordering paramount
-    # for baseline fingerprint stability and differential CI test reproducibility.
-    for i, j in sorted(candidate_pairs):
-        u1, u2 = units[i], units[j]
-
-        if audit_tests and not (u1["name"].startswith("test_") and u2["name"].startswith("test_")):
-            continue
-
-        f1 = _normalize_matcher_file(u1.get("file"))
-        f2 = _normalize_matcher_file(u2.get("file"))
-
-        if f1 == f2:
-            fn1 = u1["name"].split(":")[0]
-            fn2 = u2["name"].split(":")[0]
-            u1_s, u1_e = resolve_unit_line_bounds(u1)
-            u2_s, u2_e = resolve_unit_line_bounds(u2)
-            if fn1 == fn2:
-                if max(u1_s, u2_s) <= min(u1_e, u2_e):
-                    continue
-            elif (u1_s <= u2_s and u1_e >= u2_e) or (u2_s <= u1_s and u2_e >= u1_e):
-                continue
-
-        # Skip if size differs significantly
-        if u1["token_count"] > 2.5 * u2["token_count"] or u2["token_count"] > 2.5 * u1["token_count"]:
-            continue
-
-        t_count1 = u1["token_count"]
-        t_count2 = u2["token_count"]
-        if not call_sequences and t_count1 > 0 and t_count2 > 0:
-            max_bound = (2.0 * min(t_count1, t_count2)) / (t_count1 + t_count2)
-            if max_bound < threshold:
-                continue
-
-        f1_pkg = f1
-        f2_pkg = f2
-        for pfx in target_prefixes:
-            if pfx and f1_pkg.startswith(pfx):
-                f1_pkg = f1_pkg[len(pfx):]
-            if pfx and f2_pkg.startswith(pfx):
-                f2_pkg = f2_pkg[len(pfx):]
-
-        pair_id_rel = _sorted_pair(f"{f1}:{u1['name']}", f"{f2}:{u2['name']}")
-        pair_id_pkg = _sorted_pair(f"{f1_pkg}:{u1['name']}", f"{f2_pkg}:{u2['name']}")
-        pair_id_file = _sorted_pair(f1, f2)
-        pair_id_file_pkg = _sorted_pair(f1_pkg, f2_pkg)
-        if (
-            pair_id_rel in normalized_exemptions
-            or pair_id_pkg in normalized_exemptions
-            or pair_id_file in normalized_exemptions
-            or pair_id_file_pkg in normalized_exemptions
-        ):
-            continue
-
-        if basename_exemptions:
-            pair_id_base = _sorted_pair(
-                f"{os.path.basename(f1)}:{u1['name']}",
-                f"{os.path.basename(f2)}:{u2['name']}",
-            )
-            pair_id_file_base = _sorted_pair(os.path.basename(f1), os.path.basename(f2))
-            if pair_id_base in basename_exemptions or pair_id_file_base in basename_exemptions:
-                continue
-
-        sim = compute_pair_similarity(
-            u1,
-            u2,
-            bag_of_tokens=bag_of_tokens,
-            tfidf=tfidf,
-            gapped_tolerance=gapped_tolerance,
-            call_sequences=call_sequences,
-            idf_weights=idf_weights if tfidf else None,
-            threshold=threshold,
-        )
-        if sim >= threshold:
-            clones.append((sim, u1, u2))
-
-    if merge_subtrees:
-        clones = merge_adjacent_clones(
-            clones,
-            threshold=threshold,
-            bag_of_tokens=bag_of_tokens,
-            tfidf=tfidf,
-            idf_weights=idf_weights if tfidf else None,
-            gapped_tolerance=gapped_tolerance,
-        )
-
-    if nms:
-        clones = suppress_subclones(clones)
-
-    if sort_by == "priority":
-        clones.sort(key=lambda x: compute_priority_score(x[0], x[1], x[2]), reverse=True)
-    elif sort_by == "sloc":
-        clones.sort(
-            key=lambda x: _unit_sloc(x[1]) + _unit_sloc(x[2]),
-            reverse=True,
-        )
-    else:
-        clones.sort(key=lambda x: x[0], reverse=True)
-
-    if top_n is not None and top_n > 0:
-        clones = clones[:top_n]
-
-    if return_calibration:
-        calib_dict = _build_calibration_metadata(
+    def _build_calib() -> Dict[str, Any]:
+        return _build_calibration_metadata(
             units,
             max_index_frequency=max_index_frequency,
             min_corpus_size=min_corpus_size,
@@ -1530,8 +1812,105 @@ def scan_target(
             min_frequency=effective_min_freq,
             **harvest_mode_opts,
         )
-        return clones, calib_dict
 
+    diff_unit_indices: Optional[Set[int]] = None
+    if diff_files is not None:
+        diff_unit_indices = _resolve_diff_unit_indices(
+            units,
+            diff_files,
+            resolver,
+            is_target_relative_harvest=(effective_repo_root == target_root_dir),
+        )
+        if not diff_unit_indices:
+            return ([], _build_calib()) if return_calibration else []
+
+    effective_stop_shingles, corpus_calibration = _prepare_scan_calibration_and_stops(
+        units,
+        corpus_calibration,
+        filter_stop_shingles=filter_stop_shingles,
+        stop_shingles=stop_shingles,
+        bag_of_tokens=bag_of_tokens,
+        call_sequences=call_sequences,
+        audit_tests=audit_tests,
+        include_notebooks=include_notebooks,
+        max_index_frequency=max_index_frequency,
+        min_corpus_size=min_corpus_size,
+        excludes=excludes,
+        target_scope=resolver.target_in_repo,
+        effective_min_freq=effective_min_freq,
+        harvest_mode_opts=harvest_mode_opts,
+    )
+
+    shingle_index: Dict[Any, List[int]] = {}
+    for idx, u in enumerate(units):
+        for sh in _extract_unit_shingle_keys(
+            u, call_sequences=call_sequences, bag_of_tokens=bag_of_tokens
+        ):
+            if not (effective_stop_shingles and sh in effective_stop_shingles):
+                shingle_index.setdefault(sh, []).append(idx)
+
+    candidate_pairs = _collect_candidate_pairs_from_index(
+        units,
+        shingle_index,
+        diff_unit_indices,
+        corpus_calibration,
+        max_index_frequency=max_index_frequency,
+        min_corpus_size=min_corpus_size,
+        filter_stop_shingles=filter_stop_shingles,
+        effective_novel_budget=effective_novel_budget,
+    )
+    idf_weights = (
+        _compute_scan_idf_weights(
+            units,
+            candidate_pairs,
+            diff_unit_indices,
+            corpus_calibration,
+            effective_stop_shingles,
+            call_sequences=call_sequences,
+            bag_of_tokens=bag_of_tokens,
+        )
+        if tfidf
+        else {}
+    )
+    clones = _score_and_filter_candidate_pairs(
+        units,
+        candidate_pairs,
+        target_dir=target_dir,
+        effective_repo_root=effective_repo_root,
+        exemptions=exemptions,
+        audit_tests=audit_tests,
+        call_sequences=call_sequences,
+        bag_of_tokens=bag_of_tokens,
+        tfidf=tfidf,
+        gapped_tolerance=gapped_tolerance,
+        idf_weights=idf_weights,
+        threshold=threshold,
+    )
+
+    if merge_subtrees:
+        clones = merge_adjacent_clones(
+            clones,
+            threshold=threshold,
+            bag_of_tokens=bag_of_tokens,
+            tfidf=tfidf,
+            idf_weights=idf_weights if tfidf else None,
+            gapped_tolerance=gapped_tolerance,
+            call_sequences=call_sequences,
+        )
+    if nms:
+        clones = suppress_subclones(clones)
+
+    if sort_by == "priority":
+        clones.sort(key=lambda x: compute_priority_score(x[0], x[1], x[2]), reverse=True)
+    elif sort_by == "sloc":
+        clones.sort(key=lambda x: _unit_sloc(x[1]) + _unit_sloc(x[2]), reverse=True)
+    else:
+        clones.sort(key=lambda x: x[0], reverse=True)
+
+    if top_n is not None and top_n > 0:
+        clones = clones[:top_n]
+    if return_calibration:
+        return clones, _build_calib()
     return clones
 
 
