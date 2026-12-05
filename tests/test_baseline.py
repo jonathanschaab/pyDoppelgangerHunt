@@ -6,7 +6,7 @@ import ast
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Set
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -596,7 +596,7 @@ def test_stale_unstaged_diff_protection_during_baseline_pruning(tmp_path: Path) 
         0.90,
     )
 
-    active_clones: List[Any] = []
+    active_clones: list[Any] = []
     dirty_unstaged = {"src/auth/views.py": [(10, 20)]}
 
     prune_res = pydoppelgangerhunt.prune_baseline(
@@ -676,13 +676,13 @@ def test_defensive_unit_start_end_none_handling(tmp_path: Path) -> None:
     from pydoppelgangerhunt.clustering import unit_key
     from pydoppelgangerhunt.fixer import check_units_overlap, filter_overlapping_clone_units, refactor_module_units
 
-    u_null_bounds: Dict[str, Any] = {
+    u_null_bounds: dict[str, Any] = {
         "file": str(tmp_path / "mod.py"),
         "start": None,
         "end": None,
         "name": None,
     }
-    u_null_bounds2: Dict[str, Any] = {
+    u_null_bounds2: dict[str, Any] = {
         "file": str(tmp_path / "mod.py"),
         "start": None,
         "end": None,
@@ -1494,7 +1494,7 @@ def test_corpus_calibration_compute_and_serialization(tmp_path: Path) -> None:
     )
 
     # Construct synthetic units with known shingle frequencies
-    units: List[Dict[str, Any]] = [
+    units: list[dict[str, Any]] = [
         {"file": f"f{i}.py", "name": f"fn_{i}", "shingles": {("Common", "A"), ("Domain", "B")}}
         for i in range(10)
     ]
@@ -1765,7 +1765,7 @@ def test_scan_target_calibration_edge_cases(tmp_path: Path) -> None:
     assert len(uncalib_clones) == 1
 
     # 2. Calibrated scan on small corpus (< effective_min_corpus=30) must NOT falsely prune clones
-    small_calib: Dict[str, Any] = {
+    small_calib: dict[str, Any] = {
         "total_units": 2,
         "max_index_frequency": 0.25,
         "global_stop_shingles": set(),
@@ -1775,7 +1775,7 @@ def test_scan_target_calibration_edge_cases(tmp_path: Path) -> None:
     assert len(calib_clones) == 1, "Small corpus with calibration must not prune valid clones"
 
     # 3. Handling max_index_frequency=None in corpus_calibration does not raise TypeError
-    none_freq_calib: Dict[str, Any] = {
+    none_freq_calib: dict[str, Any] = {
         "total_units": 2,
         "max_index_frequency": None,
         "global_stop_shingles": set(),
@@ -1791,7 +1791,7 @@ def test_scan_target_calibration_edge_cases(tmp_path: Path) -> None:
     assert len(none_clones) == 1
 
     # 4. Raw list-of-lists in global_stop_shingles does not raise unhashable type: 'list'
-    list_stops_calib: Dict[str, Any] = {
+    list_stops_calib: dict[str, Any] = {
         "total_units": 100,
         "max_index_frequency": 0.25,
         "global_stop_shingles": [["Name", "Assign"]],
@@ -1855,7 +1855,7 @@ def test_prune_baseline_synchronizes_calibration_scope_and_hash(tmp_path: Path) 
     base_file = tmp_path / "pruned_calib.json"
 
     # Baseline file where corpus_calibration initially lacked scope
-    initial_calib: Dict[str, Any] = {
+    initial_calib: dict[str, Any] = {
         "total_units": 10,
         "max_index_frequency": 0.25,
         "scope": None,
@@ -1934,14 +1934,14 @@ def test_red_team_baseline_and_matcher_hardening(tmp_path: Path) -> None:
     assert deserialized == deep_json
 
     # Cyclic list raises ValueError in _deep_tuple
-    cyclic: List[Any] = []
+    cyclic: list[Any] = []
     cyclic.append(cyclic)
     with pytest.raises(ValueError, match="Cyclic container detected"):
         _deep_tuple(cyclic)
 
     # Mutual/indirect cycle raises ValueError
-    cycle_a: List[Any] = []
-    cycle_b: List[Any] = [cycle_a]
+    cycle_a: list[Any] = []
+    cycle_b: list[Any] = [cycle_a]
     cycle_a.append(cycle_b)
     with pytest.raises(ValueError, match="Cyclic container detected"):
         _deep_tuple(cycle_a)
@@ -2829,7 +2829,7 @@ def test_malformed_crafted_calibration_metadata(tmp_path: Path) -> None:
     assert _safe_bool(None) is False
 
     # 2. _attach_calibration_flags with malformed types
-    target_dict: Dict[str, Any] = {}
+    target_dict: dict[str, Any] = {}
     _attach_calibration_flags(target_dict, "not_a_dict")  # type: ignore[arg-type]
     assert not target_dict
 
@@ -3483,8 +3483,8 @@ def test_calibration_config_hash_determinism_and_sensitivity() -> None:
     """Verifies that compute_calibration_config_hash is deterministic and sensitive to all parameters."""
     from pydoppelgangerhunt.baseline import compute_calibration_config_hash  # pylint: disable=import-outside-toplevel
 
-    cfg1: Dict[str, Any] = {"bag_of_tokens": False, "min_lines": 8, "max_index_frequency": 0.25, "idioms": True}
-    cfg2: Dict[str, Any] = {"idioms": True, "max_index_frequency": 0.25, "min_lines": 8, "bag_of_tokens": False}
+    cfg1: dict[str, Any] = {"bag_of_tokens": False, "min_lines": 8, "max_index_frequency": 0.25, "idioms": True}
+    cfg2: dict[str, Any] = {"idioms": True, "max_index_frequency": 0.25, "min_lines": 8, "bag_of_tokens": False}
     hash1 = compute_calibration_config_hash(cfg1)
     hash2 = compute_calibration_config_hash(cfg2)
     assert hash1 == hash2
@@ -4328,11 +4328,11 @@ def test_calibration_scope_compatibility_and_rejection() -> None:
 
 def test_calibration_persisted_fields_validated_against_config_hash() -> None:
     """Verifies that _is_calibration_mode_compatible does not accept calibrations whose stored fields differ from config_hash."""
-    from typing import Dict, Any  # pylint: disable=import-outside-toplevel
+    from typing import Any  # pylint: disable=import-outside-toplevel
     from pydoppelgangerhunt.baseline import compute_calibration_config_hash  # pylint: disable=import-outside-toplevel
     from pydoppelgangerhunt.matcher import _is_calibration_mode_compatible  # pylint: disable=import-outside-toplevel
 
-    valid_calib: Dict[str, Any] = {
+    valid_calib: dict[str, Any] = {
         "total_units": 50,
         "max_index_frequency": 0.25,
         "global_stop_shingles": set(),
@@ -4633,13 +4633,12 @@ def test_run_git_command_normalizes_file_cwd(tmp_path: Path, monkeypatch: pytest
     """Verifies that _run_git_command normalizes cwd when pointing to an existing file."""
     import subprocess  # pylint: disable=import-outside-toplevel
     from unittest import mock  # pylint: disable=import-outside-toplevel
-    from typing import List, Optional  # pylint: disable=import-outside-toplevel
     from pydoppelgangerhunt.git_diff import _run_git_command  # pylint: disable=import-outside-toplevel
 
     f = tmp_path / "dummy.py"
     f.write_text("print('hello')", encoding="utf-8")
 
-    captured_cwds: List[Optional[str]] = []
+    captured_cwds: list[str | None] = []
 
     def mock_subprocess_run(*args: Any, **kwargs: Any) -> Any:
         captured_cwds.append(kwargs.get("cwd"))
@@ -4974,7 +4973,7 @@ def test_load_baseline_preserves_empty_shingle_frequencies(tmp_path: Path, monke
     from pydoppelgangerhunt import matcher  # pylint: disable=import-outside-toplevel
 
     base_file_empty = tmp_path / "baseline_empty_freqs.json"
-    raw_data_empty: Dict[str, Any] = {
+    raw_data_empty: dict[str, Any] = {
         "version": "1.5.0",
         "clone_count": 0,
         "fingerprints": [],
@@ -5025,7 +5024,7 @@ def test_load_baseline_preserves_empty_shingle_frequencies(tmp_path: Path, monke
 
     # Contrast with legacy baseline where shingle_frequencies is omitted (None)
     base_file_legacy = tmp_path / "baseline_legacy.json"
-    raw_data_legacy: Dict[str, Any] = {
+    raw_data_legacy: dict[str, Any] = {
         "version": "1.4.0",
         "clone_count": 0,
         "fingerprints": [],

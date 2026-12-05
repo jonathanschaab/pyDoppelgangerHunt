@@ -12,13 +12,13 @@ import os
 from pathlib import Path
 import posixpath
 import sys
-from typing import AbstractSet, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from collections.abc import Iterable, Sequence, Set as AbstractSet
 import unicodedata
 
 
 def parse_notebook_cell_anchor(
-    path_str: Optional[Union[str, Path, CanonicalPath]],
-) -> Optional[Tuple[str, int]]:
+    path_str: str | Path | CanonicalPath | None,
+) -> tuple[str, int] | None:
     """Extracts base path and 0-based cell index from an anchored notebook path.
 
     Requires documented notebook cell anchor formats: `#cell_` + digits or `#cell` + digits
@@ -56,7 +56,7 @@ def parse_notebook_cell_anchor(
     return None
 
 
-def normalize_lexical_posix(path_str: Optional[str], strip_anchor: bool = False) -> str:
+def normalize_lexical_posix(path_str: str | None, strip_anchor: bool = False) -> str:
     """Normalizes a path string to forward slashes with drive and anchor handling.
 
     Args:
@@ -97,12 +97,12 @@ def normalize_lexical_posix(path_str: Optional[str], strip_anchor: bool = False)
     return norm
 
 
-def _resolve_relative_segments(rel: str) -> Optional[str]:
+def _resolve_relative_segments(rel: str) -> str | None:
     """Resolves '.' and '..' segments in a relative path, returning None on parent escape."""
     rel_parts = rel.split("/")
     if ".." not in rel_parts and "." not in rel_parts:
         return rel
-    resolved_segments: List[str] = []
+    resolved_segments: list[str] = []
     for seg in rel_parts:
         if not seg or seg == ".":
             continue
@@ -119,7 +119,7 @@ def lexical_relative_to(
     path_posix: str,
     base_posix: str,
     case_fold: bool = False,
-) -> Optional[str]:
+) -> str | None:
     """Computes pure lexical relative path without requiring filesystem resolution.
 
     Args:
@@ -179,7 +179,7 @@ def _join_lexical_posix(base: str, rel: str) -> str:
     return f"{base_clean}/{rel}".rstrip("/")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CanonicalPath:
     """Immutable representation of a path across multiple coordinate systems.
 
@@ -191,9 +191,9 @@ class CanonicalPath:
     """
 
     raw: str
-    repo_relative: Optional[str] = None
-    target_relative: Optional[str] = None
-    absolute_lexical: Optional[str] = None
+    repo_relative: str | None = None
+    target_relative: str | None = None
+    absolute_lexical: str | None = None
 
     @property
     def display_path(self) -> str:
@@ -205,9 +205,9 @@ class CanonicalPath:
 
 
 def _normalize_root_directory(
-    root: Union[str, Path],
+    root: str | Path,
     is_windows: bool,
-) -> Tuple[Path, Path, str]:
+) -> tuple[Path, Path, str]:
     """Resolves and normalizes a root directory path across OS platforms.
 
     Args:
@@ -260,10 +260,10 @@ class CanonicalPathResolver:
 
     def __init__(
         self,
-        target_root: Union[str, Path],
-        repo_root: Optional[Union[str, Path]] = None,
-        case_fold: Optional[bool] = None,
-        is_windows: Optional[bool] = None,
+        target_root: str | Path,
+        repo_root: str | Path | None = None,
+        case_fold: bool | None = None,
+        is_windows: bool | None = None,
     ) -> None:
         """Initializes resolver with target directory and optional repo root.
 
@@ -297,8 +297,8 @@ class CanonicalPathResolver:
             repo_p, repo_res, repo_lex = _normalize_root_directory(
                 repo_root, is_windows=self.is_windows
             )
-            self.repo_path: Optional[Path] = repo_p
-            self.repo_resolved: Optional[Path] = repo_res
+            self.repo_path: Path | None = repo_p
+            self.repo_resolved: Path | None = repo_res
             self.repo_lexical = repo_lex
             self.repo_raw_lexical = normalize_lexical_posix(str(repo_p))
         else:
@@ -312,21 +312,11 @@ class CanonicalPathResolver:
             self.target_lexical, self.repo_lexical, case_fold=self.case_fold
         )
 
-        self._cache: Dict[Tuple[str, str, bool], CanonicalPath] = {}
-        self._tagged_keys_cache: Optional[
-            Tuple[
-                int,
-                int,
-                Optional[str],
-                bool,
-                Optional[Set[str]],
-                Optional[Set[str]],
-                Optional[FrozenSet[str]],
-            ]
-        ] = None
-        self._bound_diff_id: Optional[int] = None
-        self.diff_target_keys: Optional[Set[str]] = None
-        self.diff_repo_keys: Optional[Set[str]] = None
+        self._cache: dict[tuple[str, str, bool], CanonicalPath] = {}
+        self._tagged_keys_cache: tuple[int, int, str | None, bool, set[str] | None, set[str] | None, frozenset[str] | None] | None = None
+        self._bound_diff_id: int | None = None
+        self.diff_target_keys: set[str] | None = None
+        self.diff_repo_keys: set[str] | None = None
 
     def clear_path_cache(self) -> None:
         """Clears memoized path resolutions without resetting bound diff key state."""
@@ -340,7 +330,7 @@ class CanonicalPathResolver:
         self.diff_target_keys = None
         self.diff_repo_keys = None
 
-    def invalidate_path(self, path: Union[str, Path, CanonicalPath]) -> None:
+    def invalidate_path(self, path: str | Path | CanonicalPath) -> None:
         """Invalidates memoized path resolutions for a specific path.
 
         Allows long-running language server (LSP) or file-watcher daemon processes
@@ -355,7 +345,7 @@ class CanonicalPathResolver:
         norm_target_cmp = norm_target.lower() if self.case_fold else norm_target
         target_has_anchor = "#" in norm_target_cmp
 
-        keys_to_remove: List[Tuple[str, str, bool]] = []
+        keys_to_remove: list[tuple[str, str, bool]] = []
         for k in self._cache:
             if k[0] == raw_str:
                 keys_to_remove.append(k)
@@ -371,14 +361,14 @@ class CanonicalPathResolver:
         for k in keys_to_remove:
             self._cache.pop(k, None)
 
-    def _cache_set(self, key: Tuple[str, str, bool], value: CanonicalPath) -> None:
+    def _cache_set(self, key: tuple[str, str, bool], value: CanonicalPath) -> None:
         if len(self._cache) >= MAX_RESOLVER_CACHE_ENTRIES:
             self.clear_path_cache()
         self._cache[key] = value
 
     def resolve(
         self,
-        path: Optional[Union[str, Path, CanonicalPath]],
+        path: str | Path | CanonicalPath | None,
         basis: str = "auto",
         strip_anchor: bool = False,
     ) -> CanonicalPath:
@@ -508,39 +498,39 @@ class CanonicalPathResolver:
 
     def _coordinate_key(
         self,
-        path: Union[str, Path, CanonicalPath],
+        path: str | Path | CanonicalPath,
         attr_name: str,
         basis: str = "auto",
         strip_anchor: bool = False,
-    ) -> Optional[str]:
+    ) -> str | None:
         """Resolves path and extracts case-folded coordinate attribute value."""
         cp = self.resolve(path, basis=basis, strip_anchor=strip_anchor)
-        val: Optional[str] = getattr(cp, attr_name)
+        val: str | None = getattr(cp, attr_name)
         if val is None:
             return None
         return val.lower() if self.case_fold else val
 
     def repo_key(
         self,
-        path: Union[str, Path, CanonicalPath],
+        path: str | Path | CanonicalPath,
         basis: str = "auto",
         strip_anchor: bool = False,
-    ) -> Optional[str]:
+    ) -> str | None:
         """Returns case-folded normalized repo_relative key for set/dict diff matching."""
         return self._coordinate_key(path, "repo_relative", basis=basis, strip_anchor=strip_anchor)
 
     def target_key(
         self,
-        path: Union[str, Path, CanonicalPath],
+        path: str | Path | CanonicalPath,
         basis: str = "auto",
         strip_anchor: bool = False,
-    ) -> Optional[str]:
+    ) -> str | None:
         """Returns case-folded normalized target_relative key for set/dict baseline matching."""
         return self._coordinate_key(path, "target_relative", basis=basis, strip_anchor=strip_anchor)
 
     def canonical_key(
         self,
-        path: Union[str, Path, CanonicalPath],
+        path: str | Path | CanonicalPath,
         basis: str = "auto",
         strip_anchor: bool = False,
     ) -> str:
@@ -551,8 +541,8 @@ class CanonicalPathResolver:
 
     def equivalent(
         self,
-        path_a: Union[str, Path, CanonicalPath],
-        path_b: Union[str, Path, CanonicalPath],
+        path_a: str | Path | CanonicalPath,
+        path_b: str | Path | CanonicalPath,
         allow_suffix_fallback: bool = True,
     ) -> bool:
         """Determines whether two paths refer to the same file in this resolver's scope.
@@ -604,7 +594,7 @@ class CanonicalPathResolver:
             pa = Path(ca.raw)
             pb = Path(cb.raw)
 
-            def _find_file(p: Path) -> Optional[Path]:
+            def _find_file(p: Path) -> Path | None:
                 if p.is_absolute():
                     return p if p.is_file() else None
                 t_cand = self.target_path / p
@@ -639,9 +629,9 @@ class CanonicalPathResolver:
 
     def set_diff_keys(
         self,
-        diff_keys: Union[Set[str], DiffPathKeySet],
-        diff_target_keys: Optional[Set[str]] = None,
-        diff_repo_keys: Optional[Set[str]] = None,
+        diff_keys: set[str] | DiffPathKeySet,
+        diff_target_keys: set[str] | None = None,
+        diff_repo_keys: set[str] | None = None,
     ) -> None:
         """Stores separate target and repo diff key sets for zero-allocation probing."""
         if diff_target_keys is not None and diff_repo_keys is not None:
@@ -670,10 +660,10 @@ class CanonicalPathResolver:
 
     def _resolve_coordinate_diff_keys(
         self,
-        diff_keys: Set[str],
-        diff_target_keys: Optional[Set[str]],
-        diff_repo_keys: Optional[Set[str]],
-    ) -> Tuple[Optional[Set[str]], Optional[Set[str]]]:
+        diff_keys: set[str],
+        diff_target_keys: set[str] | None,
+        diff_repo_keys: set[str] | None,
+    ) -> tuple[set[str] | None, set[str] | None]:
         """Resolves target and repo diff keys from explicit args, DiffPathKeySet, or bound resolver state."""
         dt_keys = diff_target_keys
         dr_keys = diff_repo_keys
@@ -689,13 +679,13 @@ class CanonicalPathResolver:
 
     def _probe_keys_in_diff(
         self,
-        t_key: Optional[str],
-        r_key: Optional[str],
-        c_key: Optional[str],
-        diff_keys: Set[str],
+        t_key: str | None,
+        r_key: str | None,
+        c_key: str | None,
+        diff_keys: set[str],
         has_tagged: bool,
-        diff_target_keys: Optional[Set[str]] = None,
-        diff_repo_keys: Optional[Set[str]] = None,
+        diff_target_keys: set[str] | None = None,
+        diff_repo_keys: set[str] | None = None,
     ) -> bool:
         """Probes coordinate keys against diff set respecting coordinate tag isolation."""
         dt_keys, dr_keys = self._resolve_coordinate_diff_keys(
@@ -720,13 +710,13 @@ class CanonicalPathResolver:
 
     def matches_diff(
         self,
-        unit_file: Optional[Union[str, Path, CanonicalPath]],
-        diff_keys: Set[str],
+        unit_file: str | Path | CanonicalPath | None,
+        diff_keys: set[str],
         basis: str = "target",
         strip_anchor: bool = True,
-        has_tagged: Optional[bool] = None,
-        diff_target_keys: Optional[Set[str]] = None,
-        diff_repo_keys: Optional[Set[str]] = None,
+        has_tagged: bool | None = None,
+        diff_target_keys: set[str] | None = None,
+        diff_repo_keys: set[str] | None = None,
     ) -> bool:
         """Checks if a unit file path matches any diff key without ambiguous suffix matching.
 
@@ -849,15 +839,15 @@ class CanonicalPathResolver:
 class DiffPathKeySet(set[str]):
     """Set of diff path keys supporting separate target and repo sub-sets for zero-allocation probing."""
 
-    diff_target_keys: Set[str]
-    diff_repo_keys: Set[str]
+    diff_target_keys: set[str]
+    diff_repo_keys: set[str]
 
     def __init__(
         self,
-        elements: Optional[Iterable[str]] = None,
+        elements: Iterable[str] | None = None,
         *,
-        diff_target_keys: Optional[Set[str]] = None,
-        diff_repo_keys: Optional[Set[str]] = None,
+        diff_target_keys: set[str] | None = None,
+        diff_repo_keys: set[str] | None = None,
     ) -> None:
         if elements is not None:
             super().__init__(elements)
@@ -1032,9 +1022,9 @@ def build_diff_path_keys(
     resolver: CanonicalPathResolver,
 ) -> DiffPathKeySet:
     """Builds canonical lookup keys for diff files using the canonical path resolver."""
-    keys: Set[str] = set()
-    target_keys: Set[str] = set()
-    repo_keys: Set[str] = set()
+    keys: set[str] = set()
+    target_keys: set[str] = set()
+    repo_keys: set[str] = set()
     for d in diff_files:
         if not d:
             continue

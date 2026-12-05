@@ -6,7 +6,8 @@ import logging
 import math
 from pathlib import Path
 import re
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union, overload
+from collections.abc import Iterable, Iterator, Sequence
+from typing import Any, overload
 
 from pydoppelgangerhunt.config import normalize_path_string
 
@@ -25,7 +26,7 @@ __all__ = [
     "split_source_lines",
 ]
 
-_COORD_KEY_ALIASES: Dict[str, Tuple[str, ...]] = {
+_COORD_KEY_ALIASES: dict[str, tuple[str, ...]] = {
     "start_col": ("start_col", "start_col_offset"),
     "start_col_offset": ("start_col_offset", "start_col"),
     "end_col": ("end_col", "end_col_offset"),
@@ -33,7 +34,7 @@ _COORD_KEY_ALIASES: Dict[str, Tuple[str, ...]] = {
 }
 
 
-def normalize_unit_coordinates(unit: Dict[str, Any]) -> Dict[str, Any]:
+def normalize_unit_coordinates(unit: dict[str, Any]) -> dict[str, Any]:
     """Populates canonical 'start_col' and 'end_col' keys from offset aliases if missing."""
     if not isinstance(unit, dict):
         return unit
@@ -46,38 +47,38 @@ def normalize_unit_coordinates(unit: Dict[str, Any]) -> Dict[str, Any]:
 
 
 @overload
-def parse_unit_coord(unit: Dict[str, Any], key: str, *, strict: bool = ...) -> int:
+def parse_unit_coord(unit: dict[str, Any], key: str, *, strict: bool = ...) -> int:
     ...
 
 
 @overload
 def parse_unit_coord(
-    unit: Dict[str, Any], key: str, default: int, *, strict: bool = ...
+    unit: dict[str, Any], key: str, default: int, *, strict: bool = ...
 ) -> int:
     ...
 
 
 @overload
 def parse_unit_coord(
-    unit: Dict[str, Any], key: str, default: None, *, strict: bool = ...
-) -> Optional[int]:
+    unit: dict[str, Any], key: str, default: None, *, strict: bool = ...
+) -> int | None:
     ...
 
 
 @overload
 def parse_unit_coord(
-    unit: Dict[str, Any], key: str, default: Optional[int], *, strict: bool = ...
-) -> Optional[int]:
+    unit: dict[str, Any], key: str, default: int | None, *, strict: bool = ...
+) -> int | None:
     ...
 
 
 def parse_unit_coord(
-    unit: Dict[str, Any],
+    unit: dict[str, Any],
     key: str,
-    default: Optional[int] = 1,
+    default: int | None = 1,
     *,
     strict: bool = False,
-) -> Optional[int]:
+) -> int | None:
     """Extracts and parses an integer coordinate from a unit dictionary.
 
     Safely handles integers, numeric strings, and colon-delimited coordinate strings
@@ -174,8 +175,8 @@ def _coerce_int_coord(val: Any) -> int:
 
 
 def is_sliced_unit_source_lines(
-    unit: Dict[str, Any],
-    source_lines: Optional[Sequence[str]] = None,
+    unit: dict[str, Any],
+    source_lines: Sequence[str] | None = None,
 ) -> bool:
     """Determines whether a unit's source_lines collection represents a pre-sliced excerpt."""
     if not isinstance(unit, dict):
@@ -200,8 +201,8 @@ def is_sliced_unit_source_lines(
 
 
 def resolve_unit_line_bounds(
-    unit: Dict[str, Any], *, strict: bool = False
-) -> Tuple[int, int]:
+    unit: dict[str, Any], *, strict: bool = False
+) -> tuple[int, int]:
     """Extracts (start, end) line coordinates from a unit dictionary.
 
     When strict=True, raises ValueError if unit is not a dictionary, if start or end
@@ -249,7 +250,7 @@ def resolve_unit_line_bounds(
     return s, e
 
 
-def split_source_lines(source_text: str) -> List[str]:
+def split_source_lines(source_text: str) -> list[str]:
     """Splits source code into physical lines with line terminators preserved.
 
     Unlike str.splitlines(keepends=True), this strictly splits on Python's physical
@@ -286,7 +287,7 @@ def count_physical_newlines(text: str) -> int:
 
 
 def _iter_sources(
-    sources: Sequence[Union[Optional[str], Iterable[Any]]]
+    sources: Sequence[str | None | Iterable[Any]]
 ) -> Iterator[str]:
     """Flattens mixed string arguments and string iterables into a flat stream of non-empty strings."""
     for item in sources:
@@ -300,7 +301,7 @@ def _iter_sources(
                     yield sub
 
 
-def detect_line_ending(*sources: Union[Optional[str], Iterable[Optional[str]]]) -> str:
+def detect_line_ending(*sources: str | None | Iterable[str | None]) -> str:
     """Detects the predominant physical newline terminator (\\r\\n, \\r, or \\n) across strings or line sequences.
 
     Performs a majority vote across all line endings present in the provided sources.
@@ -346,10 +347,10 @@ def detect_line_ending(*sources: Union[Optional[str], Iterable[Optional[str]]]) 
 
 
 def resolve_safe_unit_file_path(
-    unit: Dict[str, Any],
-    repo_root: Optional[str] = None,
+    unit: dict[str, Any],
+    repo_root: str | None = None,
     allowed_suffixes: Sequence[str] = (".py", ".ipynb"),
-) -> Optional[Path]:
+) -> Path | None:
     """Safely resolves and validates a unit's file path on disk within repo_root or CWD."""
     raw_file = str(unit.get("file") or "")
     f_raw = normalize_path_string(raw_file, strip_anchor=True)

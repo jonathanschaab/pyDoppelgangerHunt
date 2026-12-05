@@ -7,16 +7,16 @@ import os
 from pathlib import Path
 import sys
 import threading
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any
 
 from pydoppelgangerhunt.canonical_path import normalize_lexical_posix, parse_notebook_cell_anchor
 
 logger = logging.getLogger(__name__)
 
 _warned_closure_lock: threading.Lock = threading.Lock()
-_warned_closure_strictness_values: Set[str] = set()
+_warned_closure_strictness_values: set[str] = set()
 
-_CONFIG_KEY_NAMES: Tuple[str, ...] = (
+_CONFIG_KEY_NAMES: tuple[str, ...] = (
     "threshold",
     "min_lines",
     "exemptions",
@@ -28,9 +28,9 @@ _CONFIG_KEY_NAMES: Tuple[str, ...] = (
 
 
 def resolve_closure_strictness_mode(
-    closure_strictness: Optional[str] = None,
+    closure_strictness: str | None = None,
     skip_pre_unit_closures: bool = False,
-) -> Tuple[str, bool]:
+) -> tuple[str, bool]:
     """Resolves canonical closure strictness mode ('strict' or 'lenient') and boolean skip flag.
 
     Precision vs Soundness Trade-off:
@@ -74,7 +74,7 @@ def clear_closure_warning_cache() -> None:
         _warned_closure_strictness_values.clear()
 
 
-DEFAULT_EXCLUDES: List[str] = [
+DEFAULT_EXCLUDES: list[str] = [
     "checks/encapsulated",
     "checks\\encapsulated",
     "tests",
@@ -110,12 +110,12 @@ idioms = true
 """
 
 
-def normalize_path_string(path_str: Optional[str], strip_anchor: bool = True) -> str:
+def normalize_path_string(path_str: str | None, strip_anchor: bool = True) -> str:
     """Normalizes a file path string by optionally stripping anchors, converting backslashes, and stripping leading './'."""
     return normalize_lexical_posix(path_str, strip_anchor=strip_anchor)
 
 
-def canonical_path_key(path_str: Optional[str], strip_anchor: bool = False) -> str:
+def canonical_path_key(path_str: str | None, strip_anchor: bool = False) -> str:
     """Returns canonical normalized path key, folding case on Windows for equivalence."""
     norm = normalize_lexical_posix(path_str, strip_anchor=strip_anchor)
     if os.name == "nt" or sys.platform == "win32":
@@ -126,8 +126,8 @@ def canonical_path_key(path_str: Optional[str], strip_anchor: bool = False) -> s
 
 
 def paths_match_boundary(
-    p1: Optional[str],
-    p2: Optional[str],
+    p1: str | None,
+    p2: str | None,
     strip_anchor: bool = True,
 ) -> bool:
     """Checks whether two normalized paths refer to the same file respecting directory boundaries."""
@@ -144,8 +144,8 @@ def paths_match_boundary(
 
 
 def find_matching_path_value(
-    target_path: Optional[str],
-    path_map: Dict[str, Any],
+    target_path: str | None,
+    path_map: dict[str, Any],
 ) -> Any:
     """Finds a value in a path-keyed mapping where keys match target_path respecting directory boundaries."""
     if not target_path or not path_map:
@@ -185,11 +185,11 @@ def find_matching_path_value(
 
 
 def find_python_files(
-    target: Union[str, Path],
-    excludes: Optional[List[str]] = None,
+    target: str | Path,
+    excludes: list[str] | None = None,
     audit_tests: bool = False,
     include_notebooks: bool = False,
-) -> List[Path]:
+) -> list[Path]:
     """Discovers all target Python source files while filtering excluded paths."""
     exclude_patterns = list(excludes if excludes is not None else DEFAULT_EXCLUDES)
     target_path = Path(target)
@@ -214,7 +214,7 @@ def find_python_files(
                 return True
         return False
 
-    found_files: List[Path] = []
+    found_files: list[Path] = []
     target_str = str(target_path)
     for root, dirs, files in os.walk(target_str):
         dirs.sort()
@@ -238,7 +238,7 @@ def find_python_files(
 
 def _strip_toml_inline_comment(line: str) -> str:
     """Strips trailing TOML comments starting with # outside quotes."""
-    in_quote: Optional[str] = None
+    in_quote: str | None = None
     escaped = False
     for idx, ch in enumerate(line):
         if escaped:
@@ -260,7 +260,7 @@ def _strip_toml_inline_comment(line: str) -> str:
 def _count_bracket_depth(text: str, initial_depth: int = 0) -> int:
     """Computes net bracket nesting depth for [ and ] ignoring brackets inside quotes."""
     depth = initial_depth
-    in_quote: Optional[str] = None
+    in_quote: str | None = None
     escaped = False
     for ch in text:
         if escaped:
@@ -282,15 +282,15 @@ def _count_bracket_depth(text: str, initial_depth: int = 0) -> int:
     return depth
 
 
-def _parse_toml_array_value(val_str: str) -> List[Any]:
+def _parse_toml_array_value(val_str: str) -> list[Any]:
     """Parses a TOML array string representation into a list of Python typed values."""
-    elems: List[Any] = []
+    elems: list[Any] = []
     inner = val_str.strip()
     if inner.startswith("[") and inner.endswith("]"):
         inner = inner[1:-1]
-    raw_tokens: List[str] = []
-    curr: List[str] = []
-    in_quote: Optional[str] = None
+    raw_tokens: list[str] = []
+    curr: list[str] = []
+    in_quote: str | None = None
     escaped = False
     bracket_depth = 0
     for ch in inner:
@@ -346,7 +346,7 @@ def _parse_toml_array_value(val_str: str) -> List[Any]:
     return elems
 
 
-def load_toml_section(target_file: Union[str, Path], section_name: str) -> Dict[str, Any]:
+def load_toml_section(target_file: str | Path, section_name: str) -> dict[str, Any]:
     """Loads a specific tool configuration section from a TOML file with fallbacks."""
     target_path = Path(target_file)
     if not target_path.is_file():
@@ -370,9 +370,9 @@ def load_toml_section(target_file: Union[str, Path], section_name: str) -> Dict[
 
     # Built-in zero-dependency line parser fallback
     try:
-        config: Dict[str, Any] = {}
-        in_multiline_key: Optional[str] = None
-        multiline_tokens: List[str] = []
+        config: dict[str, Any] = {}
+        in_multiline_key: str | None = None
+        multiline_tokens: list[str] = []
         multiline_depth = 0
         target_section = f"[tool.{section_name}]"
         with open(target_path, "r", encoding="utf-8", errors="replace") as fh:
@@ -450,12 +450,12 @@ def load_toml_section(target_file: Union[str, Path], section_name: str) -> Dict[
 
 
 def load_tool_config(
-    config_path: Optional[str] = None,
-    repo_root: Optional[str] = None,
-) -> Dict[str, Any]:
+    config_path: str | None = None,
+    repo_root: str | None = None,
+) -> dict[str, Any]:
     """Loads tool configuration from pyproject.toml, .pydoppelgangerhunt.toml, or specified config path."""
     root = Path(repo_root) if repo_root else Path.cwd()
-    candidates: List[Path] = []
+    candidates: list[Path] = []
     if config_path:
         candidates.append(Path(config_path))
     else:
@@ -477,7 +477,7 @@ def init_tool_configuration(target_dir: str = ".") -> str:
     pyproject_path = Path(target_dir) / "pyproject.toml"
     if pyproject_path.exists():
         try:
-            content: Optional[str] = pyproject_path.read_text(encoding="utf-8")
+            content: str | None = pyproject_path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             content = None
         if content is not None:

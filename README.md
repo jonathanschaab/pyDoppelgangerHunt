@@ -7,7 +7,7 @@ AST structural code clone detector, redundancy gate, and refactoring patch synth
 [![Code Quality](https://img.shields.io/badge/pylint-10.00%2F10-brightgreen.svg)](https://github.com/jonathanschaab/pyDoppelgangerHunt/pull/1)
 [![Clones](https://img.shields.io/badge/clones-0%20(dual--tier)-brightgreen.svg)](https://github.com/jonathanschaab/pyDoppelgangerHunt/pull/1)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Python: 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/)
+[![Python: 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 [![Dependencies: None](https://img.shields.io/badge/dependencies-0%20(stdlib%20only)-brightgreen.svg)](https://docs.python.org/3/)
 
 `pyDoppelgangerHunt` analyzes Python Abstract Syntax Trees (AST) to detect Type-1 (exact), Type-2 (renamed identifiers), and Type-3 (gapped / modified statement) code duplicates. It operates with zero external runtime dependencies, relying exclusively on Python standard library modules.

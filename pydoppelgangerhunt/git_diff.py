@@ -6,7 +6,8 @@ import logging
 import os
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from collections.abc import Sequence
+from typing import Any
 
 from pydoppelgangerhunt.config import find_matching_path_value, normalize_path_string
 from pydoppelgangerhunt.source_lines import resolve_unit_line_bounds
@@ -17,7 +18,7 @@ MAJOR_POLICY_THRESHOLD: float = 0.50
 NEW_POLICY_THRESHOLD: float = 0.80
 
 
-class DiffRangeMap(Dict[str, List[Tuple[int, int]]]):
+class DiffRangeMap(dict[str, list[tuple[int, int]]]):
     """Stores modified line ranges with isolated target-relative and repo-relative coordinate sets.
 
     Prevents coordinate collisions between target-relative and repository-relative paths
@@ -27,19 +28,19 @@ class DiffRangeMap(Dict[str, List[Tuple[int, int]]]):
     def __init__(
         self,
         *args: Any,
-        target_ranges: Optional[Dict[str, List[Tuple[int, int]]]] = None,
-        repo_ranges: Optional[Dict[str, List[Tuple[int, int]]]] = None,
+        target_ranges: dict[str, list[tuple[int, int]]] | None = None,
+        repo_ranges: dict[str, list[tuple[int, int]]] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
-        self.target_ranges: Dict[str, List[Tuple[int, int]]] = dict(target_ranges or {})
-        self.repo_ranges: Dict[str, List[Tuple[int, int]]] = dict(repo_ranges or {})
+        self.target_ranges: dict[str, list[tuple[int, int]]] = dict(target_ranges or {})
+        self.repo_ranges: dict[str, list[tuple[int, int]]] = dict(repo_ranges or {})
 
     def get_ranges_for_unit(
         self,
-        unit: Dict[str, Any],
+        unit: dict[str, Any],
         unit_basis: str = "repo",
-    ) -> Optional[List[Tuple[int, int]]]:
+    ) -> list[tuple[int, int]] | None:
         """Looks up modified ranges for a unit based on its coordinate basis."""
         raw_file = str(unit.get("file") or "")
         f_norm = normalize_path_string(raw_file, strip_anchor=True)
@@ -69,7 +70,7 @@ class DiffRangeMap(Dict[str, List[Tuple[int, int]]]):
 
         return self.get(f_norm)
 
-_GIT_C_ESCAPES: Dict[int, int] = {
+_GIT_C_ESCAPES: dict[int, int] = {
     ord(b"a"): 0x07,
     ord(b"b"): 0x08,
     ord(b"t"): 0x09,
@@ -82,7 +83,7 @@ _GIT_C_ESCAPES: Dict[int, int] = {
 }
 
 
-def _run_git_command(args: Sequence[str], cwd: Optional[str] = None) -> Optional[str]:
+def _run_git_command(args: Sequence[str], cwd: str | None = None) -> str | None:
     """Executes a git command safely and returns standard output, or None on failure."""
     effective_cwd = cwd or os.getcwd()
     try:
@@ -149,7 +150,7 @@ def _decode_git_cstyle_path(raw_path: str) -> str:
     return trimmed
 
 
-def _extract_diff_header_path(line_header: str) -> Optional[str]:
+def _extract_diff_header_path(line_header: str) -> str | None:
     """Extracts decoded file path from a unified diff --- or +++ header line."""
     rest = line_header.rstrip("\r\n")
     if rest.startswith('"'):
@@ -166,8 +167,8 @@ def _extract_diff_header_path(line_header: str) -> Optional[str]:
 
 def parse_git_diff_hunks(
     diff_text: str,
-    strip_prefix: Optional[bool] = None,
-) -> Dict[str, List[Tuple[int, int]]]:
+    strip_prefix: bool | None = None,
+) -> dict[str, list[tuple[int, int]]]:
     """Parses unified diff output into mapping of file paths to changed line ranges.
 
     Args:
@@ -179,9 +180,9 @@ def parse_git_diff_hunks(
               source/dest pairs (e.g. --no-prefix diffs with paths like b/worker.py)
               while stripping standard paired prefixes (e.g. a/file.py -> b/file.py).
     """
-    modified_ranges: Dict[str, List[Tuple[int, int]]] = {}
-    current_file: Optional[str] = None
-    last_source_file: Optional[str] = None
+    modified_ranges: dict[str, list[tuple[int, int]]] = {}
+    current_file: str | None = None
+    last_source_file: str | None = None
 
     for line in diff_text.splitlines():
         if line.startswith("--- "):
@@ -245,9 +246,9 @@ def parse_git_diff_hunks(
 
 def _run_git_diff(
     diff_flags: Sequence[str],
-    since_ref: Optional[str] = None,
-    cwd: Optional[str] = None,
-) -> Optional[str]:
+    since_ref: str | None = None,
+    cwd: str | None = None,
+) -> str | None:
     """Builds and executes a safe git diff command isolating revisions from pathspecs."""
     clean_ref = since_ref.strip() if since_ref else None
     if clean_ref and clean_ref.startswith("-"):
@@ -261,10 +262,10 @@ def _run_git_diff(
 
 
 def get_git_modified_line_ranges(
-    since_ref: Optional[str] = None,
-    repo_root: Optional[str] = None,
-    cwd: Optional[str] = None,
-) -> Dict[str, List[Tuple[int, int]]]:
+    since_ref: str | None = None,
+    repo_root: str | None = None,
+    cwd: str | None = None,
+) -> dict[str, list[tuple[int, int]]]:
     """Extracts modified line ranges for files using git diff --unified=0."""
     diff_output = _run_git_diff(
         ["--unified=0", "--src-prefix=a/", "--dst-prefix=b/"],
@@ -278,10 +279,10 @@ def get_git_modified_line_ranges(
 
 
 def get_git_modified_files(
-    since_ref: Optional[str] = None,
-    repo_root: Optional[str] = None,
-    cwd: Optional[str] = None,
-) -> List[str]:
+    since_ref: str | None = None,
+    repo_root: str | None = None,
+    cwd: str | None = None,
+) -> list[str]:
     """Extracts normalized file paths of modified files from git diff."""
     diff_output = _run_git_diff(
         ["--name-only"],
@@ -290,7 +291,7 @@ def get_git_modified_files(
     )
     if not diff_output:
         return []
-    modified_files: List[str] = []
+    modified_files: list[str] = []
     for line in diff_output.splitlines():
         trimmed = _decode_git_cstyle_path(line)
         if trimmed:
@@ -301,10 +302,10 @@ def get_git_modified_files(
 
 
 def get_git_repo_root(
-    since_ref: Optional[str] = None,
-    repo_root: Optional[Union[str, Path]] = None,
-    cwd: Optional[Union[str, Path]] = None,
-) -> Optional[str]:
+    since_ref: str | None = None,
+    repo_root: str | Path | None = None,
+    cwd: str | Path | None = None,
+) -> str | None:
     """Resolves the top-level root directory of the current Git worktree, or None if not in a repository.
 
     Note:
@@ -324,9 +325,9 @@ def get_git_repo_root(
 
 
 def get_git_head_commit(
-    repo_root: Optional[Union[str, Path]] = None,
-    cwd: Optional[Union[str, Path]] = None,
-) -> Optional[str]:
+    repo_root: str | Path | None = None,
+    cwd: str | Path | None = None,
+) -> str | None:
     """Resolves the current HEAD commit hash of the Git repository, or None if not available."""
     target_cwd = str(repo_root or cwd) if (repo_root or cwd) else None
     raw = _run_git_command(["rev-parse", "HEAD"], cwd=target_cwd)
@@ -341,10 +342,10 @@ def get_git_head_commit(
 
 
 def compute_unit_diff_overlap(
-    unit: Dict[str, Any],
-    modified_ranges: Dict[str, List[Tuple[int, int]]],
+    unit: dict[str, Any],
+    modified_ranges: dict[str, list[tuple[int, int]]],
     unit_basis: str = "repo",
-) -> Tuple[int, float]:
+) -> tuple[int, float]:
     """Computes the number of modified lines and the fractional overlap ratio for an AST unit.
 
     Returns:
@@ -368,7 +369,7 @@ def compute_unit_diff_overlap(
         >>> overlap_ratio
         0.625
     """
-    target_ranges: Optional[List[Tuple[int, int]]] = None
+    target_ranges: list[tuple[int, int]] | None = None
     if isinstance(modified_ranges, DiffRangeMap) or hasattr(modified_ranges, "get_ranges_for_unit"):
         target_ranges = modified_ranges.get_ranges_for_unit(unit, unit_basis=unit_basis)
     elif hasattr(modified_ranges, "repo_ranges") and unit_basis == "repo":
@@ -397,7 +398,7 @@ def compute_unit_diff_overlap(
     u_start, u_end = resolve_unit_line_bounds(unit)
     total_unit_lines = max(1, u_end - u_start + 1)
 
-    overlapping_lines: Set[int] = set()
+    overlapping_lines: set[int] = set()
     for m_start, m_end in target_ranges:
         overlap_start = max(u_start, m_start)
         overlap_end = min(u_end, m_end)
@@ -410,8 +411,8 @@ def compute_unit_diff_overlap(
 
 
 def is_unit_in_modified_ranges(
-    unit: Dict[str, Any],
-    modified_ranges: Dict[str, List[Tuple[int, int]]],
+    unit: dict[str, Any],
+    modified_ranges: dict[str, list[tuple[int, int]]],
     min_overlap_ratio: float = 0.0,
     policy: str = "any",
     unit_basis: str = "repo",
@@ -440,17 +441,17 @@ def is_unit_in_modified_ranges(
 
 
 def filter_clones_by_git_diff(
-    clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
-    modified_ranges: Dict[str, List[Tuple[int, int]]],
+    clones: list[tuple[float, dict[str, Any], dict[str, Any]]],
+    modified_ranges: dict[str, list[tuple[int, int]]],
     policy: str = "any",
     min_overlap_ratio: float = 0.0,
     both_units: bool = False,
     unit_basis: str = "repo",
-) -> List[Tuple[float, Dict[str, Any], Dict[str, Any]]]:
+) -> list[tuple[float, dict[str, Any], dict[str, Any]]]:
     """Filters clones based on git-modified line ranges and partial hunk policy."""
     if not modified_ranges:
         return []
-    filtered: List[Tuple[float, Dict[str, Any], Dict[str, Any]]] = []
+    filtered: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
     matched_units_count = 0
     total_units_count = 0
     for sim, u1, u2 in clones:
@@ -512,8 +513,8 @@ def get_git_blame_info(
     file_path: str,
     start_line: int,
     end_line: int,
-    repo_root: Optional[str] = None,
-) -> Dict[str, Any]:
+    repo_root: str | None = None,
+) -> dict[str, Any]:
     """Extracts git commit and author metadata for a line range using git blame --porcelain."""
     norm_file = normalize_path_string(file_path, strip_anchor=True)
     if not norm_file:
@@ -528,9 +529,9 @@ def get_git_blame_info(
 
     latest_time = 0
     latest_commit = "unknown"
-    commit_authors: Dict[str, str] = {}
-    commit_summaries: Dict[str, str] = {}
-    commit_times: Dict[str, int] = {}
+    commit_authors: dict[str, str] = {}
+    commit_summaries: dict[str, str] = {}
+    commit_times: dict[str, int] = {}
     current_commit = ""
 
     for line in blame_text.splitlines():
@@ -562,11 +563,11 @@ def get_git_blame_info(
 
 
 def check_temporal_divergence(
-    u1: Dict[str, Any],
-    u2: Dict[str, Any],
-    repo_root: Optional[str] = None,
+    u1: dict[str, Any],
+    u2: dict[str, Any],
+    repo_root: str | None = None,
     max_divergence_days: int = 90,
-) -> Optional[Dict[str, Any]]:
+) -> dict[str, Any] | None:
     """Detects whether two clone instances exhibit temporal divergence (asymmetric commit ages)."""
     f1 = normalize_path_string(str(u1.get("file") or ""), strip_anchor=False)
     f2 = normalize_path_string(str(u2.get("file") or ""), strip_anchor=False)

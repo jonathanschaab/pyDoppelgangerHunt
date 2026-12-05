@@ -20,7 +20,6 @@ id = "packaging"
 name = "Dependency Packaging & Import Hygiene (Deptry)"
 command = "python -m deptry ."
 description = "Detect missing, unused, or transitive dependencies."
-min_python = "3.10"
 
 [gates.4]
 id = "ast-security"
@@ -33,7 +32,6 @@ id = "supply-chain"
 name = "Dependency CVE Vulnerability Audit (pip-audit)"
 command = "python -m pip_audit . --local"
 description = "Audit installed virtualenv packages against known CVEs."
-min_python = "3.10"
 
 [gates.6]
 id = "tests-coverage"

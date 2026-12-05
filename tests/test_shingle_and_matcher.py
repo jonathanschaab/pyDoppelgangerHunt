@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any
 
 import pytest
 
@@ -1209,7 +1209,7 @@ def test_batch_82_matcher_sloc_and_priority_score_bounds() -> None:
     score = compute_priority_score(0.9, u1, u2)
     assert score == 0.0
 
-    clone_pairs: List[Tuple[float, Dict[str, Any], Dict[str, Any]]] = [
+    clone_pairs: list[tuple[float, dict[str, Any], dict[str, Any]]] = [
         (0.9, u1, u2),
         (0.8, {"start": 1, "end": 5}, {"start": 1, "end": 5}),
     ]
@@ -1296,7 +1296,7 @@ def test_differential_scan_multi_unit_file_and_shingle_dedup(tmp_path: Path) -> 
         files = {Path(u1["file"]).name, Path(u2["file"]).name}
         assert "file_a.py" in files
 
-    cand_pairs: set[Tuple[int, int]] = set()
+    cand_pairs: set[tuple[int, int]] = set()
     _add_candidate_pairs(cand_pairs, [0, 2, 4], diff_unit_indices={0, 4})
     assert cand_pairs == {(0, 4), (0, 2), (2, 4)}
     for idx1, idx2 in cand_pairs:
@@ -1801,7 +1801,7 @@ def test_matcher_units_missing_shingles_no_key_error(tmp_path: Path) -> None:
 
     orig_harvest = pydoppelgangerhunt.matcher.harvest_file_units
 
-    def mock_harvest(*args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
+    def mock_harvest(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
         units = orig_harvest(*args, **kwargs)
         if units:
             units[0].pop("shingles", None)

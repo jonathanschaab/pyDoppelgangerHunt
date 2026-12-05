@@ -4,18 +4,8 @@ from __future__ import annotations
 
 import ast
 import builtins
-from typing import (
-    AbstractSet,
-    Any,
-    Dict,
-    Iterable,
-    List,
-    NamedTuple,
-    Optional,
-    Set,
-    Tuple,
-    Union,
-)
+from collections.abc import Iterable, Set as AbstractSet
+from typing import Any, NamedTuple
 
 from pydoppelgangerhunt.fixer._df_cache import (
     _get_or_compute_scope_cached,
@@ -32,10 +22,10 @@ from pydoppelgangerhunt.fixer._df_visitors import (
 )
 from pydoppelgangerhunt.parser import iter_nested_scope_header_nodes
 
-_BUILTIN_NAMES: Set[str] = set(dir(builtins))
+_BUILTIN_NAMES: set[str] = set(dir(builtins))
 
 
-def _extract_node_type_param_names(node: ast.AST) -> Set[str]:
+def _extract_node_type_param_names(node: ast.AST) -> set[str]:
     """Extracts PEP 695 type parameter names declared directly on an AST node."""
     return {
         tp.name
@@ -52,7 +42,20 @@ class _ClosurePos(NamedTuple):
 
 
 _EAGER_CONSUMER_NAMES: frozenset[str] = frozenset(
-    {"sum", "min", "max", "any", "all", "list", "set", "tuple", "dict", "sorted", "frozenset"}
+    {
+        "sum",
+        "min",
+        "max",
+        "any",
+        "all",
+        "list",
+        "set",
+        "tuple",
+        "dict",
+        "sorted",
+        "frozenset",
+    }
+    | ({"frozendict"} & _BUILTIN_NAMES)
 )
 
 
@@ -75,9 +78,9 @@ _INNER_SCOPE_TYPES = (
 )
 
 
-def _extract_comprehension_walrus_names(comp_node: ast.AST) -> Set[str]:
+def _extract_comprehension_walrus_names(comp_node: ast.AST) -> set[str]:
     """Extracts walrus target names that bind to the enclosing scope per PEP 572."""
-    walrus_names: Set[str] = set()
+    walrus_names: set[str] = set()
     node_stack = list(ast.iter_child_nodes(comp_node))
     while node_stack:
         curr = node_stack.pop()
@@ -98,11 +101,11 @@ def _extract_single_node_local_names(
     *,
     include_nonlocals: bool = True,
     include_self_name: bool = True,
-    include_bare_annotations: Optional[bool] = None,
-) -> Set[str]:
+    include_bare_annotations: bool | None = None,
+) -> set[str]:
     """Extracts parameters and locally assigned/imported/defined symbols in scope_node."""
-    names: Set[str] = set()
-    global_names: Set[str] = set()
+    names: set[str] = set()
+    global_names: set[str] = set()
     node_name = getattr(scope_node, "name", None)
     if (
         include_self_name
@@ -118,7 +121,7 @@ def _extract_single_node_local_names(
         names.update(_extract_arg_names(node_args))
 
     body = getattr(scope_node, "body", [])
-    stack: List[ast.AST] = (
+    stack: list[ast.AST] = (
         list(body) if isinstance(body, list)
         else [body] if isinstance(body, ast.AST)
         else []
@@ -189,9 +192,12 @@ def _extract_single_node_local_names(
             if isinstance(alias_name, ast.Name):
                 names.add(alias_name.id)
             continue
+        elif isinstance(curr, ast.ExceptHandler):
+            if curr.name:
+                names.add(curr.name)
         else:
-            bound_sym = getattr(curr, "name", None) or getattr(curr, "rest", None)
-            if isinstance(bound_sym, str) and not isinstance(curr, ast.Attribute):
+            bound_sym = _extract_pattern_bound_name(curr)
+            if bound_sym is not None:
                 names.add(bound_sym)
 
         stack.extend(ast.iter_child_nodes(curr))
@@ -201,11 +207,11 @@ def _extract_single_node_local_names(
 
 def _extract_scope_local_names(
     scope_node: ast.AST,
-    module_tree: Optional[ast.AST] = None,
+    module_tree: ast.AST | None = None,
     *,
     include_classes: bool = True,
     include_self_name: bool = True,
-) -> Set[str]:
+) -> set[str]:
     """Extracts parameters and locally assigned/imported/defined symbols in scope_node
     and all enclosing scopes up to module level."""
     names = (
@@ -220,7 +226,7 @@ def _extract_scope_local_names(
     )
     if module_tree is not None and module_tree is not scope_node:
         parent_map = _get_scope_parent_map(module_tree)
-        curr: Optional[ast.AST] = parent_map.get(scope_node)
+        curr: ast.AST | None = parent_map.get(scope_node)
         visited_module_tree = False
         while curr is not None:
             if curr is module_tree:
@@ -235,7 +241,7 @@ def _extract_scope_local_names(
 
 def _is_confirmed_str_receiver(
     node: ast.AST,
-    shadowed_names: Optional[Set[str]] = None,
+    shadowed_names: set[str] | None = None,
 ) -> bool:
     """Verifies that an AST node is definitively a string receiver for .join calls."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -269,7 +275,7 @@ def _node_has_star_import(root: ast.AST) -> bool:
 
 
 def _has_wildcard_star_import(
-    scope_node: ast.AST, module_tree: Optional[ast.AST] = None
+    scope_node: ast.AST, module_tree: ast.AST | None = None
   ) -> bool:
     """Checks whether scope_node or any enclosing scope contains a wildcard star import."""
     if module_tree is not None:
@@ -285,8 +291,8 @@ def _has_wildcard_star_import(
 
 def _is_eagerly_consumed_genexp(
     genexp: ast.GeneratorExp,
-    parent_map: Dict[ast.AST, ast.AST],
-    shadowed_names: Optional[Set[str]] = None,
+    parent_map: dict[ast.AST, ast.AST],
+    shadowed_names: set[str] | None = None,
     has_star_import: bool = False,
 ) -> bool:
     """Returns True if the generator expression is directly consumed by an eager built-in."""
@@ -314,14 +320,14 @@ def _is_eagerly_consumed_genexp(
 
 def _collect_scope_closures_uncached(
     scope_node: ast.AST,
-    module_tree: Optional[ast.AST] = None,
-) -> List[Tuple[_ClosurePos, Set[str]]]:
-    closures: List[Tuple[_ClosurePos, Set[str]]] = []
+    module_tree: ast.AST | None = None,
+) -> list[tuple[_ClosurePos, set[str]]]:
+    closures: list[tuple[_ClosurePos, set[str]]] = []
     parent_map = _get_scope_parent_map(scope_node)
     shadowed_names = _extract_scope_local_names(scope_node, module_tree=module_tree)
     has_star_import = _has_wildcard_star_import(scope_node, module_tree=module_tree)
 
-    def _resolve_stmt_start_pos(s: ast.AST) -> Tuple[int, int]:
+    def _resolve_stmt_start_pos(s: ast.AST) -> tuple[int, int]:
         s_line = int(getattr(s, "lineno", 0) or 0)
         s_col = int(getattr(s, "col_offset", 0) or 0)
         decs = getattr(s, "decorator_list", [])
@@ -356,7 +362,7 @@ def _collect_scope_closures_uncached(
 
         def _record_closure_node(
             self,
-            subnode: Union[ast.Lambda, ast.GeneratorExp],
+            subnode: ast.Lambda | ast.GeneratorExp,
             *,
             include_header: bool = True,
         ) -> None:
@@ -414,7 +420,7 @@ def _collect_scope_closures_uncached(
         for node in nodes:
             collector.visit(node)
 
-    def _extract_header_nodes(s: ast.AST) -> List[ast.AST]:
+    def _extract_header_nodes(s: ast.AST) -> list[ast.AST]:
         if isinstance(s, ast.If):
             return [s.test]
         if isinstance(s, (ast.For, ast.AsyncFor)):
@@ -422,7 +428,7 @@ def _collect_scope_closures_uncached(
         if isinstance(s, ast.While):
             return [s.test]
         if isinstance(s, (ast.With, ast.AsyncWith)):
-            headers: List[ast.AST] = []
+            headers: list[ast.AST] = []
             for item in s.items:
                 headers.append(item.context_expr)
                 if item.optional_vars is not None:
@@ -431,8 +437,8 @@ def _collect_scope_closures_uncached(
         if isinstance(s, ast.Try) or type(s).__name__ == "TryStar":
             handlers = getattr(s, "handlers", [])
             return [h.type for h in handlers if getattr(h, "type", None) is not None]
-        if type(s).__name__ == "Match":
-            return [getattr(s, "subject")]
+        if isinstance(s, ast.Match):
+            return [s.subject]
         return [s]
 
     def _walk_stmts(
@@ -511,23 +517,25 @@ def _collect_scope_closures_uncached(
                 )
                 _walk_stmts(getattr(handler, "body", []), h_bound)
 
-            for case in getattr(stmt, "cases", []):
-                pattern = getattr(case, "pattern", None)
-                case_bound = bound_names
-                if isinstance(pattern, ast.AST):
-                    _record_expr_closures([pattern], stmt_start, stmt_col, bound_names)
+            if isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    case_bound = bound_names
+                    _record_expr_closures(
+                        [case.pattern], stmt_start, stmt_col, bound_names
+                    )
                     pattern_names = {
                         name
-                        for sub in ast.walk(pattern)
+                        for sub in ast.walk(case.pattern)
                         for name in (_extract_pattern_bound_name(sub),)
                         if name is not None
                     }
                     if pattern_names:
                         case_bound = bound_names | pattern_names
-                guard = getattr(case, "guard", None)
-                if isinstance(guard, ast.AST):
-                    _record_expr_closures([guard], stmt_start, stmt_col, case_bound)
-                _walk_stmts(getattr(case, "body", []), case_bound)
+                    if case.guard is not None:
+                        _record_expr_closures(
+                            [case.guard], stmt_start, stmt_col, case_bound
+                        )
+                    _walk_stmts(case.body, case_bound)
 
     raw_scope_body = getattr(scope_node, "body", [])
     scope_stmts = (
@@ -542,8 +550,8 @@ def _collect_scope_closures_uncached(
 
 def _collect_scope_closures(
     scope_node: ast.AST,
-    module_tree: Optional[ast.AST] = None,
-) -> List[Tuple[_ClosurePos, Set[str]]]:
+    module_tree: ast.AST | None = None,
+) -> list[tuple[_ClosurePos, set[str]]]:
     """Discovers all closures defined in a scope, recorded with their starting line."""
     cache_key: Any = scope_node if module_tree is None else (scope_node, module_tree)
     return _get_or_compute_scope_cached(
@@ -553,7 +561,7 @@ def _collect_scope_closures(
     )
 
 
-def _normalize_closure_position(c_pos: Any) -> Tuple[int, int]:
+def _normalize_closure_position(c_pos: Any) -> tuple[int, int]:
     """Normalizes closure position into (line, col) integer coordinates."""
     if isinstance(c_pos, _ClosurePos):
         return c_pos.line, c_pos.col
@@ -568,9 +576,9 @@ def _classify_closure_position(
     c_pos: Any,
     u_start: int,
     u_end: int,
-    u_start_col: Optional[int] = None,
-    u_end_col: Optional[int] = None,
-) -> Tuple[bool, bool, bool]:
+    u_start_col: int | None = None,
+    u_end_col: int | None = None,
+) -> tuple[bool, bool, bool]:
     """Classifies closure position as (is_pre, is_intra, is_post) relative to unit bounds.
 
     Same-line closures at boundary lines with unknown column offsets are conservatively
@@ -597,13 +605,13 @@ def _classify_closure_position(
 def _collect_pre_unit_closures(
     scope_node: ast.AST,
     u_start: int,
-    candidates: Optional[Set[str]] = None,
-    u_start_col: Optional[int] = None,
-    module_tree: Optional[ast.AST] = None,
-) -> Set[str]:
+    candidates: set[str] | None = None,
+    u_start_col: int | None = None,
+    module_tree: ast.AST | None = None,
+) -> set[str]:
     """Discovers free variables captured by functions, class methods, and lambdas defined prior
     to the unit in the same lexical scope."""
-    captured_reads: Set[str] = set()
+    captured_reads: set[str] = set()
     for c_pos, reads in _collect_scope_closures(scope_node, module_tree=module_tree):
         is_pre, _, _ = _classify_closure_position(
             c_pos, u_start, u_start, u_start_col=u_start_col

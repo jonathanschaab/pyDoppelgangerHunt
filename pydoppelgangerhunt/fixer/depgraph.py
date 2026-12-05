@@ -6,10 +6,11 @@ import ast
 import keyword
 import os
 from collections import deque
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any
 
-EXCLUDED_GRAPH_DIRS: Set[str] = {
+EXCLUDED_GRAPH_DIRS: set[str] = {
     ".git",
     "__pycache__",
     ".venv",
@@ -34,7 +35,7 @@ def _is_within_root(path: Path, root: Path) -> bool:
         return False
 
 
-def _resolve_root_path(repo_root: Union[Path, str]) -> Path:
+def _resolve_root_path(repo_root: Path | str) -> Path:
     """Safely resolves a repository or root path, falling back on filesystem error."""
     try:
         return Path(repo_root).resolve()
@@ -48,7 +49,7 @@ def _rejected_outside_root_path(root: Path) -> Path:
     return resolved / ".git" / ".pydoppelgangerhunt-invalid-path" / "__outside_root__"
 
 
-def _has_symlink_component(path: Path, root: Optional[Path] = None) -> bool:
+def _has_symlink_component(path: Path, root: Path | None = None) -> bool:
     """Checks whether a path or any ancestor component below root is a symbolic link."""
     try:
         if path.is_symlink():
@@ -69,8 +70,8 @@ def _has_symlink_component(path: Path, root: Optional[Path] = None) -> bool:
 
 
 def _is_safe_repo_python_path(
-    path: Union[Path, str], root: Path
-) -> Tuple[Optional[Path], bool]:
+    path: Path | str, root: Path
+) -> tuple[Path | None, bool]:
     """Validates whether a path is safely contained within root and free of symlinks.
 
     Returns:
@@ -109,7 +110,7 @@ def _is_safe_repo_python_path(
         return None, True
 
 
-def _is_safe_repo_python_file(path: Union[Path, str], root: Path) -> Optional[Path]:
+def _is_safe_repo_python_file(path: Path | str, root: Path) -> Path | None:
     """Validates that a path is a regular, non-symlinked Python file strictly within root.
 
     Returns the canonical resolved Path if safe, or None if the path is a symlink,
@@ -120,7 +121,7 @@ def _is_safe_repo_python_file(path: Union[Path, str], root: Path) -> Optional[Pa
 
 
 def _resolve_repo_relative_path(
-    file_path: Union[Path, str], p_root: Path
+    file_path: Path | str, p_root: Path
 ) -> Path:
     """Normalizes path separators and resolves relative paths against the repository root."""
     try:
@@ -192,8 +193,8 @@ def _find_enclosing_package_root(path: Path) -> Path:
     curr = _safe_parent_dir(path)
 
     # 1. Find highest ancestor that is still a Python package (contains __init__.py)
-    highest_pkg: Optional[Path] = None
-    node: Optional[Path] = curr
+    highest_pkg: Path | None = None
+    node: Path | None = curr
     while node is not None and node.parent != node:
         try:
             if (node / "__init__.py").is_file():
@@ -261,7 +262,7 @@ def _find_project_filesystem_root(path: Path) -> Path:
 
 
 def derive_module_import_path(
-    file_path: Union[Path, str], repo_root: Union[Path, str]
+    file_path: Path | str, repo_root: Path | str
 ) -> str:
     """Derives the importable Python module dot-path for a file relative to repository root.
 
@@ -305,8 +306,8 @@ def _parent_dir_of_path(path: Path) -> Path:
 
 
 def _resolve_candidate_pair(
-    p_root: Path, file1: Union[Path, str], file2: Union[Path, str]
-) -> Tuple[Path, Path, bool]:
+    p_root: Path, file1: Path | str, file2: Path | str
+) -> tuple[Path, Path, bool]:
     """Resolves a pair of candidate paths against root, returning paths and rejection status."""
     sentinel = _rejected_outside_root_path(p_root)
     p1 = _resolve_repo_relative_path(file1, p_root)
@@ -315,7 +316,7 @@ def _resolve_candidate_pair(
 
 
 def find_nearest_common_package(
-    file1: Union[Path, str], file2: Union[Path, str], repo_root: Union[Path, str]
+    file1: Path | str, file2: Path | str, repo_root: Path | str
 ) -> Path:
     """Finds the lowest common directory containing both files within the repository.
 
@@ -341,7 +342,7 @@ def find_nearest_common_package(
     except ValueError:
         return p_root
 
-    common_parts: List[str] = []
+    common_parts: list[str] = []
     for part1, part2 in zip(rel_dirs[0].parts, rel_dirs[1].parts):
         if part1 != part2:
             break
@@ -351,9 +352,9 @@ def find_nearest_common_package(
 
 
 def resolve_shared_module_file(
-    file1: Union[Path, str],
-    file2: Union[Path, str],
-    repo_root: Union[Path, str],
+    file1: Path | str,
+    file2: Path | str,
+    repo_root: Path | str,
     shared_module_name: str = "_common.py",
 ) -> Path:
     """Resolves the target file path for a synthesized shared utility module.
@@ -428,9 +429,9 @@ def resolve_shared_module_file(
 
 
 def derive_shared_module_import(
-    source_file: Union[Path, str],
-    shared_file: Union[Path, str],
-    repo_root: Union[Path, str],
+    source_file: Path | str,
+    shared_file: Path | str,
+    repo_root: Path | str,
     prefer_relative: bool = False,
 ) -> str:
     """Derives the module import string for importing from shared_file into source_file.
@@ -505,7 +506,7 @@ def derive_shared_module_import(
 
 
 def _resolve_relative_import_path(
-    current_mod: str, level: int, module_name: Optional[str], is_package: bool = False
+    current_mod: str, level: int, module_name: str | None, is_package: bool = False
 ) -> str:
     """Resolves a relative import (level > 0) to a canonical module dot-path."""
     parts = current_mod.split(".") if current_mod else []
@@ -543,7 +544,7 @@ def _is_type_checking_guard(test_node: ast.expr) -> bool:
 
 def _extract_guarded_compare_target(
     test_node: ast.expr,
-) -> Optional[Tuple[ast.expr, bool]]:
+) -> tuple[ast.expr, bool] | None:
     """Extracts comparison target and resolved boolean truth value for single-comparison guards."""
     if (
         isinstance(test_node, ast.Compare)
@@ -577,9 +578,9 @@ def _is_inverted_type_checking_guard(test_node: ast.expr) -> bool:
 def _collect_try_block_imports(
     node: Any,
     include_classes: bool = True,
-) -> List[Union[ast.Import, ast.ImportFrom]]:
+) -> list[ast.Import | ast.ImportFrom]:
     """Helper to collect runtime import nodes from try/try* blocks."""
-    res: List[Union[ast.Import, ast.ImportFrom]] = []
+    res: list[ast.Import | ast.ImportFrom] = []
     res.extend(
         _collect_top_level_import_nodes(
             getattr(node, "body", []), include_classes=include_classes
@@ -607,9 +608,9 @@ def _collect_try_block_imports(
 def _collect_top_level_import_nodes(
     stmts: Sequence[ast.stmt],
     include_classes: bool = True,
-) -> List[Union[ast.Import, ast.ImportFrom]]:
+) -> list[ast.Import | ast.ImportFrom]:
     """Recursively collects module-level runtime import nodes, skipping type-checking and functions."""
-    result: List[Union[ast.Import, ast.ImportFrom]] = []
+    result: list[ast.Import | ast.ImportFrom] = []
     for stmt in stmts:
         if isinstance(stmt, (ast.Import, ast.ImportFrom)):
             result.append(stmt)
@@ -667,8 +668,8 @@ def _collect_top_level_import_nodes(
                     stmt.orelse, include_classes=include_classes
                 )
             )
-        elif type(stmt).__name__ == "Match":
-            for case in getattr(stmt, "cases", []):
+        elif isinstance(stmt, ast.Match):
+            for case in stmt.cases:
                 result.extend(
                     _collect_top_level_import_nodes(
                         case.body, include_classes=include_classes
@@ -679,9 +680,9 @@ def _collect_top_level_import_nodes(
 
 def _parse_source_imports(
     source_text: str, current_mod: str, is_package: bool = False
-) -> Set[str]:
+) -> set[str]:
     """Extracts module-level imported module dot-paths executed at runtime."""
-    imports: Set[str] = set()
+    imports: set[str] = set()
     try:
         tree = ast.parse(source_text)
         import_nodes = _collect_top_level_import_nodes(tree.body)
@@ -717,30 +718,30 @@ class ModuleDependencyGraph:
 
     def __init__(
         self,
-        repo_root: Union[Path, str],
+        repo_root: Path | str,
         *,
-        adjacency: Optional[Dict[str, Set[str]]] = None,
-        mod_to_file: Optional[Dict[str, Path]] = None,
-        file_to_mod: Optional[Dict[str, str]] = None,
-        pending_descendants: Optional[Dict[str, Set[str]]] = None,
-        ancestor_edges: Optional[Set[Tuple[str, str]]] = None,
-        aliases: Optional[Dict[str, str]] = None,
+        adjacency: dict[str, set[str]] | None = None,
+        mod_to_file: dict[str, Path] | None = None,
+        file_to_mod: dict[str, str] | None = None,
+        pending_descendants: dict[str, set[str]] | None = None,
+        ancestor_edges: set[tuple[str, str]] | None = None,
+        aliases: dict[str, str] | None = None,
     ) -> None:
         """Initializes a module dependency graph scoped to a repository root."""
         self.repo_root = _resolve_root_path(repo_root)
-        self.adjacency: Dict[str, Set[str]] = (
+        self.adjacency: dict[str, set[str]] = (
             {k: v.copy() for k, v in adjacency.items()} if adjacency else {}
         )
-        self.mod_to_file: Dict[str, Path] = mod_to_file.copy() if mod_to_file else {}
-        self.file_to_mod: Dict[str, str] = file_to_mod.copy() if file_to_mod else {}
-        self.aliases: Dict[str, str] = aliases.copy() if aliases else {}
-        self._sorted_adjacency: Dict[str, List[str]] = {}
-        self._pending_descendants: Dict[str, Set[str]] = (
+        self.mod_to_file: dict[str, Path] = mod_to_file.copy() if mod_to_file else {}
+        self.file_to_mod: dict[str, str] = file_to_mod.copy() if file_to_mod else {}
+        self.aliases: dict[str, str] = aliases.copy() if aliases else {}
+        self._sorted_adjacency: dict[str, list[str]] = {}
+        self._pending_descendants: dict[str, set[str]] = (
             {k: v.copy() for k, v in pending_descendants.items()}
             if pending_descendants
             else {}
         )
-        self._ancestor_edges: Set[Tuple[str, str]] = (
+        self._ancestor_edges: set[tuple[str, str]] = (
             ancestor_edges.copy() if ancestor_edges else set()
         )
 
@@ -803,7 +804,7 @@ class ModuleDependencyGraph:
             self._sorted_adjacency.pop(from_canon, None)
         self._ancestor_edges.discard((from_canon, to_canon))
 
-    def _get_sorted_neighbors(self, mod_name: str) -> List[str]:
+    def _get_sorted_neighbors(self, mod_name: str) -> list[str]:
         """Returns deterministic sorted neighbors of mod_name, using a cached list."""
         cached = self._sorted_adjacency.get(mod_name)
         if cached is None:
@@ -827,8 +828,8 @@ class ModuleDependencyGraph:
     def resolve_import_target(
         self,
         raw_import: str,
-        known_modules: Optional[Set[str]] = None,
-    ) -> Optional[str]:
+        known_modules: set[str] | None = None,
+    ) -> str | None:
         """Resolves a raw import string to the matching known internal module or package name."""
         if not raw_import:
             return None
@@ -847,7 +848,7 @@ class ModuleDependencyGraph:
         self,
         from_mod: str,
         raw_import: str,
-        known_modules: Optional[Set[str]] = None,
+        known_modules: set[str] | None = None,
     ) -> None:
         """Adds a dependency edge from from_mod to raw_import, matching package prefixes."""
         if not from_mod or not raw_import:
@@ -857,7 +858,7 @@ class ModuleDependencyGraph:
             self.add_dependency(from_mod, target)
             self._ancestor_edges.discard((from_mod, target))
 
-    def get_dependencies(self, mod_name: str) -> Set[str]:
+    def get_dependencies(self, mod_name: str) -> set[str]:
         """Returns direct dependency module names for a given module."""
         canon = self.canonicalize_module_name(mod_name)
         return self.adjacency.get(canon, set()).copy()
@@ -866,7 +867,7 @@ class ModuleDependencyGraph:
         self,
         from_mod: str,
         to_mod: str,
-        ignored_edges: Optional[Set[Tuple[str, str]]] = None,
+        ignored_edges: set[tuple[str, str]] | None = None,
     ) -> bool:
         """Determines reachability from from_mod to to_mod via BFS search in O(V + E) time."""
         from_canon = self.canonicalize_module_name(from_mod)
@@ -875,7 +876,7 @@ class ModuleDependencyGraph:
             return False
         if from_canon == to_canon:
             return True
-        visited: Set[str] = {from_canon}
+        visited: set[str] = {from_canon}
         queue: deque[str] = deque([from_canon])
 
         while queue:
@@ -895,8 +896,8 @@ class ModuleDependencyGraph:
         self,
         from_mod: str,
         to_mod: str,
-        ignored_edges: Optional[Set[Tuple[str, str]]] = None,
-    ) -> Optional[List[str]]:
+        ignored_edges: set[tuple[str, str]] | None = None,
+    ) -> list[str] | None:
         """Finds a directed path from from_mod to to_mod if one exists, returning module names."""
         from_canon = self.canonicalize_module_name(from_mod)
         to_canon = self.canonicalize_module_name(to_mod)
@@ -905,8 +906,8 @@ class ModuleDependencyGraph:
         if from_canon == to_canon:
             return [from_canon]
 
-        parent: Dict[str, str] = {}
-        visited: Set[str] = {from_canon}
+        parent: dict[str, str] = {}
+        visited: set[str] = {from_canon}
         queue: deque[str] = deque([from_canon])
         found = False
 
@@ -927,7 +928,7 @@ class ModuleDependencyGraph:
             return None
 
         # Reconstruct path
-        path: List[str] = [to_canon]
+        path: list[str] = [to_canon]
         curr_node = to_canon
         while curr_node in parent:
             curr_node = parent[curr_node]
@@ -939,7 +940,7 @@ class ModuleDependencyGraph:
 
     def check_cycle_if_added(
         self, from_mod: str, to_mod: str
-    ) -> Optional[List[str]]:
+    ) -> list[str] | None:
         """Checks whether introducing an edge from from_mod -> to_mod would close a cycle.
 
         Returns:
@@ -951,7 +952,7 @@ class ModuleDependencyGraph:
         if from_canon == to_canon:
             return [from_mod, to_mod]
 
-        ignored: Optional[Set[Tuple[str, str]]] = None
+        ignored: set[tuple[str, str]] | None = None
         if to_canon.startswith(f"{from_canon}."):
             # from_canon is an ancestor package of to_canon and is already executing.
             # Implicit ancestor initialization edges back to from_canon (or ancestors of from_canon)
@@ -991,9 +992,9 @@ class ModuleDependencyGraph:
         self,
         from_mod: str,
         import_stmts: Sequence[str],
-        file_path: Optional[Path] = None,
+        file_path: Path | None = None,
         is_package: bool = False,
-    ) -> Optional[List[str]]:
+    ) -> list[str] | None:
         """Checks whether introducing a set of imports to from_mod would create any cycle in the graph."""
         if not from_mod or not import_stmts:
             return None
@@ -1026,9 +1027,9 @@ class ModuleDependencyGraph:
     @classmethod
     def build_from_repository(
         cls,
-        repo_root: Union[Path, str],
-        file_paths: Optional[Sequence[Path]] = None,
-        import_root: Optional[Union[Path, str]] = None,
+        repo_root: Path | str,
+        file_paths: Sequence[Path] | None = None,
+        import_root: Path | str | None = None,
     ) -> ModuleDependencyGraph:
         """Builds a populated dependency graph across the repository's Python source files.
 
@@ -1049,8 +1050,8 @@ class ModuleDependencyGraph:
         )
         graph = cls(effective_root)
 
-        python_files: List[Path] = []
-        seen_files: Set[Path] = set()
+        python_files: list[Path] = []
+        seen_files: set[Path] = set()
 
         if file_paths is not None:
             for p in file_paths:
@@ -1076,7 +1077,7 @@ class ModuleDependencyGraph:
                         python_files.append(safe_file)
 
         # First pass: map all modules and register aliases
-        file_to_names: List[Tuple[Path, str, str]] = []
+        file_to_names: list[tuple[Path, str, str]] = []
         for p_file in python_files:
             if _is_within_root(p_file, effective_root):
                 mod_name = derive_module_import_path(p_file, effective_root)
@@ -1118,9 +1119,9 @@ class ModuleDependencyGraph:
 
 
 def build_module_graph(
-    repo_root: Union[Path, str],
-    file_paths: Optional[Sequence[Path]] = None,
-    import_root: Optional[Union[Path, str]] = None,
+    repo_root: Path | str,
+    file_paths: Sequence[Path] | None = None,
+    import_root: Path | str | None = None,
 ) -> ModuleDependencyGraph:
     """Convenience helper to construct a ModuleDependencyGraph for a repository.
 

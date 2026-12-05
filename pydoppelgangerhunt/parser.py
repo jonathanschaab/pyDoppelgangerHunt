@@ -7,14 +7,15 @@ import builtins
 import hashlib
 import json
 from collections import deque
+from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any
 
 from pydoppelgangerhunt.source_lines import split_source_lines
 
-BUILTIN_NAMES: Set[str] = set(dir(builtins))
+BUILTIN_NAMES: set[str] = set(dir(builtins))
 
-COMPOUND_BLOCK_TYPES: Tuple[type, ...] = tuple(
+COMPOUND_BLOCK_TYPES: tuple[type, ...] = tuple(
     cls
     for cls in (
         ast.If,
@@ -25,12 +26,12 @@ COMPOUND_BLOCK_TYPES: Tuple[type, ...] = tuple(
         getattr(ast, "TryStar", None),
         ast.With,
         ast.AsyncWith,
-        getattr(ast, "Match", None),
+        ast.Match,
     )
     if cls is not None
 )
 
-BRANCH_NODE_TYPES: Tuple[type, ...] = tuple(
+BRANCH_NODE_TYPES: tuple[type, ...] = tuple(
     cls
     for cls in (
         ast.If,
@@ -41,14 +42,14 @@ BRANCH_NODE_TYPES: Tuple[type, ...] = tuple(
         ast.Try,
         getattr(ast, "TryStar", None),
         ast.ExceptHandler,
-        getattr(ast, "match_case", None),
+        ast.match_case,
         ast.With,
         ast.AsyncWith,
     )
     if cls is not None
 )
 
-TRY_NODE_TYPES: Tuple[type, ...] = tuple(
+TRY_NODE_TYPES: tuple[type, ...] = tuple(
     cls for cls in (ast.Try, getattr(ast, "TryStar", None)) if cls is not None
 )
 
@@ -117,12 +118,10 @@ class _CommutativeCanonicalizer(ast.NodeTransformer):
                 node.left, node.comparators[0] = node.comparators[0], node.left
         return node
 
-    def visit_MatchOr(self, node: ast.AST) -> ast.AST:  # pragma: no cover (py310+)
+    def visit_MatchOr(self, node: ast.MatchOr) -> ast.MatchOr:
         """Canonicalizes pattern matching alternatives (case A | B) by sorting patterns."""
         self.generic_visit(node)
-        patterns = getattr(node, "patterns", None)
-        if isinstance(patterns, list):
-            setattr(node, "patterns", sorted(patterns, key=self._sort_key))
+        node.patterns = sorted(node.patterns, key=self._sort_key)
         return node
 
 
@@ -131,10 +130,10 @@ class _IdiomCanonicalizer(ast.NodeTransformer):
 
     def _build_comp_assign(
         self,
-        node: Union[ast.For, ast.AsyncFor],
-        call_or_assign: Union[ast.Call, ast.Assign],
+        node: ast.For | ast.AsyncFor,
+        call_or_assign: ast.Call | ast.Assign,
         ifs: Sequence[ast.expr],
-    ) -> Optional[ast.Assign]:
+    ) -> ast.Assign | None:
         """Constructs an accumulator ListComp, SetComp, or DictComp assignment node."""
         is_async = 1 if isinstance(node, ast.AsyncFor) else 0
         gens = [
@@ -152,7 +151,7 @@ class _IdiomCanonicalizer(ast.NodeTransformer):
                 and len(call.args) == 1
                 and call.func.attr in ("append", "add")
             ):
-                target_expr: Optional[ast.expr] = None
+                target_expr: ast.expr | None = None
                 if isinstance(call.func.value, ast.Name):
                     target_expr = ast.Name(id=call.func.value.id, ctx=ast.Store())
                 elif isinstance(call.func.value, ast.Attribute):
@@ -188,25 +187,25 @@ class _IdiomCanonicalizer(ast.NodeTransformer):
 
     def _build_listcomp_assign(
         self, node: ast.For, call: ast.Call, ifs: Sequence[ast.expr]
-    ) -> Optional[ast.Assign]:
+    ) -> ast.Assign | None:
         """Backward-compatible wrapper for listcomp assignment."""
         return self._build_comp_assign(node, call, ifs)
 
     @staticmethod
-    def _get_single_stmt(node: Union[ast.For, ast.AsyncFor]) -> Optional[ast.stmt]:
+    def _get_single_stmt(node: ast.For | ast.AsyncFor) -> ast.stmt | None:
         if len(node.body) == 1 and not node.orelse:
             return node.body[0]
         return None
 
     @staticmethod
-    def _get_single_if_child(stmt: ast.stmt) -> Optional[Tuple[ast.expr, ast.stmt]]:
+    def _get_single_if_child(stmt: ast.stmt) -> tuple[ast.expr, ast.stmt] | None:
         if isinstance(stmt, ast.If) and len(stmt.body) == 1 and not stmt.orelse:
             return stmt.test, stmt.body[0]
         return None
 
     def _transform_accumulator_loop(
-        self, node: Union[ast.For, ast.AsyncFor]
-    ) -> Optional[ast.Assign]:
+        self, node: ast.For | ast.AsyncFor
+    ) -> ast.Assign | None:
         """Transforms a single-statement accumulator for-loop into an equivalent comprehension assignment."""
         stmt = self._get_single_stmt(node)
         if stmt is None:
@@ -250,7 +249,7 @@ class _IdiomCanonicalizer(ast.NodeTransformer):
             )
         )
 
-    def _transform_reduction_loop(self, node: ast.For) -> Optional[ast.Return]:
+    def _transform_reduction_loop(self, node: ast.For) -> ast.Return | None:
         """Transforms search loops into equivalent functional any() or all() generator calls."""
         stmt = self._get_single_stmt(node)
         if stmt is None:
@@ -292,9 +291,9 @@ def _walk_ast_nodes(
     strip_annotations: bool = False,
     filter_boilerplate: bool = False,
     abstract_expressions: bool = False,
-) -> List[ast.AST]:
+) -> list[ast.AST]:
     """Traverses AST nodes in BFS order, optionally omitting annotations, boilerplate, or abstracting expressions."""
-    nodes: List[ast.AST] = []
+    nodes: list[ast.AST] = []
     todo: deque[ast.AST] = deque([root])
     while todo:
         node = todo.popleft()
@@ -311,7 +310,7 @@ def _walk_ast_nodes(
             if (
                 abstract_expressions
                 and name == "guard"
-                and type(node).__name__ == "match_case"  # pragma: no cover (py310+)
+                and isinstance(node, ast.match_case)
             ):
                 if isinstance(value, (ast.Compare, ast.BoolOp, ast.UnaryOp)):
                     nodes.append(ast.Name(id="__ABSTRACT_COND__", ctx=ast.Load()))
@@ -331,8 +330,8 @@ def _walk_ast_nodes(
 
 def _resolve_consistent_token(
     name: str,
-    arg_map: Dict[str, int],
-    lvar_map: Optional[Dict[str, int]] = None,
+    arg_map: dict[str, int],
+    lvar_map: dict[str, int] | None = None,
 ) -> str:
     """Resolves identifier token preserving builtins, parameter bindings, and local assignments."""
     if name in BUILTIN_NAMES:
@@ -349,8 +348,8 @@ def _resolve_named_token(
     kind: str,
     consistent_renaming: bool,
     blind_indexing: bool,
-    primary_map: Dict[str, int],
-    secondary_map: Optional[Dict[str, int]] = None,
+    primary_map: dict[str, int],
+    secondary_map: dict[str, int] | None = None,
 ) -> str:
     """Formats an AST identifier token according to renaming and indexing configurations."""
     if consistent_renaming:
@@ -361,7 +360,7 @@ def _resolve_named_token(
     return kind
 
 
-def _get_docstring_node(root_node: ast.AST) -> Optional[ast.AST]:
+def _get_docstring_node(root_node: ast.AST) -> ast.AST | None:
     """Retrieves the docstring expression node from a statement container."""
     if hasattr(root_node, "body") and root_node.body:
         first_stmt = root_node.body[0]
@@ -379,17 +378,17 @@ def get_ast_tokens(
     consistent_renaming: bool = False,
     abstract_expressions: bool = False,
     strip_docstrings: bool = True,
-) -> List[str]:
+) -> list[str]:
     """Normalizes an AST node or list of statements into a structural token sequence."""
     nodes = node_or_nodes if isinstance(node_or_nodes, (list, tuple)) else [node_or_nodes]
-    tokens: List[str] = []
-    var_map: Dict[str, int] = {}
-    attr_map: Dict[str, int] = {}
-    arg_map: Dict[str, int] = {}
-    lvar_map: Dict[str, int] = {}
+    tokens: list[str] = []
+    var_map: dict[str, int] = {}
+    attr_map: dict[str, int] = {}
+    arg_map: dict[str, int] = {}
+    lvar_map: dict[str, int] = {}
 
     for root_node in nodes:
-        doc_nodes: Set[int] = set()
+        doc_nodes: set[int] = set()
         if strip_docstrings or blind_literals:
             sub_roots = [root_node] if isinstance(root_node, ast.AST) else [x for x in root_node if isinstance(x, ast.AST)]
             for r in sub_roots:
@@ -465,6 +464,8 @@ def get_ast_tokens(
                 )
             elif strip_annotations and isinstance(child, ast.AnnAssign):
                 tokens.append("Assign")
+            elif isinstance(child, (ast.Import, ast.ImportFrom)) and getattr(child, "is_lazy", False):
+                tokens.append(f"Lazy{node_type}")
             else:
                 tokens.append(node_type)
 
@@ -481,7 +482,7 @@ def get_ast_shingles(
     consistent_renaming: bool = False,
     abstract_expressions: bool = False,
     strip_docstrings: bool = True,
-) -> Tuple[Set[Tuple[str, ...]], int]:
+) -> tuple[set[tuple[str, ...]], int]:
     """Normalizes an AST node or list of statements into structural tokens and produces overlapping k-shingles."""
     tokens = get_ast_tokens(
         node_or_nodes,
@@ -496,7 +497,7 @@ def get_ast_shingles(
     if len(tokens) < k:
         return {tuple(tokens)} if tokens else set(), len(tokens)
 
-    shingles: Set[Tuple[str, ...]] = set()
+    shingles: set[tuple[str, ...]] = set()
     for i in range(len(tokens) - k + 1):
         shingles.add(tuple(tokens[i:i + k]))
 
@@ -512,7 +513,7 @@ def get_ast_characteristic_vector(
     consistent_renaming: bool = False,
     abstract_expressions: bool = False,
     strip_docstrings: bool = True,
-) -> Dict[str, int]:
+) -> dict[str, int]:
     """Computes a Deckard-style multiset frequency vector of AST tokens for permutation-invariant comparison."""
     tokens = get_ast_tokens(
         node_or_nodes,
@@ -524,7 +525,7 @@ def get_ast_characteristic_vector(
         abstract_expressions=abstract_expressions,
         strip_docstrings=strip_docstrings,
     )
-    counts: Dict[str, int] = {}
+    counts: dict[str, int] = {}
     for tok in tokens:
         counts[tok] = counts.get(tok, 0) + 1
     return counts
@@ -534,7 +535,7 @@ class _CallSequenceExtractor(ast.NodeVisitor):
     """Extracts the ordered sequence of call target names from an AST node."""
 
     def __init__(self) -> None:
-        self.calls: List[str] = []
+        self.calls: list[str] = []
 
     def visit_Call(self, node: ast.Call) -> None:
         """Visits function/method call nodes and extracts their function name or attribute."""
@@ -545,7 +546,7 @@ class _CallSequenceExtractor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def extract_call_sequence(node_or_nodes: Any) -> List[str]:
+def extract_call_sequence(node_or_nodes: Any) -> list[str]:
     """Extracts ordered list of function and method calls from AST node(s)."""
     extractor = _CallSequenceExtractor()
     targets = node_or_nodes if isinstance(node_or_nodes, list) else [node_or_nodes]
@@ -581,9 +582,9 @@ def _compute_expression_complexity(node: ast.AST) -> int:
 
 def _harvest_complex_expressions(
     root: ast.AST, min_complexity: int = 4
-) -> List[Tuple[ast.AST, int, int]]:
+) -> list[tuple[ast.AST, int, int]]:
     """Harvests outermost expression subtrees with operator complexity >= min_complexity."""
-    results: List[Tuple[ast.AST, int, int]] = []
+    results: list[tuple[ast.AST, int, int]] = []
     expr_classes = (
         ast.BinOp,
         ast.BoolOp,
@@ -619,26 +620,26 @@ class _ScopeHierarchyVisitor(ast.NodeVisitor):
 
     def __init__(
         self,
-        closure_parents: Optional[Dict[int, str]] = None,
-        enclosing_classes: Optional[Dict[int, str]] = None,
-        enclosing_class_starts: Optional[Dict[int, int]] = None,
-        func_owners: Optional[Dict[int, str]] = None,
+        closure_parents: dict[int, str] | None = None,
+        enclosing_classes: dict[int, str] | None = None,
+        enclosing_class_starts: dict[int, int] | None = None,
+        func_owners: dict[int, str] | None = None,
         harvest_closures: bool = True,
-        func_is_async: Optional[Dict[int, bool]] = None,
+        func_is_async: dict[int, bool] | None = None,
     ) -> None:
-        self.closure_parents: Dict[int, str] = closure_parents if closure_parents is not None else {}
-        self.enclosing_classes: Dict[int, str] = enclosing_classes if enclosing_classes is not None else {}
-        self.enclosing_class_starts: Dict[int, int] = (
+        self.closure_parents: dict[int, str] = closure_parents if closure_parents is not None else {}
+        self.enclosing_classes: dict[int, str] = enclosing_classes if enclosing_classes is not None else {}
+        self.enclosing_class_starts: dict[int, int] = (
             enclosing_class_starts if enclosing_class_starts is not None else {}
         )
-        self.func_owners: Dict[int, str] = func_owners if func_owners is not None else {}
-        self.func_is_async: Dict[int, bool] = (
+        self.func_owners: dict[int, str] = func_owners if func_owners is not None else {}
+        self.func_is_async: dict[int, bool] = (
             func_is_async if func_is_async is not None else {}
         )
         self.harvest_closures: bool = harvest_closures
-        self.func_stack: List[str] = []
-        self.async_stack: List[bool] = []
-        self.class_stack: List[Tuple[str, int]] = []
+        self.func_stack: list[str] = []
+        self.async_stack: list[bool] = []
+        self.class_stack: list[tuple[str, int]] = []
 
     def generic_visit(self, node: ast.AST) -> None:
         if self.async_stack:
@@ -681,14 +682,14 @@ class _ScopeHierarchyVisitor(ast.NodeVisitor):
         self.func_stack = saved_func_stack
         self.class_stack.pop()
 
-    def _scope_function(self, fn: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> None:
+    def _scope_function(self, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         if self.async_stack:
             self.func_is_async[id(fn)] = self.async_stack[-1]
         for dec in fn.decorator_list:
             self.visit(dec)
         self._visit_arg_defaults(fn.args)
         all_args = (
-            list(getattr(fn.args, "posonlyargs", []))
+            list(fn.args.posonlyargs)
             + list(fn.args.args)
             + list(fn.args.kwonlyargs)
         )
@@ -759,7 +760,7 @@ class _DataTableVisitor(ast.NodeVisitor):
     """Harvests top-level module data tables (dict, list, set, tuple assignments)."""
 
     def __init__(self) -> None:
-        self.tables: List[Tuple[str, ast.AST, int, int]] = []
+        self.tables: list[tuple[str, ast.AST, int, int]] = []
 
     def visit_Assign(self, node: ast.Assign) -> None:
         if isinstance(node.value, (ast.Dict, ast.List, ast.Set, ast.Tuple)):
@@ -770,7 +771,7 @@ class _DataTableVisitor(ast.NodeVisitor):
                 self.tables.append((name, node.value, start, end))
 
 
-def check_inline_suppression(file_lines: List[str], start: int, end: int) -> bool:
+def check_inline_suppression(file_lines: list[str], start: int, end: int) -> bool:
     """Checks whether the AST unit's source range contains an inline suppression pragma."""
     check_start = max(1, start - 1)
     check_end = min(len(file_lines), end)
@@ -820,7 +821,7 @@ def compute_cyclomatic_complexity(target: Any) -> int:
 
 
 def _record_unit(
-    units: List[Dict[str, Any]],
+    units: list[dict[str, Any]],
     name: str,
     rel_file: str,
     start: int,
@@ -829,7 +830,7 @@ def _record_unit(
     min_lines: int,
     min_tokens: int,
     kind: str,
-    file_lines: Optional[List[str]] = None,
+    file_lines: list[str] | None = None,
     blind_indexing: bool = False,
     strip_annotations: bool = True,
     blind_literals: bool = False,
@@ -837,11 +838,11 @@ def _record_unit(
     consistent_renaming: bool = False,
     abstract_expressions: bool = False,
     strip_docstrings: bool = True,
-    start_col: Optional[int] = None,
-    end_col: Optional[int] = None,
-    enclosing_class: Optional[str] = None,
-    enclosing_class_start: Optional[int] = None,
-    receiver_kind: Optional[str] = None,
+    start_col: int | None = None,
+    end_col: int | None = None,
+    enclosing_class: str | None = None,
+    enclosing_class_start: int | None = None,
+    receiver_kind: str | None = None,
     is_static: bool = False,
     is_async: bool = False,
 ) -> None:
@@ -954,15 +955,15 @@ def _record_unit(
 
 
 def _record_clause_branch(
-    units: List[Dict[str, Any]],
+    units: list[dict[str, Any]],
     func_name: str,
     clause_label: str,
     rel_file: str,
-    body: List[ast.stmt],
+    body: list[ast.stmt],
     default_line: int,
     min_lines: int,
     min_tokens: int,
-    file_lines: Optional[List[str]] = None,
+    file_lines: list[str] | None = None,
     blind_indexing: bool = False,
     strip_annotations: bool = True,
     blind_literals: bool = False,
@@ -970,9 +971,9 @@ def _record_clause_branch(
     consistent_renaming: bool = False,
     abstract_expressions: bool = False,
     strip_docstrings: bool = True,
-    enclosing_class: Optional[str] = None,
-    enclosing_class_start: Optional[int] = None,
-    receiver_kind: Optional[str] = None,
+    enclosing_class: str | None = None,
+    enclosing_class_start: int | None = None,
+    receiver_kind: str | None = None,
     is_static: bool = False,
     is_async: bool = False,
 ) -> None:
@@ -1009,16 +1010,16 @@ def _record_clause_branch(
 
 def iter_nested_scope_header_nodes(
     node: ast.AST, *, include_annotations: bool = True
-) -> List[ast.AST]:
+) -> list[ast.AST]:
     """Returns outer-evaluated header expressions (decorators, defaults, annotations, bases, keywords) for a nested scope node."""
-    header_nodes: List[ast.AST] = list(getattr(node, "decorator_list", ()))
+    header_nodes: list[ast.AST] = list(getattr(node, "decorator_list", ()))
     node_args = getattr(node, "args", None)
     if isinstance(node_args, ast.arguments):
         header_nodes.extend(node_args.defaults)
         header_nodes.extend(d for d in node_args.kw_defaults if d is not None)
         if include_annotations:
             for arg in (
-                list(getattr(node_args, "posonlyargs", ()))
+                list(node_args.posonlyargs)
                 + list(node_args.args)
                 + ([node_args.vararg] if node_args.vararg is not None else [])
                 + list(node_args.kwonlyargs)
@@ -1036,7 +1037,7 @@ def iter_nested_scope_header_nodes(
 
 
 def _node_is_effectively_async(
-    node: Union[ast.AST, Sequence[ast.AST]], enclosing_is_async: bool
+    node: ast.AST | Sequence[ast.AST], enclosing_is_async: bool
 ) -> bool:
     """Checks whether an AST node or stmt sequence has async syntax or acts as an async generator."""
     nodes = list(node) if isinstance(node, (list, tuple)) else [node]
@@ -1062,14 +1063,14 @@ def _node_is_effectively_async(
 
 
 def _record_node_unit(
-    units: List[Dict[str, Any]],
+    units: list[dict[str, Any]],
     name: str,
     rel_file: str,
     node: ast.AST,
     min_lines: int,
     min_tokens: int,
     kind: str,
-    file_lines: Optional[List[str]] = None,
+    file_lines: list[str] | None = None,
     blind_indexing: bool = False,
     strip_annotations: bool = True,
     blind_literals: bool = False,
@@ -1077,9 +1078,9 @@ def _record_node_unit(
     consistent_renaming: bool = False,
     abstract_expressions: bool = False,
     strip_docstrings: bool = True,
-    enclosing_class: Optional[str] = None,
-    enclosing_class_start: Optional[int] = None,
-    receiver_kind: Optional[str] = None,
+    enclosing_class: str | None = None,
+    enclosing_class_start: int | None = None,
+    receiver_kind: str | None = None,
     is_static: bool = False,
     is_async: bool = False,
 ) -> None:
@@ -1126,9 +1127,9 @@ def harvest_notebook_units(
     idioms: bool = False,
     abstract_expressions: bool = False,
     strip_docstrings: bool = True,
-) -> List[Dict[str, Any]]:
+) -> list[dict[str, Any]]:
     """Extracts code cells from Jupyter Notebook (.ipynb) files and harvests AST units."""
-    units: List[Dict[str, Any]] = []
+    units: list[dict[str, Any]] = []
     p = Path(file_path)
     try:
         data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
@@ -1249,7 +1250,7 @@ def harvest_file_units(
     idioms: bool = False,
     abstract_expressions: bool = False,
     strip_docstrings: bool = True,
-) -> List[Dict[str, Any]]:
+) -> list[dict[str, Any]]:
     """Harvests AST code units from a single Python source file. Picklable for multi-core worker pools."""
     if file_path.lower().endswith(".ipynb"):
         return harvest_notebook_units(
@@ -1268,7 +1269,7 @@ def harvest_file_units(
             strip_docstrings=strip_docstrings,
         )
 
-    units: List[Dict[str, Any]] = []
+    units: list[dict[str, Any]] = []
     p = Path(file_path)
     try:
         source = p.read_text(encoding="utf-8")
@@ -1291,11 +1292,11 @@ def harvest_file_units(
     except ValueError:
         rel_file = str(p).replace("\\", "/")
 
-    closure_parents: Dict[int, str] = {}
-    enclosing_classes: Dict[int, str] = {}
-    enclosing_class_starts: Dict[int, int] = {}
-    func_owners: Dict[int, str] = {}
-    func_is_async: Dict[int, bool] = {}
+    closure_parents: dict[int, str] = {}
+    enclosing_classes: dict[int, str] = {}
+    enclosing_class_starts: dict[int, int] = {}
+    func_owners: dict[int, str] = {}
+    func_is_async: dict[int, bool] = {}
     try:
         _ScopeHierarchyVisitor(
             closure_parents,
@@ -1325,7 +1326,7 @@ def harvest_file_units(
             is_nested = id(node) in closure_parents
             is_closure = harvest_closures and is_nested
             if is_nested:
-                fn_receiver_kind: Optional[str] = None
+                fn_receiver_kind: str | None = None
                 fn_is_static = False
                 fn_is_class_method = False
             elif fn_is_static:
@@ -1436,12 +1437,12 @@ def harvest_file_units(
             if clause_level and hasattr(node, "body"):
                 def _record_branch(
                     label: str,
-                    body: List[ast.stmt],
+                    body: list[ast.stmt],
                     default_line: int,
                     u_name: str = unit_name,
-                    e_class: Optional[str] = enc_class,
-                    e_start: Optional[int] = enc_class_start,
-                    r_kind: Optional[str] = fn_receiver_kind,
+                    e_class: str | None = enc_class,
+                    e_start: int | None = enc_class_start,
+                    r_kind: str | None = fn_receiver_kind,
                     static_fn: bool = fn_is_static,
                     async_fn: bool = fn_is_async,
                 ) -> None:
@@ -1490,10 +1491,10 @@ def harvest_file_units(
                         try_finally = getattr(stmt, "finalbody", None)
                         if try_finally:
                             _record_branch("try_finally", try_finally, t_line)
-                    elif type(stmt).__name__ == "Match":  # pragma: no cover (py310+)
+                    elif isinstance(stmt, ast.Match):
                         m_line = getattr(stmt, "lineno", 0)
-                        for c_idx, case in enumerate(getattr(stmt, "cases", [])):
-                            _record_branch(f"case_{c_idx + 1}", getattr(case, "body", []), m_line)
+                        for c_idx, case in enumerate(stmt.cases):
+                            _record_branch(f"case_{c_idx + 1}", case.body, m_line)
 
         elif class_level and isinstance(node, ast.ClassDef):
             _record_node_unit(

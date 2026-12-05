@@ -10,7 +10,7 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -1456,7 +1456,6 @@ def test_partially_overlapping_inputs_subprocess_execution(tmp_path: Path) -> No
     assert res.returncode == 0, f"Execution failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
     assert "PARTIAL_INPUTS_SUCCESS" in res.stdout
 
-@pytest.mark.skipif(sys.version_info < (3, 10), reason="Pattern matching requires Python 3.10+")
 def test_match_refactoring_subprocess_execution(tmp_path: Path) -> None:
     """End-to-end integration test verifying that refactored pattern matching methods execute cleanly via subprocess."""
     code1 = (
@@ -4553,9 +4552,8 @@ def my_helper(param1: ExternalType, default_arg=ExternalDefault) -> ReturnType:
         assert "_shared_fn" in p_def
 
 
-@pytest.mark.skipif(sys.version_info < (3, 10), reason="Pattern matching requires Python 3.10+")
 def test_extract_helper_symbols_pattern_matching() -> None:
-    """Verifies that match-case pattern bindings are recognized as local bindings on Python 3.10+."""
+    """Verifies that match-case pattern bindings are recognized as local bindings."""
     from pydoppelgangerhunt.fixer.patch import _extract_helper_symbols  # pylint: disable=import-outside-toplevel
 
     code = """
@@ -5315,15 +5313,14 @@ def test_extract_defined_symbols_comprehensive_constructs() -> None:
     names = patch_mod._extract_module_defined_names(while_code)
     assert "x" in names
 
-    if sys.version_info >= (3, 10):
-        match_code = (
-            "match payload:\n"
-            "    case {'key': val, **rest_kwargs}:\n"
-            "        pass\n"
-        )
-        match_names = patch_mod._extract_module_defined_names(match_code)
-        assert "val" in match_names
-        assert "rest_kwargs" in match_names
+    match_code = (
+        "match payload:\n"
+        "    case {'key': val, **rest_kwargs}:\n"
+        "        pass\n"
+    )
+    match_names = patch_mod._extract_module_defined_names(match_code)
+    assert "val" in match_names
+    assert "rest_kwargs" in match_names
 
     if sys.version_info >= (3, 12):
         alias_code = "type CustomInt = int\n"
@@ -6436,7 +6433,7 @@ def test_is_valid_unit_coordinates_scenarios() -> None:
     import pydoppelgangerhunt.fixer as pdgh_fixer
 
     # Test correctness and behavioural equivalence across aliases
-    test_cases: List[Tuple[Any, bool]] = [
+    test_cases: list[tuple[Any, bool]] = [
         (None, False),
         ("string_unit", False),
         (["list_unit"], False),
@@ -6463,7 +6460,7 @@ def test_is_valid_unit_coordinates_scenarios() -> None:
         assert pdgh_fixer.is_valid_unit_coordinates(tc) is expected
         assert pdgh.is_valid_unit_coordinates(tc) is expected
 
-    coord_cases: List[Tuple[Dict[str, Any], str, int, int]] = [
+    coord_cases: list[tuple[dict[str, Any], str, int, int]] = [
         ({"start": 10}, "start", 1, 10),
         ({"start": "15"}, "start", 1, 15),
         ({"start": "10:0"}, "start", 1, 10),
@@ -6481,7 +6478,7 @@ def test_is_valid_unit_coordinates_scenarios() -> None:
         assert pdgh_fixer.parse_unit_coord(u_data, key, default=def_val) == expected_val
         assert pdgh.parse_unit_coord(u_data, key, default=def_val) == expected_val
 
-    line_cases: List[Tuple[List[str], Tuple[List[int], List[int]]]] = [
+    line_cases: list[tuple[list[str], tuple[list[int], list[int]]]] = [
         (["hello\n", "world 🚀\n"], ([0, 6, 14], [0, 6, 17])),
         ([], ([0], [0])),
         (["line1\n", "line2\n"], ([0, 6, 12], [0, 6, 12])),
@@ -7171,7 +7168,7 @@ def test_generate_refactoring_patch_unexpected_exception_keyerror_rollback(
 
     real_scope_analyzer = analyze_unit_variable_scope
 
-    def _exploding_scope_analyzer(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+    def _exploding_scope_analyzer(*args: Any, **kwargs: Any) -> dict[str, Any]:
         for arg in args:
             if isinstance(arg, dict) and "alpha" in arg.get("name", ""):
                 raise KeyError("simulated_corrupt_symbol_key")
@@ -8898,9 +8895,9 @@ def test_generate_refactoring_patch_closure_strictness_knob(tmp_path: Path) -> N
     ],
 )
 def test_resolve_closure_strictness_mode_aliases(
-    mode_arg: Optional[str],
-    skip_flag: Optional[bool],
-    expected: Tuple[str, bool],
+    mode_arg: str | None,
+    skip_flag: bool | None,
+    expected: tuple[str, bool],
 ) -> None:
     """Verifies resolve_closure_strictness_mode maps all aliases and honors precedence."""
     assert resolve_closure_strictness_mode(
@@ -9413,7 +9410,7 @@ def test_record_skip_comment_same_file_plan_no_duplicate(tmp_path: Path) -> None
 
     f = tmp_path / "same.py"
     plan = _FilePatchPlan(f, str(f.relative_to(tmp_path)), "x = 1\n")
-    skip_reasons: Dict[str, int] = {}
+    skip_reasons: dict[str, int] = {}
     _record_skip_comment(plan, plan, skip_reasons, "test_skip", "# skip notice\n")
     assert plan.comments == ["# skip notice\n"]
     assert skip_reasons["test_skip"] == 1

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from collections.abc import Sequence
+from typing import Any
 
 from pydoppelgangerhunt.config import canonical_path_key
 from pydoppelgangerhunt.source_lines import resolve_unit_line_bounds
@@ -12,8 +13,8 @@ class UnionFind:
     """Disjoint-Set Union (DSU) data structure with path compression and union by rank."""
 
     def __init__(self) -> None:
-        self.parent: Dict[str, str] = {}
-        self.rank: Dict[str, int] = {}
+        self.parent: dict[str, str] = {}
+        self.rank: dict[str, int] = {}
 
     def find(self, item: str) -> str:
         """Finds representative set identifier for an item with path compression."""
@@ -42,11 +43,11 @@ class UnionFind:
         return root1
 
 
-def _normalize_unit_file(unit: Dict[str, Any]) -> str:
+def _normalize_unit_file(unit: dict[str, Any]) -> str:
     return canonical_path_key(str(unit.get("file") or ""), strip_anchor=True)
 
 
-def unit_key(unit: Dict[str, Any]) -> str:
+def unit_key(unit: dict[str, Any]) -> str:
     """Generates unique deterministic string key for an AST unit."""
     norm_file = canonical_path_key(str(unit.get("file") or ""), strip_anchor=False)
     s, e = resolve_unit_line_bounds(unit)
@@ -56,9 +57,9 @@ def unit_key(unit: Dict[str, Any]) -> str:
 
 def compute_medoid(
     member_keys: Sequence[str],
-    sim_matrix: Dict[Tuple[str, str], float],
-    cache: Optional[Dict[Tuple[str, ...], Tuple[str, float]]] = None,
-) -> Tuple[str, float]:
+    sim_matrix: dict[tuple[str, str], float],
+    cache: dict[tuple[str, ...], tuple[str, float]] | None = None,
+) -> tuple[str, float]:
     """Finds the representative medoid unit maximizing total similarity to other members.
 
     Args:
@@ -77,7 +78,7 @@ def compute_medoid(
     if len(member_keys) == 1:
         return member_keys[0], 1.0
 
-    cache_key: Optional[Tuple[str, ...]] = None
+    cache_key: tuple[str, ...] | None = None
     if cache is not None:
         cache_key = tuple(sorted(member_keys))
         if cache_key in cache:
@@ -105,10 +106,10 @@ def compute_medoid(
 
 
 def _extract_unique_clusters(
-    cluster_map: Dict[str, Set[str]], all_keys: Sequence[str]
-) -> List[List[str]]:
+    cluster_map: dict[str, set[str]], all_keys: Sequence[str]
+) -> list[list[str]]:
     """Extracts deterministically sorted unique clusters from a node-to-cluster mapping."""
-    unique_clusters_dict: Dict[Tuple[str, ...], List[str]] = {}
+    unique_clusters_dict: dict[tuple[str, ...], list[str]] = {}
     for k in all_keys:
         c = cluster_map[k]
         rep = tuple(sorted(c))
@@ -118,11 +119,11 @@ def _extract_unique_clusters(
 
 
 def cluster_clone_families(
-    clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
+    clones: list[tuple[float, dict[str, Any], dict[str, Any]]],
     linkage: str = "single",
-    min_similarity_floor: Optional[float] = None,
+    min_similarity_floor: float | None = None,
     linkage_tolerance: float = 0.0,
-) -> List[Dict[str, Any]]:
+) -> list[dict[str, Any]]:
     """Groups pairwise clone detections into Clone Families with configurable linkage.
 
     Supported linkage strategies:
@@ -145,9 +146,9 @@ def cluster_clone_families(
     if not clones:
         return []
 
-    unit_map: Dict[str, Dict[str, Any]] = {}
-    sim_matrix: Dict[Tuple[str, str], float] = {}
-    deduped_pairs: Dict[Tuple[str, str], float] = {}
+    unit_map: dict[str, dict[str, Any]] = {}
+    sim_matrix: dict[tuple[str, str], float] = {}
+    deduped_pairs: dict[tuple[str, str], float] = {}
 
     for sim, u1, u2 in clones:
         k1 = unit_key(u1)
@@ -166,7 +167,7 @@ def cluster_clone_families(
     # 1. Higher similarity first (-round(sim, 9))
     # 2. Ascending tie-breaking by source key (k1)
     # 3. Ascending tie-breaking by target key (k2)
-    sorted_pairs: List[Tuple[float, str, str]] = [
+    sorted_pairs: list[tuple[float, str, str]] = [
         (sim, edge[0], edge[1])
         for edge, sim in sorted(
             deduped_pairs.items(),
@@ -184,15 +185,15 @@ def cluster_clone_families(
     if linkage == "quasi_complete" and effective_tolerance == 0.0:
         effective_tolerance = 0.05
 
-    raw_clusters: List[List[str]] = []
-    medoid_cache: Dict[Tuple[str, ...], Tuple[str, float]] = {}
+    raw_clusters: list[list[str]] = []
+    medoid_cache: dict[tuple[str, ...], tuple[str, float]] = {}
 
     if linkage == "single":
         uf = UnionFind()
         for _, k1, k2 in sorted_pairs:
             uf.union(k1, k2)
 
-        groups: Dict[str, List[str]] = {}
+        groups: dict[str, list[str]] = {}
         for k in all_keys:
             root = uf.find(k)
             groups.setdefault(root, []).append(k)
@@ -200,7 +201,7 @@ def cluster_clone_families(
         raw_clusters = sorted(unique_groups, key=lambda g: (g[0], len(g)))
 
     elif linkage in ("complete", "quasi_complete"):
-        cluster_map: Dict[str, Set[str]] = {k: {k} for k in all_keys}
+        cluster_map: dict[str, set[str]] = {k: {k} for k in all_keys}
         min_allowed_edge = max(0.0, floor - effective_tolerance)
 
         for _, k1, k2 in sorted_pairs:
@@ -285,7 +286,7 @@ def cluster_clone_families(
 
     clusters = [m for m in raw_clusters if len(m) >= 2]
 
-    families: List[Dict[str, Any]] = []
+    families: list[dict[str, Any]] = []
     for idx, member_keys in enumerate(clusters):
         members = [unit_map[k] for k in member_keys]
         members.sort(

@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -244,9 +244,9 @@ def test_defensive_unit_file_handling_in_diff_and_reporters(tmp_path: Path) -> N
     from pydoppelgangerhunt.git_diff import check_temporal_divergence, compute_unit_diff_overlap
     from pydoppelgangerhunt.reporters import format_github_annotations
 
-    u_none: Dict[str, Any] = {"file": None, "start": 1, "end": 2, "name": "dummy"}
-    u_empty: Dict[str, Any] = {"file": "", "start": 1, "end": 2, "name": "dummy"}
-    u_missing: Dict[str, Any] = {"start": 1, "end": 2}
+    u_none: dict[str, Any] = {"file": None, "start": 1, "end": 2, "name": "dummy"}
+    u_empty: dict[str, Any] = {"file": "", "start": 1, "end": 2, "name": "dummy"}
+    u_missing: dict[str, Any] = {"start": 1, "end": 2}
 
     # Should not raise AttributeError or KeyError
     assert compute_unit_diff_overlap(u_none, {}) == (0, 0.0)
@@ -626,7 +626,7 @@ def test_batch_65_git_sha256_diff_prefixes_and_quoted_toml_arrays(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verifies SHA-256 git blame parsing, git diff prefix determinism, and quote-aware TOML arrays."""
-    from typing import Optional, Sequence  # pylint: disable=import-outside-toplevel
+    from collections.abc import Sequence  # pylint: disable=import-outside-toplevel
     from pydoppelgangerhunt.config import _parse_toml_array_value  # pylint: disable=import-outside-toplevel
     from pydoppelgangerhunt.coverage import compute_unit_coverage  # pylint: disable=import-outside-toplevel
     from pydoppelgangerhunt.git_diff import (  # pylint: disable=import-outside-toplevel
@@ -658,7 +658,7 @@ def test_batch_65_git_sha256_diff_prefixes_and_quoted_toml_arrays(
         f"\tprint('hello')\n"
     )
 
-    def mock_run_blame(args: Sequence[str], cwd: Optional[str] = None) -> Optional[str]:
+    def mock_run_blame(args: Sequence[str], cwd: str | None = None) -> str | None:
         assert "blame" in args
         return mock_blame
 
@@ -670,9 +670,9 @@ def test_batch_65_git_sha256_diff_prefixes_and_quoted_toml_arrays(
     assert blame["summary"] == "Feature implementation"
 
     # 3. Deterministic diff prefixes passed to git diff
-    captured_args: List[Sequence[str]] = []
+    captured_args: list[Sequence[str]] = []
 
-    def mock_run_diff(args: Sequence[str], cwd: Optional[str] = None) -> Optional[str]:
+    def mock_run_diff(args: Sequence[str], cwd: str | None = None) -> str | None:
         captured_args.append(args)
         return "--- a/test.py\n+++ b/test.py\n@@ -1,0 +1,5 @@\n"
 
@@ -692,12 +692,12 @@ def test_batch_65_git_sha256_diff_prefixes_and_quoted_toml_arrays(
 
 def test_get_git_modified_files(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test extracting normalized modified files list from git diff --name-only."""
-    from typing import Sequence  # pylint: disable=import-outside-toplevel
+    from collections.abc import Sequence  # pylint: disable=import-outside-toplevel
     from pydoppelgangerhunt.git_diff import get_git_modified_files  # pylint: disable=import-outside-toplevel
 
-    captured_args: List[Sequence[str]] = []
+    captured_args: list[Sequence[str]] = []
 
-    def mock_run_diff(args: Sequence[str], cwd: Optional[str] = None) -> Optional[str]:
+    def mock_run_diff(args: Sequence[str], cwd: str | None = None) -> str | None:
         captured_args.append(args)
         return "pkg/mod1.py\npkg/sub/mod2.py\n\npkg/mod1.py\n"
 
@@ -733,7 +733,7 @@ def test_get_git_modified_files(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_parse_git_diff_hunks_cstyle_and_blame_dash_dash(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test parse_git_diff_hunks decodes C-style octal paths and blame porcelain uses '--'."""
-    from typing import Sequence  # pylint: disable=import-outside-toplevel
+    from collections.abc import Sequence  # pylint: disable=import-outside-toplevel
     from pydoppelgangerhunt.git_diff import get_git_blame_info  # pylint: disable=import-outside-toplevel
 
     diff_sample = (
@@ -747,9 +747,9 @@ def test_parse_git_diff_hunks_cstyle_and_blame_dash_dash(monkeypatch: pytest.Mon
     assert "pkg/café.py" in hunks
     assert (10, 14) in hunks["pkg/café.py"]
 
-    blame_args: List[Sequence[str]] = []
+    blame_args: list[Sequence[str]] = []
 
-    def mock_run_blame(args: Sequence[str], cwd: Optional[str] = None) -> Optional[str]:
+    def mock_run_blame(args: Sequence[str], cwd: str | None = None) -> str | None:
         blame_args.append(args)
         return (
             "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2 1 1 1\n"
@@ -765,15 +765,15 @@ def test_parse_git_diff_hunks_cstyle_and_blame_dash_dash(monkeypatch: pytest.Mon
 
 def test_git_diff_args_contain_double_dash_delimiter(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verifies that get_git_modified_files and get_git_modified_line_ranges isolate revisions with '--'."""
-    from typing import Sequence  # pylint: disable=import-outside-toplevel
+    from collections.abc import Sequence  # pylint: disable=import-outside-toplevel
     from pydoppelgangerhunt.git_diff import (  # pylint: disable=import-outside-toplevel
         get_git_modified_files,
         get_git_modified_line_ranges,
     )
 
-    captured_cmds: List[Sequence[str]] = []
+    captured_cmds: list[Sequence[str]] = []
 
-    def mock_run(args: Sequence[str], cwd: Optional[str] = None) -> Optional[str]:
+    def mock_run(args: Sequence[str], cwd: str | None = None) -> str | None:
         captured_cmds.append(args)
         return ""
 
@@ -803,7 +803,7 @@ def test_run_git_command_utf8_decoding_and_replace(monkeypatch: pytest.MonkeyPat
     from unittest import mock  # pylint: disable=import-outside-toplevel
     from pydoppelgangerhunt.git_diff import _run_git_command  # pylint: disable=import-outside-toplevel
 
-    captured_kwargs: Dict[str, Any] = {}
+    captured_kwargs: dict[str, Any] = {}
 
     def mock_subprocess_run(*args: Any, **kwargs: Any) -> Any:
         captured_kwargs.update(kwargs)
@@ -1068,7 +1068,7 @@ def test_diff_unit_matching_subprocess_efficiency(tmp_path: Path, monkeypatch: p
 
     git_call_count = 0
 
-    def counting_git_command(args: Any, cwd: Any = None) -> Optional[str]:  # pylint: disable=unused-argument
+    def counting_git_command(args: Any, cwd: Any = None) -> str | None:  # pylint: disable=unused-argument
         nonlocal git_call_count
         if args == ["rev-parse", "--show-toplevel"]:
             git_call_count += 1

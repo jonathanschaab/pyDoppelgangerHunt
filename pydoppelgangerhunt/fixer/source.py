@@ -8,7 +8,8 @@ import logging
 import textwrap
 import tokenize
 import warnings
-from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
+from collections.abc import Sequence
+from typing import Any, NamedTuple, TypeAlias
 
 from pydoppelgangerhunt.fixer._df_cache import _get_or_parse_tree
 from pydoppelgangerhunt.source_lines import (
@@ -51,7 +52,7 @@ __all__ = [
     "split_source_lines",
 ]
 
-UnitDict = Dict[str, Any]
+UnitDict: TypeAlias = dict[str, Any]
 
 _parse_unit_coord = parse_unit_coord
 _resolve_safe_unit_file_path = resolve_safe_unit_file_path
@@ -79,7 +80,7 @@ def is_valid_unit_coordinates(u: Any, strict: bool = False) -> bool:
         if start_val is None or start_val <= 0:
             return False
 
-        end_val: Optional[int] = None
+        end_val: int | None = None
         if "end" in u and u.get("end") is not None:
             end_val = parse_unit_coord(u, "end", default=None, strict=strict)
             if end_val is None or end_val <= 0 or end_val < start_val:
@@ -87,8 +88,8 @@ def is_valid_unit_coordinates(u: Any, strict: bool = False) -> bool:
         elif strict:
             return False
 
-        def _parse_and_validate_cols(keys: Tuple[str, ...]) -> Optional[int]:
-            first_val: Optional[int] = None
+        def _parse_and_validate_cols(keys: tuple[str, ...]) -> int | None:
+            first_val: int | None = None
             for key in keys:
                 if u.get(key) is not None:
                     c_val = parse_unit_coord(u, key, default=None, strict=strict)
@@ -118,7 +119,7 @@ def is_valid_unit_coordinates(u: Any, strict: bool = False) -> bool:
 
 _is_valid_unit_coordinates = is_valid_unit_coordinates
 
-def _is_sliced_excerpt_for_file(unit: Dict[str, Any], lines: Sequence[str]) -> bool:
+def _is_sliced_excerpt_for_file(unit: dict[str, Any], lines: Sequence[str]) -> bool:
     """Returns True if lines represents a sliced excerpt rather than full file text.
 
     Note:
@@ -165,8 +166,8 @@ _WHOLE_UNIT_KINDS: frozenset[str] = frozenset(
 
 def is_subroutine_unit(
     unit: Any,
-    source_text: Optional[str] = None,
-    tree: Optional[ast.AST] = None,
+    source_text: str | None = None,
+    tree: ast.AST | None = None,
 ) -> bool:
     """Checks whether an AST code unit is a subroutine block rather than a whole function.
 
@@ -226,7 +227,7 @@ def is_subroutine_unit(
     return False
 
 
-def resolve_unit_declared_outputs(unit: Dict[str, Any]) -> Any:
+def resolve_unit_declared_outputs(unit: dict[str, Any]) -> Any:
     """Extracts declared unit outputs, preferring precomputed_outputs over outputs."""
     if "precomputed_outputs" in unit and unit["precomputed_outputs"] is not None:
         return unit["precomputed_outputs"]
@@ -237,9 +238,9 @@ def resolve_unit_declared_outputs(unit: Dict[str, Any]) -> Any:
 
 
 def _load_unit_file_text(
-    unit: Dict[str, Any],
-    repo_root: Optional[str] = None,
-) -> Optional[str]:
+    unit: dict[str, Any],
+    repo_root: str | None = None,
+) -> str | None:
     """Reads full source text from memory or disk for AST inspection and read analysis.
 
     Buffer Resolution Priority:
@@ -280,7 +281,7 @@ def _load_unit_file_text(
     return None
 
 
-def _is_docstring_node(node: Optional[ast.AST]) -> bool:
+def _is_docstring_node(node: ast.AST | None) -> bool:
     """Returns True if the AST node is a string literal docstring expression."""
     return bool(
         node is not None
@@ -315,9 +316,9 @@ _MULTILINE_STR_TOKEN_TYPES = tuple(
 
 def _find_multiline_string_continuation_lines(
     text: str, _retry_unindented: bool = True
-) -> Set[int]:
+) -> set[int]:
     """Returns 1-based line numbers that start inside a multiline string or f-string literal."""
-    cont_lines: Set[int] = set()
+    cont_lines: set[int] = set()
     if ("\n" not in text and "\r" not in text) or not (
         "'''" in text
         or '"""' in text
@@ -326,7 +327,7 @@ def _find_multiline_string_continuation_lines(
         or "{" in text
     ):
         return cont_lines
-    fstring_start_lines: List[Tuple[int, bool]] = []
+    fstring_start_lines: list[tuple[int, bool]] = []
     try:
         for tok in tokenize.generate_tokens(io.StringIO(text, newline=None).readline):
             if _FSTRING_START_TOK is not None and tok.type == _FSTRING_START_TOK:
@@ -404,12 +405,12 @@ def dedent_source_text(text: str) -> str:
     if not any(ln.startswith("\x0c") for ln in lines):
         return _dedent_preserving_multiline_strings(text)
     ff_mask = [ln.startswith("\x0c") for ln in lines]
-    cleaned = "".join(ln[1:] if m else ln for ln, m in zip(lines, ff_mask))
+    cleaned = "".join(ln[1:] if m else ln for ln, m in zip(lines, ff_mask, strict=True))
     dedented_lines = split_source_lines(_dedent_preserving_multiline_strings(cleaned))
     return "".join("\x0c" + ln if m else ln for ln, m in zip(dedented_lines, ff_mask))
 
 
-def _extract_unit_body_lines(unit: Dict[str, Any], raw_lines: List[str]) -> List[str]:
+def _extract_unit_body_lines(unit: dict[str, Any], raw_lines: list[str]) -> list[str]:
     """Extracts executable body lines for a unit, stripping function headers and docstrings for whole functions."""
     if unit.get("kind") not in (
         "function",
@@ -477,7 +478,7 @@ def _detect_indent_step(indent_str: str) -> str:
     return "    "
 
 
-def _find_header_cookie_boundary(lines: List[str]) -> int:
+def _find_header_cookie_boundary(lines: list[str]) -> int:
     """Finds the line index after shebang and PEP 263 source encoding declarations.
 
     PEP 263 allows encoding cookies on line 1 or line 2 following an initial comment.
@@ -494,7 +495,7 @@ def _find_header_cookie_boundary(lines: List[str]) -> int:
     return boundary
 
 
-def _find_module_helper_insertion_index(lines: List[str]) -> int:
+def _find_module_helper_insertion_index(lines: list[str]) -> int:
     """Finds the line index after module docstring, future imports, and all module imports."""
     min_insert_idx = _find_header_cookie_boundary(lines)
 
@@ -506,7 +507,7 @@ def _find_module_helper_insertion_index(lines: List[str]) -> int:
     last_import_line = 0
     docstring_line = _extract_module_docstring_end_line(tree)
 
-    first_def_line: Optional[int] = None
+    first_def_line: int | None = None
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             first_def_line = getattr(node, "lineno", None)
@@ -519,7 +520,7 @@ def _find_module_helper_insertion_index(lines: List[str]) -> int:
             end_l = int(getattr(node, "end_lineno", None) or getattr(node, "lineno", 0) or 0)
             last_import_line = max(last_import_line, end_l)
         elif (
-            isinstance(node, (ast.Try, ast.If, ast.With, ast.AsyncWith))
+            isinstance(node, (ast.Try, ast.If, ast.With, ast.AsyncWith, ast.Match))
             or type(node).__name__ == "TryStar"
         ):
             for sub in ast.walk(node):
@@ -537,8 +538,8 @@ def _find_module_helper_insertion_index(lines: List[str]) -> int:
 
 
 def _extract_slice_col_offset(
-    unit: Dict[str, Any], keys: Tuple[str, ...], default: Optional[int]
-) -> Optional[int]:
+    unit: dict[str, Any], keys: tuple[str, ...], default: int | None
+) -> int | None:
     """Safely extracts a non-negative column coordinate from key aliases, returning -1 on error."""
     for key in keys:
         if unit.get(key) is not None:
@@ -550,7 +551,7 @@ def _extract_slice_col_offset(
     return default
 
 
-def _slice_unit_token_lines(unit: Dict[str, Any], lines: List[str]) -> List[str]:
+def _slice_unit_token_lines(unit: dict[str, Any], lines: list[str]) -> list[str]:
     """Slices source lines to the exact start_col and end_col offsets of the unit."""
     if not lines or unit.get("kind") not in ("comprehension", "complex_expr"):
         return lines
@@ -575,13 +576,13 @@ def _slice_unit_token_lines(unit: Dict[str, Any], lines: List[str]) -> List[str]
 
 def _get_module_imported_names(
     source: str, include_conditional: bool = True
-) -> Set[str]:
+) -> set[str]:
     """Extracts top-level imported module and symbol names from source code."""
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError, UnicodeDecodeError, RecursionError, MemoryError):
         return set()
-    imported: Set[str] = set()
+    imported: set[str] = set()
     for stmt in tree.body:
         if isinstance(stmt, ast.Import):
             for alias in stmt.names:
@@ -592,7 +593,7 @@ def _get_module_imported_names(
             for alias in stmt.names:
                 imported.add(alias.asname or alias.name)
         elif include_conditional and (
-            isinstance(stmt, (ast.If, ast.Try, ast.With, ast.AsyncWith))
+            isinstance(stmt, (ast.If, ast.Try, ast.With, ast.AsyncWith, ast.Match))
             or type(stmt).__name__ == "TryStar"
         ):
             for sub in ast.walk(stmt):
@@ -610,9 +611,9 @@ def _get_module_imported_names(
 
 
 def _insert_imports_into_module(
-    orig_lines: List[str],
-    import_lines: List[str],
-) -> List[str]:
+    orig_lines: list[str],
+    import_lines: list[str],
+) -> list[str]:
     """Inserts import statements after module docstring and future imports, deduplicating existing statements."""
     if not import_lines:
         return orig_lines
@@ -620,8 +621,8 @@ def _insert_imports_into_module(
     existing_stripped = {
         ln.strip() for ln in orig_lines if ln and not ln[0].isspace()
     }
-    seen: Set[str] = set()
-    deduped_imports: List[str] = []
+    seen: set[str] = set()
+    deduped_imports: list[str] = []
     for imp in import_lines:
         s = imp.strip()
         if s not in existing_stripped and s not in seen:
@@ -710,7 +711,7 @@ def slice_source_by_token_range(
     start_line: int,
     start_col: int,
     end_line: int,
-    end_col: Optional[int] = None,
+    end_col: int | None = None,
 ) -> str:
     """Extracts a precise slice of source code spanning 1-indexed lines and 0-indexed columns.
 
@@ -752,9 +753,9 @@ def extract_unit_comments_and_pragmas(
     start_line: int,
     end_line: int,
     start_col: int = 0,
-    end_col: Optional[int] = None,
+    end_col: int | None = None,
     include_leading: bool = False,
-) -> List[Dict[str, Any]]:
+) -> list[dict[str, Any]]:
     """Extracts comments and pragmas within or attached to a unit's coordinate bounds.
 
     Uses Python's standard library `tokenize` module to harvest exact token positions
@@ -795,7 +796,7 @@ def extract_unit_comments_and_pragmas(
             else:
                 break
 
-    results: List[Dict[str, Any]] = []
+    results: list[dict[str, Any]] = []
     try:
         token_gen = tokenize.generate_tokens(
             io.StringIO(source_text, newline=None).readline
@@ -892,7 +893,7 @@ class ReplacementItem(NamedTuple):
     order_index: int = 0
 
 
-def col_offset_to_char_offset(line: str, col_offset: Optional[Union[int, str]] = None) -> int:
+def col_offset_to_char_offset(line: str, col_offset: int | str | None = None) -> int:
     """Translates a 0-indexed column offset into a character index within line.
 
     Python's AST emits col_offset and end_col_offset as UTF-8 byte offsets.
@@ -932,7 +933,7 @@ def col_offset_to_char_offset(line: str, col_offset: Optional[Union[int, str]] =
         return len(line_bytes[:c_off].decode("utf-8", errors="ignore"))
 
 
-def compute_line_offsets(lines: Sequence[str]) -> Tuple[List[int], List[int]]:
+def compute_line_offsets(lines: Sequence[str]) -> tuple[list[int], list[int]]:
     """Computes cumulative character and UTF-8 byte offsets for line starts."""
     char_offsets = [0]
     byte_offsets = [0]
@@ -948,7 +949,7 @@ _compute_line_offsets = compute_line_offsets
 
 
 def _validate_and_parse_unit_bound(
-    u: Dict[str, Any], coord_name: str, strict: bool = False
+    u: dict[str, Any], coord_name: str, strict: bool = False
 ) -> int:
     """Extracts and validates a required unit coordinate, raising ValueError on failure."""
     try:
@@ -966,10 +967,10 @@ def _validate_and_parse_unit_bound(
 
 def compute_unit_spans(
     source_text: str,
-    unit: Dict[str, Any],
-    lines: Optional[Sequence[str]] = None,
-    line_char_offsets: Optional[Sequence[int]] = None,
-    line_byte_offsets: Optional[Sequence[int]] = None,
+    unit: dict[str, Any],
+    lines: Sequence[str] | None = None,
+    line_char_offsets: Sequence[int] | None = None,
+    line_byte_offsets: Sequence[int] | None = None,
 ) -> UnitSpan:
     """Computes exact character and UTF-8 byte spans (UnitSpan) for an AST unit.
 
@@ -1105,8 +1106,8 @@ def compute_unit_spans(
 
 def _compute_unit_spans(
     source_text: str,
-    unit: Dict[str, Any],
-) -> Tuple[Tuple[int, int], Tuple[int, int], bool]:
+    unit: dict[str, Any],
+) -> tuple[tuple[int, int], tuple[int, int], bool]:
     """Computes ((start_char, end_char), (start_byte, end_byte), is_column_bounded).
 
     .. deprecated:: 1.4.0
@@ -1122,13 +1123,13 @@ def _compute_unit_spans(
     return (span.start_char, span.end_char), (span.start_byte, span.end_byte), span.is_column_bounded
 
 
-def compute_unit_byte_offsets(source_text: str, unit: Dict[str, Any]) -> Tuple[int, int]:
+def compute_unit_byte_offsets(source_text: str, unit: dict[str, Any]) -> tuple[int, int]:
     """Computes exact 0-indexed UTF-8 byte offsets (start_byte, end_byte) for an AST unit."""
     span = compute_unit_spans(source_text, unit)
     return span.start_byte, span.end_byte
 
 
-def compute_unit_char_offsets(source_text: str, unit: Dict[str, Any]) -> Tuple[int, int]:
+def compute_unit_char_offsets(source_text: str, unit: dict[str, Any]) -> tuple[int, int]:
     """Computes exact 0-indexed character offsets (start_char, end_char) for an AST unit."""
     span = compute_unit_spans(source_text, unit)
     return span.start_char, span.end_char
@@ -1136,13 +1137,13 @@ def compute_unit_char_offsets(source_text: str, unit: Dict[str, Any]) -> Tuple[i
 
 def resolve_unit_replacement(
     source_text: str,
-    unit: Dict[str, Any],
+    unit: dict[str, Any],
     replacement_text: str,
     preserve_boundary_pragmas: bool = True,
-    unit_span: Optional[UnitSpan] = None,
-    lines: Optional[Sequence[str]] = None,
-    line_char_offsets: Optional[Sequence[int]] = None,
-    line_byte_offsets: Optional[Sequence[int]] = None,
+    unit_span: UnitSpan | None = None,
+    lines: Sequence[str] | None = None,
+    line_char_offsets: Sequence[int] | None = None,
+    line_byte_offsets: Sequence[int] | None = None,
     order_index: int = 0,
 ) -> ReplacementItem:
     """Resolves character and byte slice boundaries and formatted replacement text for unit refactoring.
@@ -1221,7 +1222,7 @@ def resolve_unit_replacement(
             order_index=order_index,
         )
 
-    attached_pragmas: List[str] = []
+    attached_pragmas: list[str] = []
     if preserve_boundary_pragmas:
         boundary_comments = extract_unit_comments_and_pragmas(
             source_text,
@@ -1331,12 +1332,12 @@ def resolve_unit_replacement(
 
 def compute_unit_replacement_span(
     source_text: str,
-    unit: Dict[str, Any],
+    unit: dict[str, Any],
     replacement_text: str,
     preserve_boundary_pragmas: bool = True,
-    unit_span: Optional[UnitSpan] = None,
-    lines: Optional[Sequence[str]] = None,
-) -> Tuple[int, int, str]:
+    unit_span: UnitSpan | None = None,
+    lines: Sequence[str] | None = None,
+) -> tuple[int, int, str]:
     """Computes exact character slice offsets and formatted replacement text for unit refactoring.
 
     Returns:
@@ -1356,7 +1357,7 @@ def compute_unit_replacement_span(
 
 def replace_unit_in_source(
     source_text: str,
-    unit: Dict[str, Any],
+    unit: dict[str, Any],
     replacement_text: str,
     preserve_boundary_pragmas: bool = True,
     strict: bool = True,
@@ -1398,10 +1399,10 @@ def replace_unit_in_source(
     return source_text[:start_char] + final_rep + source_text[end_char:]
 
 
-def _scan_sig_line(line: str, initial_paren_depth: int = 0) -> Tuple[int, int]:
+def _scan_sig_line(line: str, initial_paren_depth: int = 0) -> tuple[int, int]:
     """Scans a line for the function header terminating colon and computes resulting paren depth."""
     paren_depth = initial_paren_depth
-    in_quote: Optional[str] = None
+    in_quote: str | None = None
     for i, ch in enumerate(line):
         if in_quote:
             if ch == in_quote:
@@ -1435,7 +1436,7 @@ def _find_sig_colon(line: str) -> int:
     return line.rfind(":")
 
 
-def _node_scope_bounds(node: ast.AST) -> Tuple[int, int]:
+def _node_scope_bounds(node: ast.AST) -> tuple[int, int]:
     """Computes (earliest_start, n_end) line bounds for a scope AST node."""
     n_start = getattr(node, "lineno", 0) or 0
     n_end = getattr(node, "end_lineno", None) or n_start
@@ -1449,8 +1450,8 @@ def _node_scope_bounds(node: ast.AST) -> Tuple[int, int]:
 
 
 def _compute_scope_intervals_sig(
-    tree: ast.AST, intervals: Sequence[Tuple[int, int, int, ast.AST]]
-) -> Tuple[Any, ...]:
+    tree: ast.AST, intervals: Sequence[tuple[int, int, int, ast.AST]]
+) -> tuple[Any, ...]:
     """Computes a lightweight O(K) structural signature for scope interval cache validation."""
     return (
         tuple(id(s) for s in getattr(tree, "body", ())),
@@ -1468,7 +1469,7 @@ def _compute_scope_intervals_sig(
 
 def _get_tree_scope_intervals(
     tree: ast.AST,
-) -> List[Tuple[int, int, int, ast.AST]]:
+) -> list[tuple[int, int, int, ast.AST]]:
     """Builds and caches sorted intervals (earliest_start, n_end, span, node) on the tree."""
     cached = getattr(tree, "_scope_intervals", None)
     if (
@@ -1477,7 +1478,7 @@ def _get_tree_scope_intervals(
         == _compute_scope_intervals_sig(tree, cached)
     ):
         return cached
-    intervals: List[Tuple[int, int, int, ast.AST]] = []
+    intervals: list[tuple[int, int, int, ast.AST]] = []
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             earliest_start, n_end = _node_scope_bounds(node)
@@ -1500,10 +1501,10 @@ def _get_tree_scope_intervals(
 
 def _find_innermost_enclosing_node(
     source_text: str,
-    unit: Dict[str, Any],
-    node_types: Tuple[type, ...],
-    tree: Optional[ast.AST] = None,
-) -> Optional[Tuple[ast.AST, int, int]]:
+    unit: dict[str, Any],
+    node_types: tuple[type, ...],
+    tree: ast.AST | None = None,
+) -> tuple[ast.AST, int, int] | None:
     """Locates the innermost AST node of matching types enclosing the given unit."""
     if not isinstance(unit, dict):
         return None
@@ -1527,7 +1528,7 @@ def _find_innermost_enclosing_node(
         if tree is None:
             return None
 
-    candidates: List[Tuple[int, ast.AST, int, int]] = []
+    candidates: list[tuple[int, ast.AST, int, int]] = []
     intervals = _get_tree_scope_intervals(tree)
     for earliest_start, n_end, span, node in intervals:
         if isinstance(node, node_types):
@@ -1602,7 +1603,7 @@ def find_enclosing_function_is_async(
     source_text: str,
     start_line: int,
     end_line: int,
-    tree: Optional[ast.AST] = None,
+    tree: ast.AST | None = None,
 ) -> bool:
     """Checks whether the given line range is enclosed within an AsyncFunctionDef."""
     res = _find_innermost_enclosing_node(

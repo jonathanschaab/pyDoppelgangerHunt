@@ -11,7 +11,7 @@ license = { text = "MIT" }
 authors = [
     { name = "Jonathan Schaab" }
 ]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = []
 keywords = [
     "ast",
@@ -31,12 +31,12 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Software Development :: Quality Assurance",
     "Topic :: Software Development :: Testing",
 ]
@@ -56,8 +56,8 @@ dev = [
     "mypy>=1.0.0",
     "pylint>=3.0.0",
     "bandit>=1.7.0",
-    "deptry>=0.12.0; python_version >= '3.10'",
-    "pip-audit>=2.7.0; python_version >= '3.10'",
+    "deptry>=0.12.0",
+    "pip-audit>=2.7.0",
     "build>=1.0.0",
     "tomli>=2.0.0; python_version < '3.11'",
 ]

@@ -5,13 +5,14 @@ from __future__ import annotations
 import ast
 import builtins
 from collections import defaultdict
+from collections.abc import Sequence
 import difflib
 import hashlib
 import logging
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, TypedDict, Union
+from typing import Any, TypedDict
 
 from pydoppelgangerhunt.config import normalize_path_string, resolve_closure_strictness_mode
 from pydoppelgangerhunt.fixer.binding import (
@@ -32,7 +33,11 @@ from pydoppelgangerhunt.fixer._df_closures import (
     _extract_comprehension_walrus_names,
     iter_nested_scope_header_nodes,
 )
-from pydoppelgangerhunt.fixer._df_visitors import _extract_assigned_names
+from pydoppelgangerhunt.fixer._df_visitors import (
+    _extract_assigned_names,
+    _extract_pattern_bound_name,
+    _iter_comprehension_element_nodes,
+)
 from pydoppelgangerhunt.fixer.dataflow import (
     has_async_generator_delegation_hazard,
     resolve_clone_pair_outputs,
@@ -99,7 +104,7 @@ from pydoppelgangerhunt.fixer.synthesis import (
 )
 
 logger = logging.getLogger(__name__)
-_BUILTIN_NAMES: Set[str] = set(dir(builtins))
+_BUILTIN_NAMES: set[str] = set(dir(builtins))
 
 
 class UnitCollisionError(ValueError):
@@ -112,10 +117,10 @@ class UnitCollisionError(ValueError):
 
 
 def _check_same_line_overlap(
-    sc1: Optional[int],
-    ec1: Optional[int],
-    sc2: Optional[int],
-    ec2: Optional[int],
+    sc1: int | None,
+    ec1: int | None,
+    sc2: int | None,
+    ec2: int | None,
 ) -> bool:
     """Case 1: Half-open column interval intersection on the same single line."""
     if sc1 is not None and ec1 is not None and sc2 is not None and ec2 is not None:
@@ -126,10 +131,10 @@ def _check_same_line_overlap(
 
 
 def _check_sequential_touch(
-    prior_ec: Optional[int],
-    next_sc: Optional[int],
+    prior_ec: int | None,
+    next_sc: int | None,
     next_is_single: bool,
-    next_ec: Optional[int],
+    next_ec: int | None,
 ) -> bool:
     """Cases 2 & 3: Sequential touch where one unit ends on the line the other begins."""
     if prior_ec is not None and next_sc is not None:
@@ -140,9 +145,9 @@ def _check_sequential_touch(
 
 
 def _check_boundary_sharing(
-    multi_sc: Optional[int],
-    single_sc: Optional[int],
-    single_ec: Optional[int],
+    multi_sc: int | None,
+    single_sc: int | None,
+    single_ec: int | None,
 ) -> bool:
     """Case 4: Multi-line and single-line units sharing a start boundary line."""
     if multi_sc is None or single_sc is None or single_ec is None:
@@ -153,9 +158,9 @@ def _check_boundary_sharing(
 
 
 def check_units_overlap(
-    u1: Dict[str, Any],
-    u2: Dict[str, Any],
-    repo_root: Optional[str] = None,
+    u1: dict[str, Any],
+    u2: dict[str, Any],
+    repo_root: str | None = None,
 ) -> bool:
     """Determines whether two AST code units in the same file share overlapping line ranges.
 
@@ -185,7 +190,7 @@ def check_units_overlap(
     if not f1 or not f2 or not _is_same_file_path(f1, f2, repo_root=repo_root):
         return False
 
-    def _parse_lines(u: Dict[str, Any], label: str, file_path: str) -> Tuple[int, int]:
+    def _parse_lines(u: dict[str, Any], label: str, file_path: str) -> tuple[int, int]:
         try:
             s = max(1, parse_unit_coord(u, "start", default=1))
             e = max(1, parse_unit_coord(u, "end", default=s))
@@ -202,7 +207,7 @@ def check_units_overlap(
     if start1 > end1 or start2 > end2 or end1 < start2 or end2 < start1:
         return False
 
-    def _parse_col(val: Any, col_name: str, file_path: str) -> Optional[int]:
+    def _parse_col(val: Any, col_name: str, file_path: str) -> int | None:
         if val is None:
             return None
         try:
@@ -283,9 +288,9 @@ def check_units_overlap(
 
 
 def filter_overlapping_clone_units(
-    units: Sequence[Dict[str, Any]],
-    repo_root: Optional[str] = None,
-) -> List[Dict[str, Any]]:
+    units: Sequence[dict[str, Any]],
+    repo_root: str | None = None,
+) -> list[dict[str, Any]]:
     """Filters a sequence of candidate code units to retain a maximal non-overlapping subset.
 
     When candidates share overlapping lines/tokens within the same module, candidates
@@ -301,7 +306,7 @@ def filter_overlapping_clone_units(
     if not units:
         return []
 
-    file_groups: List[Tuple[str, List[Dict[str, Any]]]] = []
+    file_groups: list[tuple[str, list[dict[str, Any]]]] = []
     for u in units:
         f_raw = str(u.get("file") or "")
         matched = False
@@ -315,16 +320,16 @@ def filter_overlapping_clone_units(
         if not matched:
             file_groups.append((f_raw, [u]))
 
-    retained: List[Dict[str, Any]] = []
+    retained: list[dict[str, Any]] = []
     for _, file_units in file_groups:
-        def _sort_key(u: Dict[str, Any]) -> Tuple[int, int, int, str]:
+        def _sort_key(u: dict[str, Any]) -> tuple[int, int, int, str]:
             s = parse_unit_coord(u, "start", default=0)
             e = parse_unit_coord(u, "end", default=s)
             sc = parse_unit_coord(u, "start_col", default=0)
             return (-(e - s), s, sc, str(u.get("name") or ""))
 
         sorted_candidates = sorted(file_units, key=_sort_key)
-        file_retained: List[Dict[str, Any]] = []
+        file_retained: list[dict[str, Any]] = []
         for cand in sorted_candidates:
             if not any(check_units_overlap(cand, prev, repo_root=repo_root) for prev in file_retained):
                 file_retained.append(cand)
@@ -347,7 +352,7 @@ def intervals_overlap(s1: int, e1: int, s2: int, e2: int) -> bool:
 _intervals_overlap = intervals_overlap
 
 
-def _format_unit_desc(u: UnitDict) -> Tuple[str, int, int, str]:
+def _format_unit_desc(u: UnitDict) -> tuple[str, int, int, str]:
     """Extracts (name, start_line, end_line, file_path) from an AST unit dictionary."""
     if not isinstance(u, dict):
         raise TypeError(f"Unit must be a dictionary, got {type(u).__name__}")
@@ -377,7 +382,7 @@ def _assert_no_interval_collisions(
     context: str = "",
 ) -> None:
     """Verifies that a sorted sequence of ReplacementItems does not contain overlapping byte intervals."""
-    max_end_item: Optional[ReplacementItem] = None
+    max_end_item: ReplacementItem | None = None
     for item in items:
         if (
             max_end_item is not None
@@ -392,10 +397,10 @@ def _assert_no_interval_collisions(
 
 def refactor_module_units(
     source_text: str,
-    replacements: Sequence[Tuple[UnitDict, str]],
-    lines: Optional[Sequence[str]] = None,
-    line_char_offsets: Optional[Sequence[int]] = None,
-    line_byte_offsets: Optional[Sequence[int]] = None,
+    replacements: Sequence[tuple[UnitDict, str]],
+    lines: Sequence[str] | None = None,
+    line_char_offsets: Sequence[int] | None = None,
+    line_byte_offsets: Sequence[int] | None = None,
     dry_run: bool = False,
     tier1: bool = True,
     tier2: bool = True,
@@ -446,7 +451,7 @@ def refactor_module_units(
     # Conservatively reject candidate pairs that share lines when column bounds are
     # omitted or incomplete (whole-line / statement replacements inherently conflict
     # with any other edit on the same line), or when column intervals overlap.
-    rep_list: List[Tuple[Dict[str, Any], str]] = []
+    rep_list: list[tuple[dict[str, Any], str]] = []
     for u_raw, rep in replacements:
         if not isinstance(u_raw, dict):
             raise TypeError(f"Unit must be a dictionary, got {type(u_raw).__name__}")
@@ -470,7 +475,7 @@ def refactor_module_units(
                 if check_units_overlap(u1, u2):
                     _raise_unit_collision_error(u1, u2)
 
-    computed_entries: List[ReplacementItem] = []
+    computed_entries: list[ReplacementItem] = []
     if lines is None:
         lines = split_source_lines(source_text)
     if line_char_offsets is None or line_byte_offsets is None:
@@ -515,10 +520,10 @@ def refactor_module_units(
 
 def validate_module_unit_replacements(
     source_text: str,
-    replacements: Sequence[Tuple[UnitDict, str]],
-    lines: Optional[Sequence[str]] = None,
-    line_char_offsets: Optional[Sequence[int]] = None,
-    line_byte_offsets: Optional[Sequence[int]] = None,
+    replacements: Sequence[tuple[UnitDict, str]],
+    lines: Sequence[str] | None = None,
+    line_char_offsets: Sequence[int] | None = None,
+    line_byte_offsets: Sequence[int] | None = None,
     tier1: bool = True,
     tier2: bool = True,
     strict: bool = True,
@@ -556,7 +561,7 @@ def validate_module_unit_replacements(
 
 def _build_whole_method_delegation(
     source_text: str,
-    unit: Dict[str, Any],
+    unit: dict[str, Any],
     call_prefix: str,
     helper_name: str,
     args_str: str,
@@ -574,15 +579,15 @@ def _build_whole_method_delegation(
     default_step = _detect_indent_step(indent)
     body_indent = indent + default_step
 
-    sig_end_line: Optional[int] = None
-    docstring_end_line: Optional[int] = None
+    sig_end_line: int | None = None
+    docstring_end_line: int | None = None
     header = ""
     raw_u_name = str(unit.get("name") or "")
     base_u_name = raw_u_name.rsplit(":", maxsplit=1)[-1] if raw_u_name else ""
 
     try:
         tree = ast.parse(source_text)
-        cand_nodes: List[Tuple[int, Union[ast.FunctionDef, ast.AsyncFunctionDef]]] = []
+        cand_nodes: list[tuple[int, ast.FunctionDef | ast.AsyncFunctionDef]] = []
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 n_start = getattr(node, "lineno", 0) or 0
@@ -681,7 +686,7 @@ def _build_whole_method_delegation(
 
 
 def _has_unconditional_terminal_return(
-    unit: Dict[str, Any], orig_lines: Sequence[str]
+    unit: dict[str, Any], orig_lines: Sequence[str]
 ) -> bool:
     """Checks whether an AST code unit terminates with an unconditional return at its base indentation."""
     u_start = max(1, parse_unit_coord(unit, "start", default=1))
@@ -701,7 +706,7 @@ def _has_unconditional_terminal_return(
     return s == "return" or s.startswith("return ") or s.startswith("return(") or s.startswith("return\t")
 
 
-_AUGASSIGN_OPS: Dict[type, str] = {
+_AUGASSIGN_OPS: dict[type, str] = {
     ast.Add: "+=",
     ast.Sub: "-=",
     ast.Mult: "*=",
@@ -719,19 +724,19 @@ _AUGASSIGN_OPS: Dict[type, str] = {
 
 
 def _build_unit_delegation_call(
-    target_unit: Dict[str, Any],
+    target_unit: dict[str, Any],
     orig_text: str,
-    orig_lines: List[str],
+    orig_lines: list[str],
     *,
     effective_binding: str,
     helper_name: str,
-    inputs: List[str],
-    outputs: List[str],
-    scope: Dict[str, Any],
-    target_inputs: Optional[List[str]] = None,
-    target_outputs: Optional[List[str]] = None,
+    inputs: list[str],
+    outputs: list[str],
+    scope: dict[str, Any],
+    target_inputs: list[str] | None = None,
+    target_outputs: list[str] | None = None,
     await_prefix: str = "",
-    step: Optional[str] = None,
+    step: str | None = None,
     preserve_boundary_pragmas: bool = True,
 ) -> str:
     """Constructs replacement delegation call statement for a clone unit in refactoring patches."""
@@ -758,7 +763,7 @@ def _build_unit_delegation_call(
     if effective_binding == "method":
         if t_kind == "static":
             unit_call_prefix = "__class__."
-            unit_receiver_omit: Optional[str] = None
+            unit_receiver_omit: str | None = None
         elif t_kind == "class":
             unit_call_prefix = f"{rec_name}."
             unit_receiver_omit = rec_name
@@ -815,13 +820,13 @@ def _build_unit_delegation_call(
         if not _is_subline_unit(target_unit):
             u_end = max(u_start, parse_unit_coord(target_unit, "end", default=u_start))
             raw_block = "".join(orig_lines[u_start - 1 : u_end])
-            assign_prefix: Optional[str] = None
+            assign_prefix: str | None = None
             try:
                 parsed_body = _parse_dedented_stmts(raw_block)
                 if len(parsed_body) != 1:
                     return ""
                 parsed_node = parsed_body[0]
-                unref_lhs: Set[str] = set()
+                unref_lhs: set[str] = set()
                 if isinstance(parsed_node, ast.Assign) and parsed_node.targets:
                     targets_str = " = ".join(ast.unparse(t) for t in parsed_node.targets)
                     assign_prefix = f"{targets_str} = "
@@ -850,7 +855,7 @@ def _build_unit_delegation_call(
                     (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return, ast.Expr),
                 ) and isinstance(rhs_val, ast.AST):
                     unit_receiver = rec_param or target_unit.get("receiver_param")
-                    rec_names: Tuple[str, ...] = (
+                    rec_names: tuple[str, ...] = (
                         (str(unit_receiver), "self", "cls", "this", "klass")
                         if unit_receiver
                         else ("self", "cls", "this", "klass")
@@ -976,14 +981,14 @@ def _outputs_compatible(
 class _PlanSnapshot(TypedDict):
     """Encapsulates a snapshot of mutable _FilePatchPlan state for transactional rollback."""
 
-    replacements: List[Tuple[UnitDict, str]]
-    replacement_items: List[ReplacementItem]
-    method_helpers: List[Tuple[int, str]]
-    module_helpers: List[str]
-    missing_imports: List[str]
-    comments: List[str]
-    used_helper_names: Set[str]
-    claimed_units: List[UnitDict]
+    replacements: list[tuple[UnitDict, str]]
+    replacement_items: list[ReplacementItem]
+    method_helpers: list[tuple[int, str]]
+    module_helpers: list[str]
+    missing_imports: list[str]
+    comments: list[str]
+    used_helper_names: set[str]
+    claimed_units: list[UnitDict]
 
 
 class _FilePatchPlan:
@@ -1006,17 +1011,17 @@ class _FilePatchPlan:
             self.line_byte_offsets: Sequence[int] = [0]
         else:
             self.line_char_offsets, self.line_byte_offsets = compute_line_offsets(self.orig_lines)
-        self.replacements: List[Tuple[UnitDict, str]] = []
-        self.replacement_items: List[ReplacementItem] = []
-        self.method_helpers: List[Tuple[int, str]] = []
-        self.module_helpers: List[str] = []
-        self.missing_imports: List[str] = []
-        self.comments: List[str] = []
-        self.used_helper_names: Set[str] = set()
-        self.claimed_units: List[UnitDict] = []
-        self._cached_ast: Optional[ast.AST] = None
+        self.replacements: list[tuple[UnitDict, str]] = []
+        self.replacement_items: list[ReplacementItem] = []
+        self.method_helpers: list[tuple[int, str]] = []
+        self.module_helpers: list[str] = []
+        self.missing_imports: list[str] = []
+        self.comments: list[str] = []
+        self.used_helper_names: set[str] = set()
+        self.claimed_units: list[UnitDict] = []
+        self._cached_ast: ast.AST | None = None
         self._ast_attempted: bool = False
-        self._content_digest: Optional[str] = None
+        self._content_digest: str | None = None
 
     @property
     def content_digest(self) -> str:
@@ -1028,7 +1033,7 @@ class _FilePatchPlan:
         return self._content_digest
 
     @property
-    def parsed_tree(self) -> Optional[ast.AST]:
+    def parsed_tree(self) -> ast.AST | None:
         """Lazily parsed AST of orig_text, cached for reuse across operations."""
         if not self._ast_attempted:
             self._ast_attempted = True
@@ -1063,12 +1068,12 @@ class _FilePatchPlan:
 
 
 def _compute_replacement_line_deltas(
-    reps: Sequence[Tuple[Dict[str, Any], str]],
+    reps: Sequence[tuple[dict[str, Any], str]],
     orig_text: str,
-    lines: Optional[Sequence[str]] = None,
-    line_char_offsets: Optional[Sequence[int]] = None,
-    line_byte_offsets: Optional[Sequence[int]] = None,
-) -> List[Tuple[int, int]]:
+    lines: Sequence[str] | None = None,
+    line_char_offsets: Sequence[int] | None = None,
+    line_byte_offsets: Sequence[int] | None = None,
+) -> list[tuple[int, int]]:
     """Computes (end_line, line_delta) tuples for replacements in source text.
 
     For each replacement, calculates net change in line count (newlines added - newlines removed).
@@ -1084,7 +1089,7 @@ def _compute_replacement_line_deltas(
         lines = split_source_lines(orig_text)
     if line_char_offsets is None or line_byte_offsets is None:
         line_char_offsets, line_byte_offsets = compute_line_offsets(lines)
-    computed: List[Tuple[ReplacementItem, int, int]] = []
+    computed: list[tuple[ReplacementItem, int, int]] = []
     for i, (u, rep) in enumerate(reps):
         if not isinstance(u, dict):
             raise TypeError(f"Unit must be a dictionary, got {type(u).__name__}")
@@ -1126,7 +1131,7 @@ def _compute_replacement_line_deltas(
     return deltas
 
 
-def _apply_line_deltas(target_line: int, deltas: Sequence[Tuple[int, int]]) -> int:
+def _apply_line_deltas(target_line: int, deltas: Sequence[tuple[int, int]]) -> int:
     """Adjusts a target line number given precomputed (end_line, delta) tuples."""
     try:
         t_line = int(target_line)
@@ -1140,11 +1145,11 @@ def _apply_line_deltas(target_line: int, deltas: Sequence[Tuple[int, int]]) -> i
 
 def _adjust_line_for_replacements(
     target_line: int,
-    reps: Sequence[Tuple[Dict[str, Any], str]],
+    reps: Sequence[tuple[dict[str, Any], str]],
     orig_text: str,
-    lines: Optional[Sequence[str]] = None,
-    line_char_offsets: Optional[Sequence[int]] = None,
-    line_byte_offsets: Optional[Sequence[int]] = None,
+    lines: Sequence[str] | None = None,
+    line_char_offsets: Sequence[int] | None = None,
+    line_byte_offsets: Sequence[int] | None = None,
 ) -> int:
     """Adjusts a target source line number to account for upstream line expansions or contractions.
 
@@ -1184,9 +1189,9 @@ def _adjust_line_for_replacements(
 
 
 def _derive_unit_indent_step(
-    unit: Dict[str, Any],
+    unit: dict[str, Any],
     lines: Sequence[str],
-    step: Optional[str] = None,
+    step: str | None = None,
 ) -> str:
     """Derives indentation step for a unit from its starting line indentation if not provided."""
     if step is not None:
@@ -1201,14 +1206,14 @@ def _delegate_unit_in_plan(
     unit: UnitDict,
     plan: _FilePatchPlan,
     helper_name: str,
-    inputs: List[str],
-    outputs: List[str],
-    scope: Dict[str, Any],
-    target_inputs: Optional[List[str]],
-    target_outputs: Optional[List[str]],
+    inputs: list[str],
+    outputs: list[str],
+    scope: dict[str, Any],
+    target_inputs: list[str] | None,
+    target_outputs: list[str] | None,
     await_prefix: str,
     binding: str = "module",
-    step: Optional[str] = None,
+    step: str | None = None,
 ) -> None:
     """Builds and records a delegation call replacement for a unit inside a file plan.
 
@@ -1293,18 +1298,18 @@ def _delegate_unit_in_plan(
 def _wire_cross_module_host_delegation(
     f1_plan: _FilePatchPlan,
     f2_plan: _FilePatchPlan,
-    u2: Dict[str, Any],
+    u2: dict[str, Any],
     mod1: str,
     helper_name: str,
     pair_comment: str,
     f1_disp: str,
     f2_disp: str,
     replace_clones: bool,
-    inputs: List[str],
-    outputs: List[str],
-    scope: Dict[str, Any],
-    t_inputs2: Optional[List[str]],
-    target_outs2: Optional[List[str]],
+    inputs: list[str],
+    outputs: list[str],
+    scope: dict[str, Any],
+    t_inputs2: list[str] | None,
+    target_outs2: list[str] | None,
     await_prefix: str,
 ) -> None:
     """Wires cross-module import and delegation from target module to host module."""
@@ -1347,12 +1352,12 @@ def _attach_helper_to_plan(
 
 def _finalize_host_unit_and_helper(
     plan: _FilePatchPlan,
-    unit: Dict[str, Any],
+    unit: dict[str, Any],
     helper_name: str,
-    inputs: List[str],
-    outputs: List[str],
-    scope: Dict[str, Any],
-    target_inputs: Optional[List[str]],
+    inputs: list[str],
+    outputs: list[str],
+    scope: dict[str, Any],
+    target_inputs: list[str] | None,
     binding: str,
     step: str,
     insert_line: int,
@@ -1388,7 +1393,7 @@ def _finalize_host_unit_and_helper(
 def _render_file_patch_plan(
     plan: _FilePatchPlan,
     replace_clones: bool,
-    repo_root: Optional[str] = None,
+    repo_root: str | None = None,
 ) -> str:
     """Renders a single cumulative unified diff for all modifications in a file plan."""
     if plan.is_new_file:
@@ -1401,14 +1406,14 @@ def _render_file_patch_plan(
         ]
         ordered_imports = future_imports + other_imports
         formatted_imports = [imp.rstrip("\r\n") + "\n" for imp in ordered_imports]
-        new_h_lines: List[str] = []
+        new_h_lines: list[str] = []
         for h_code in plan.module_helpers:
             new_h_lines.extend(
                 ["\n"]
                 + [ln.rstrip("\r\n") + "\n" for ln in split_source_lines(h_code)]
                 + ["\n"]
             )
-        new_lines: List[str] = []
+        new_lines: list[str] = []
         if formatted_imports:
             new_lines.extend(formatted_imports + ["\n"])
         new_lines.extend(new_h_lines)
@@ -1427,7 +1432,7 @@ def _render_file_patch_plan(
         git_header = f"diff --git a/{plan.rel_path} b/{plan.rel_path}\nnew file mode 100644\n"
         deduped_comments = list(dict.fromkeys(plan.comments))
         return "".join(deduped_comments) + git_header + diff_str
-    coord_valid_reps: List[Tuple[Dict[str, Any], str]] = []
+    coord_valid_reps: list[tuple[dict[str, Any], str]] = []
     for u, rep in plan.replacements:
         if not is_valid_unit_coordinates(u, strict=True):
             logger.warning(
@@ -1442,7 +1447,7 @@ def _render_file_patch_plan(
         [u for u, _ in coord_valid_reps], repo_root=repo_root
     )
 
-    def _unit_span(unit: Dict[str, Any]) -> Tuple[int, int]:
+    def _unit_span(unit: dict[str, Any]) -> tuple[int, int]:
         try:
             s = parse_unit_coord(unit, "start", default=1, strict=True)
             return s, parse_unit_coord(unit, "end", default=s, strict=True)
@@ -1453,13 +1458,13 @@ def _render_file_patch_plan(
             except (ValueError, TypeError, AttributeError):
                 return 1, 1
 
-    def _file_key(unit: Dict[str, Any]) -> str:
+    def _file_key(unit: dict[str, Any]) -> str:
         raw = unit.get("file")
         if raw is None:
             return ""
         return normalize_path_string(str(raw), strip_anchor=False)
 
-    def _parse_col_coord(unit: Dict[str, Any], *keys: str) -> Optional[int]:
+    def _parse_col_coord(unit: dict[str, Any], *keys: str) -> int | None:
         for k in keys:
             if k in unit and unit[k] is not None:
                 try:
@@ -1471,8 +1476,8 @@ def _render_file_patch_plan(
         return None
 
     def _unit_exact_key(
-        unit: Dict[str, Any],
-    ) -> Tuple[str, int, int, Optional[int], Optional[int], str, str]:
+        unit: dict[str, Any],
+    ) -> tuple[str, int, int, int | None, int | None, str, str]:
         s, e = _unit_span(unit)
         sc = _parse_col_coord(unit, "start_col", "start_col_offset")
         ec = _parse_col_coord(unit, "end_col", "end_col_offset")
@@ -1486,10 +1491,10 @@ def _render_file_patch_plan(
             str(unit.get("kind") or ""),
         )
 
-    retained_ids: Set[int] = {id(r) for r in retained_cands}
+    retained_ids: set[int] = {id(r) for r in retained_cands}
     retained_exact_keys = {_unit_exact_key(r) for r in retained_cands}
 
-    filtered_reps: List[Tuple[Dict[str, Any], str]] = []
+    filtered_reps: list[tuple[dict[str, Any], str]] = []
     for u, rep in coord_valid_reps:
         if id(u) in retained_ids or _unit_exact_key(u) in retained_exact_keys:
             if not any(
@@ -1513,7 +1518,7 @@ def _render_file_patch_plan(
                 plan.rel_path,
                 exc,
             )
-            valid_reps: List[Tuple[Dict[str, Any], str]] = []
+            valid_reps: list[tuple[dict[str, Any], str]] = []
             candidate_text = plan.orig_text
             for item in filtered_reps:
                 try:
@@ -1565,7 +1570,7 @@ def _render_file_patch_plan(
 
     if plan.module_helpers:
         ins_idx = _find_module_helper_insertion_index(lines_with_imports)
-        all_h_lines: List[str] = []
+        all_h_lines: list[str] = []
         for h_code in plan.module_helpers:
             all_h_lines.extend(
                 [nl]
@@ -1632,9 +1637,9 @@ def _helper_requires_future_annotations(helper_code: str) -> bool:
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             all_args = [
-                *getattr(node.args, "posonlyargs", []),
+                *node.args.posonlyargs,
                 *node.args.args,
-                *getattr(node.args, "kwonlyargs", []),
+                *node.args.kwonlyargs,
                 *(arg for arg in (node.args.vararg, node.args.kwarg) if arg is not None),
             ]
             for arg in all_args:
@@ -1645,26 +1650,26 @@ def _helper_requires_future_annotations(helper_code: str) -> bool:
     return False
 
 
-class _ModuleImportsResult(Tuple[Dict[str, str], List[str]]):
+class _ModuleImportsResult(tuple[dict[str, str], list[str]]):
     """Encapsulates extracted module imports with binding classification.
 
     Inherits from Tuple[Dict[str, str], List[str]] so callers unpacking
     (stmts, wildcards) maintain 100% backwards compatibility.
     """
 
-    stmts: Dict[str, str]
-    wildcards: List[str]
-    unconditional_names: Set[str]
-    guarded_names: Set[str]
-    rebound_conflicts: Set[str]
+    stmts: dict[str, str]
+    wildcards: list[str]
+    unconditional_names: set[str]
+    guarded_names: set[str]
+    rebound_conflicts: set[str]
 
     def __new__(
         cls,
-        stmts: Dict[str, str],
-        wildcards: List[str],
-        unconditional_names: Optional[Set[str]] = None,
-        guarded_names: Optional[Set[str]] = None,
-        rebound_conflicts: Optional[Set[str]] = None,
+        stmts: dict[str, str],
+        wildcards: list[str],
+        unconditional_names: set[str] | None = None,
+        guarded_names: set[str] | None = None,
+        rebound_conflicts: set[str] | None = None,
     ) -> "_ModuleImportsResult":
         instance = super().__new__(cls, (stmts, wildcards))
         instance.stmts = stmts
@@ -1682,21 +1687,22 @@ class _ModuleImportsResult(Tuple[Dict[str, str], List[str]]):
 
 
 def _parse_import_node_statements(
-    node: Union[ast.Import, ast.ImportFrom],
-    source_mod: Optional[str] = None,
+    node: ast.Import | ast.ImportFrom,
+    source_mod: str | None = None,
     is_package: bool = False,
-) -> Tuple[List[Tuple[str, str]], List[str]]:
+) -> tuple[list[tuple[str, str]], list[str]]:
     """Extracts (bound_name, import_stmt) pairs and wildcard strings from an AST import node."""
-    name_stmts: List[Tuple[str, str]] = []
-    wildcards: List[str] = []
+    name_stmts: list[tuple[str, str]] = []
+    wildcards: list[str] = []
+    lazy_prefix = "lazy " if getattr(node, "is_lazy", False) else ""
     if isinstance(node, ast.Import):
         for alias in node.names:
             name = alias.asname or alias.name.split(".", maxsplit=1)[0]
             if name != "*":
                 if alias.asname:
-                    stmt = f"import {alias.name} as {alias.asname}"
+                    stmt = f"{lazy_prefix}import {alias.name} as {alias.asname}"
                 else:
-                    stmt = f"import {alias.name}"
+                    stmt = f"{lazy_prefix}import {alias.name}"
                 name_stmts.append((name, stmt))
     elif isinstance(node, ast.ImportFrom):
         level = getattr(node, "level", 0) or 0
@@ -1720,17 +1726,17 @@ def _parse_import_node_statements(
                     name = alias.asname or alias.name
                     if alias.asname:
                         stmt = (
-                            f"from {target_module} import {alias.name} as {alias.asname}"
+                            f"{lazy_prefix}from {target_module} import {alias.name} as {alias.asname}"
                         )
                     else:
-                        stmt = f"from {target_module} import {alias.name}"
+                        stmt = f"{lazy_prefix}from {target_module} import {alias.name}"
                     name_stmts.append((name, stmt))
     return name_stmts, wildcards
 
 
 def _extract_module_import_statements(
     source_text: str,
-    source_mod: Optional[str] = None,
+    source_mod: str | None = None,
     is_package: bool = False,
 ) -> _ModuleImportsResult:
     """Maps imported symbol/module names to clean import statements from source text.
@@ -1738,11 +1744,11 @@ def _extract_module_import_statements(
     Tracks final top-level bindings for rebound symbols, distinguishes unconditional
     top-level imports from runtime-guarded imports, and detects conflicting rebindings.
     """
-    stmts: Dict[str, str] = {}
-    wildcards: List[str] = []
-    unconditional_names: Set[str] = set()
-    guarded_names: Set[str] = set()
-    rebound_conflicts: Set[str] = set()
+    stmts: dict[str, str] = {}
+    wildcards: list[str] = []
+    unconditional_names: set[str] = set()
+    guarded_names: set[str] = set()
+    rebound_conflicts: set[str] = set()
 
     if not source_text.strip():
         return _ModuleImportsResult(stmts, wildcards)
@@ -1788,12 +1794,12 @@ def _extract_module_import_statements(
 
 def _canonicalize_helper_relative_imports(
     helper_code: str,
-    source_mods: Sequence[Union[str, Tuple[Optional[str], bool], None]] = (),
+    source_mods: Sequence[str | tuple[str | None, bool] | None] = (),
 ) -> str:
     """Translates relative imports inside a helper body to canonical absolute imports."""
     if not helper_code:
         return helper_code
-    valid_mods: List[Tuple[str, bool]] = []
+    valid_mods: list[tuple[str, bool]] = []
     for item in source_mods:
         if not item:
             continue
@@ -1809,7 +1815,7 @@ def _canonicalize_helper_relative_imports(
     except (SyntaxError, UnicodeDecodeError, ValueError, RecursionError, MemoryError):
         return helper_code
 
-    import_nodes: List[ast.ImportFrom] = []
+    import_nodes: list[ast.ImportFrom] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and (getattr(node, "level", 0) or 0) > 0:
             if hasattr(node, "lineno") and hasattr(node, "end_lineno"):
@@ -1829,7 +1835,7 @@ def _canonicalize_helper_relative_imports(
     lines = [ln.rstrip("\r\n") for ln in split_source_lines(helper_code)]
 
     for node in import_nodes:
-        resolved_targets: Set[str] = set()
+        resolved_targets: set[str] = set()
         for s_mod, s_ispkg in valid_mods:
             resolved = _resolve_relative_import_path(
                 s_mod, node.level, node.module, is_package=s_ispkg
@@ -1885,8 +1891,8 @@ def _canonicalize_helper_relative_imports(
 
 
 def _unpack_source_item(
-    item: Union[str, Tuple[Any, ...], List[Any]]
-) -> Tuple[str, Optional[str], bool]:
+    item: str | tuple[Any, ...] | list[Any]
+) -> tuple[str, str | None, bool]:
     if isinstance(item, (tuple, list)):
         text = str(item[0]) if len(item) > 0 else ""
         mod = str(item[1]) if len(item) > 1 and item[1] is not None else None
@@ -1895,7 +1901,7 @@ def _unpack_source_item(
     return str(item), None, False
 
 
-def _extract_module_defined_names(source_text: str) -> Set[str]:
+def _extract_module_defined_names(source_text: str) -> set[str]:
     """Extracts top-level defined names (classes, functions, variables) from source text."""
     if not source_text.strip():
         return set()
@@ -1903,7 +1909,7 @@ def _extract_module_defined_names(source_text: str) -> Set[str]:
         tree = ast.parse(source_text)
     except (SyntaxError, UnicodeDecodeError, ValueError, RecursionError, MemoryError):
         return set()
-    names: Set[str] = set()
+    names: set[str] = set()
 
     def _collect_top_defs(stmts: Sequence[ast.stmt]) -> None:
         for node in stmts:
@@ -1941,19 +1947,13 @@ def _extract_module_defined_names(source_text: str) -> Set[str]:
                     _collect_top_defs(getattr(handler, "body", []))
                 _collect_top_defs(getattr(node, "orelse", []))
                 _collect_top_defs(getattr(node, "finalbody", []))
-            elif type(node).__name__ == "Match":
-                for case in getattr(node, "cases", []):
+            elif isinstance(node, ast.Match):
+                for case in node.cases:
                     for sub in ast.walk(case.pattern):
                         if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
                             names.add(sub.id)
-                        elif type(sub).__name__ in ("MatchAs", "MatchStar"):
-                            sub_name = getattr(sub, "name", None)
-                            if isinstance(sub_name, str):
-                                names.add(sub_name)
-                        elif type(sub).__name__ == "MatchMapping":
-                            sub_rest = getattr(sub, "rest", None)
-                            if isinstance(sub_rest, str):
-                                names.add(sub_rest)
+                        elif (bound := _extract_pattern_bound_name(sub)) is not None:
+                            names.add(bound)
                     _collect_top_defs(case.body)
             elif type(node).__name__ == "TypeAlias":
                 tgt_name = getattr(node, "name", None)
@@ -1966,10 +1966,9 @@ def _extract_module_defined_names(source_text: str) -> Set[str]:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
                 continue
-            if type(child).__name__ == "NamedExpr":
-                tgt = getattr(child, "target", None)
-                if isinstance(tgt, ast.Name) and isinstance(tgt.ctx, ast.Store):
-                    names.add(tgt.id)
+            if isinstance(child, ast.NamedExpr):
+                if isinstance(child.target, ast.Name) and isinstance(child.target.ctx, ast.Store):
+                    names.add(child.target.id)
             _collect_top_named_exprs(child)
 
     try:
@@ -1982,7 +1981,7 @@ def _extract_module_defined_names(source_text: str) -> Set[str]:
 
 def _extract_helper_symbols(
     helper_tree: ast.AST,
-) -> Tuple[Set[str], Set[str], Set[str]]:
+) -> tuple[set[str], set[str], set[str]]:
     """Extracts (free_names, defined_names, helper_local_imported_names) with lexical scope awareness.
 
     Parameters and local stores from nested functions/classes/comprehensions do not bleed
@@ -1998,14 +1997,14 @@ def _extract_helper_symbols(
         )
     )
     max_helper_scope_depth = 2 if has_top_level_fn else 1
-    free_names: Set[str] = set()
-    defined_names: Set[str] = set()
-    local_imported_names: Set[str] = set()
-    scope_stack: List[Set[str]] = [set()]
-    type_param_scopes: List[Set[str]] = []
+    free_names: set[str] = set()
+    defined_names: set[str] = set()
+    local_imported_names: set[str] = set()
+    scope_stack: list[set[str]] = [set()]
+    type_param_scopes: list[set[str]] = []
 
-    def _collect_direct_bindings(stmts: Sequence[ast.stmt]) -> Set[str]:
-        bound: Set[str] = set()
+    def _collect_direct_bindings(stmts: Sequence[ast.stmt]) -> set[str]:
+        bound: set[str] = set()
 
         def _collect_helper_named_exprs(curr: ast.AST) -> None:
             for child in ast.iter_child_nodes(curr):
@@ -2022,10 +2021,8 @@ def _extract_helper_symbols(
                 ):
                     bound.update(_extract_comprehension_walrus_names(child))
                     continue
-                if type(child).__name__ == "NamedExpr":
-                    target_node = getattr(child, "target", None)
-                    if isinstance(target_node, ast.Name):
-                        bound.add(target_node.id)
+                if isinstance(child, ast.NamedExpr) and isinstance(child.target, ast.Name):
+                    bound.add(child.target.id)
                 _collect_helper_named_exprs(child)
 
         for stmt in stmts:
@@ -2063,14 +2060,11 @@ def _extract_helper_symbols(
                     bound.update(_collect_direct_bindings(getattr(handler, "body", [])))
                 bound.update(_collect_direct_bindings(getattr(stmt, "orelse", [])))
                 bound.update(_collect_direct_bindings(getattr(stmt, "finalbody", [])))
-            elif type(stmt).__name__ == "Match":
-                for case in getattr(stmt, "cases", []):
-                    pattern = getattr(case, "pattern", None)
-                    if pattern is not None:
-                        for n in ast.walk(pattern):
-                            m_name = getattr(n, "name", None) or getattr(n, "rest", None)
-                            if isinstance(m_name, str) and m_name != "_":
-                                bound.add(m_name)
+            elif isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    for n in ast.walk(case.pattern):
+                        if (m_name := _extract_pattern_bound_name(n)) is not None:
+                            bound.add(m_name)
                     bound.update(_collect_direct_bindings(case.body))
             elif type(stmt).__name__ == "TypeAlias":
                 name_node = getattr(stmt, "name", None)
@@ -2095,7 +2089,7 @@ def _extract_helper_symbols(
     class _ScopeVisitor(ast.NodeVisitor):
 
         def _bind_to_frame(
-            self, frame: Set[str], names: Union[Set[str], Sequence[str]]
+            self, frame: set[str], names: set[str] | Sequence[str]
         ) -> None:
             for n in names:
                 if f":global:{n}" in frame:
@@ -2108,7 +2102,7 @@ def _extract_helper_symbols(
                         defined_names.add(n)
 
         def _bind_names(
-            self, names: Union[Set[str], Sequence[str]], *, is_walrus: bool = False
+            self, names: set[str] | Sequence[str], *, is_walrus: bool = False
         ) -> None:
             if is_walrus:
                 for frame in reversed(scope_stack):
@@ -2133,10 +2127,10 @@ def _extract_helper_symbols(
         def _visit_with_type_params(
             self,
             node: ast.AST,
-            inner_nodes: Sequence[Optional[ast.AST]],
+            inner_nodes: Sequence[ast.AST | None],
             *,
             record_def: bool = False,
-        ) -> Set[str]:
+        ) -> set[str]:
             if record_def:
                 for d in getattr(node, "decorator_list", []):
                     self.visit(d)
@@ -2165,7 +2159,7 @@ def _extract_helper_symbols(
             return tp_names
 
         def _handle_function_def(
-            self, node: Union[ast.FunctionDef, ast.AsyncFunctionDef]
+            self, node: ast.FunctionDef | ast.AsyncFunctionDef
         ) -> None:
             all_args = (
                 node.args.posonlyargs
@@ -2174,10 +2168,10 @@ def _extract_helper_symbols(
                 + ([node.args.vararg] if node.args.vararg else [])
                 + ([node.args.kwarg] if node.args.kwarg else [])
             )
-            sig_nodes: List[Optional[ast.AST]] = [a.annotation for a in all_args]
+            sig_nodes: list[ast.AST | None] = [a.annotation for a in all_args]
             sig_nodes.append(node.returns)
             tp_names = self._visit_with_type_params(node, sig_nodes, record_def=True)
-            fn_scope: Set[str] = _extract_arg_names(node.args) | tp_names
+            fn_scope: set[str] = _extract_arg_names(node.args) | tp_names
             fn_scope.update(_collect_direct_bindings(node.body))
             self._enter_block_scope(fn_scope, node.body)
 
@@ -2234,7 +2228,7 @@ def _extract_helper_symbols(
             if isinstance(node.target, ast.Name):
                 self._bind_names({node.target.id}, is_walrus=True)
 
-        def visit_For(self, node: Union[ast.For, ast.AsyncFor]) -> None:
+        def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
             self.visit(node.iter)
             self.visit(node.target)
             self._bind_names(_extract_assigned_names(node.target))
@@ -2244,7 +2238,7 @@ def _extract_helper_symbols(
         def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
             self.visit_For(node)
 
-        def visit_With(self, node: Union[ast.With, ast.AsyncWith]) -> None:
+        def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
             for item in node.items:
                 self.visit(item.context_expr)
                 if item.optional_vars is not None:
@@ -2264,23 +2258,21 @@ def _extract_helper_symbols(
             for s in node.body:
                 self.visit(s)
 
-        def visit_MatchAs(self, node: ast.AST) -> None:
+        def visit_MatchAs(
+            self, node: ast.MatchAs | ast.MatchStar | ast.MatchMapping
+        ) -> None:
             self.generic_visit(node)
-            m_name = getattr(node, "name", None)
-            if isinstance(m_name, str) and m_name != "_":
+            if (m_name := _extract_pattern_bound_name(node)) is not None:
                 self._bind_names({m_name})
 
-        def visit_MatchStar(self, node: ast.AST) -> None:
+        def visit_MatchStar(self, node: ast.MatchStar) -> None:
             self.visit_MatchAs(node)
 
-        def visit_MatchMapping(self, node: ast.AST) -> None:
-            self.generic_visit(node)
-            m_rest = getattr(node, "rest", None)
-            if isinstance(m_rest, str) and m_rest != "_":
-                self._bind_names({m_rest})
+        def visit_MatchMapping(self, node: ast.MatchMapping) -> None:
+            self.visit_MatchAs(node)
 
         def _enter_block_scope(
-            self, child_scope: Set[str], body: Sequence[ast.stmt]
+            self, child_scope: set[str], body: Sequence[ast.stmt]
         ) -> None:
             is_top_block = len(scope_stack) == 1
             scope_stack.append(child_scope)
@@ -2299,13 +2291,13 @@ def _extract_helper_symbols(
         ) -> None:
             if generators:
                 self.visit(generators[0].iter)
-            comp_scope: Set[str] = {":comp_scope:"}
+            comp_scope: set[str] = {":comp_scope:"}
             scope_stack.append(comp_scope)
             try:
                 for gen in generators:
                     if gen is not generators[0]:
                         self.visit(gen.iter)
-                    target_stack: List[ast.AST] = [gen.target]
+                    target_stack: list[ast.AST] = [gen.target]
                     while target_stack:
                         curr_t = target_stack.pop()
                         if isinstance(curr_t, (ast.Tuple, ast.List)):
@@ -2335,7 +2327,9 @@ def _extract_helper_symbols(
             self._handle_comprehension([node.elt], node.generators)
 
         def visit_DictComp(self, node: ast.DictComp) -> None:
-            self._handle_comprehension([node.key, node.value], node.generators)
+            self._handle_comprehension(
+                _iter_comprehension_element_nodes(node), node.generators
+            )
 
         def visit_Lambda(self, node: ast.Lambda) -> None:
             for d in list(node.args.defaults) + list(node.args.kw_defaults):
@@ -2386,16 +2380,16 @@ def _extract_helper_symbols(
 
 def _parse_local_import_statements(
     loc_imports: Sequence[str],
-    source_texts: Sequence[Union[str, Tuple[Any, ...]]],
-    source_idx: Optional[int] = None,
-) -> Dict[str, str]:
-    stmts: Dict[str, str] = {}
+    source_texts: Sequence[str | tuple[Any, ...]],
+    source_idx: int | None = None,
+) -> dict[str, str]:
+    stmts: dict[str, str] = {}
 
     def _add_target(
         s_item: Any,
         lvl: int,
-        mod: Optional[str],
-        targets: Set[str],
+        mod: str | None,
+        targets: set[str],
     ) -> None:
         _, sm, s_pkg = _unpack_source_item(s_item)
         if sm:
@@ -2439,7 +2433,7 @@ def _parse_local_import_statements(
                             else f"from {node.module} import {alias.name}"
                         )
                     elif level > 0:
-                        resolved_targets: Set[str] = set()
+                        resolved_targets: set[str] = set()
                         if source_idx is not None and 0 <= source_idx < len(source_texts):
                             _add_target(
                                 source_texts[source_idx],
@@ -2486,11 +2480,11 @@ def _parse_local_import_statements(
 def _collect_host_missing_imports(
     host_plan: _FilePatchPlan,
     helper_code: str,
-    scope: Dict[str, Any],
-    source_texts: Sequence[Union[str, Tuple[Any, ...]]] = (),
-    host_mod: Optional[str] = None,
+    scope: dict[str, Any],
+    source_texts: Sequence[str | tuple[Any, ...]] = (),
+    host_mod: str | None = None,
     is_host_pkg: bool = False,
-) -> List[str]:
+) -> list[str]:
     """Computes all required imports for a host plan receiving extracted helper_code.
 
     Considers typing symbols, scope local imports, and module-level source dependencies
@@ -2499,7 +2493,7 @@ def _collect_host_missing_imports(
     host_content = (host_plan.orig_text or "") + "\n" + "\n".join(host_plan.missing_imports)
     host_imported = _get_module_imported_names(host_content, include_conditional=False)
 
-    missing: List[str] = []
+    missing: list[str] = []
 
     # 0. Future annotations for newly synthesized modules or PEP 604 annotations
     raw_sources = [
@@ -2526,7 +2520,7 @@ def _collect_host_missing_imports(
 
     # 2. Local imports discovered during scope analysis
     raw_units_local = scope.get("local_imports_by_unit")
-    unit_local_maps: List[Dict[str, str]] = []
+    unit_local_maps: list[dict[str, str]] = []
     if raw_units_local is not None:
         for u_idx, raw_list in enumerate(raw_units_local):
             s_idx = u_idx if u_idx < len(source_texts) else 0
@@ -2549,7 +2543,7 @@ def _collect_host_missing_imports(
                 u_map = _parse_local_import_statements(attributed, source_texts, source_idx=s_idx)
                 unit_local_maps.append(u_map)
 
-    local_import_stmts: Dict[str, str] = {}
+    local_import_stmts: dict[str, str] = {}
     for u_map in unit_local_maps:
         for name, stmt in u_map.items():
             if name in local_import_stmts and local_import_stmts[name] != stmt:
@@ -2575,7 +2569,7 @@ def _collect_host_missing_imports(
             and _unpack_source_item(source_texts[0])[0] == host_plan.orig_text
         )
 
-        source_info: List[Tuple[_ModuleImportsResult, List[str], Set[str]]] = []
+        source_info: list[tuple[_ModuleImportsResult, list[str], set[str]]] = []
         for item in source_texts:
             src_text, src_mod, src_ispkg = _unpack_source_item(item)
             if not src_text:
@@ -2586,7 +2580,7 @@ def _collect_host_missing_imports(
             s_defs = _extract_module_defined_names(src_text)
             source_info.append((s_res, s_res.wildcards, s_defs))
 
-        source_bound_names: Set[str] = (
+        source_bound_names: set[str] = (
             set(local_import_stmts.keys()) | helper_local_imported_names
         )
         for s_res, _, s_defs in source_info:
@@ -2596,9 +2590,9 @@ def _collect_host_missing_imports(
         effective_builtins = _BUILTIN_NAMES - source_bound_names
         effective_typing = set(needed_typing) - source_bound_names
         ignored_names = effective_builtins | defined_in_helper | effective_typing
-        symbol_to_stmt: Dict[str, str] = dict(local_import_stmts)
-        source_hoisted_symbols: Set[str] = set()
-        host_defs: Optional[Set[str]] = None
+        symbol_to_stmt: dict[str, str] = dict(local_import_stmts)
+        source_hoisted_symbols: set[str] = set()
+        host_defs: set[str] | None = None
 
         symbols_to_check = set(free_names) | (helper_local_imported_names & source_bound_names)
         for loaded_name in sorted(symbols_to_check):
@@ -2606,7 +2600,7 @@ def _collect_host_missing_imports(
                 continue
 
             num_units = max(len(unit_local_maps), len(source_texts))
-            unit_bindings: List[Tuple[str, Optional[str], Optional[str], int, int]] = []
+            unit_bindings: list[tuple[str, str | None, str | None, int, int]] = []
             for u_idx in range(num_units):
                 u_loc = unit_local_maps[u_idx] if u_idx < len(unit_local_maps) else {}
                 s_idx = u_idx if u_idx < len(source_texts) else 0
@@ -2687,7 +2681,7 @@ def _collect_host_missing_imports(
                     f"conflicting imported symbol '{loaded_name}' across clone sources"
                 )
 
-            agreed_stmt: Optional[str] = None
+            agreed_stmt: str | None = None
             for b_type, b_val, _, _, _ in unit_bindings:
                 if b_type == "import":
                     imp_stmt = b_val
@@ -2801,7 +2795,7 @@ def _collect_host_missing_imports(
             "\n".join(host_plan.missing_imports), source_mod=host_mod, is_package=is_host_pkg
         )
         host_queued_stmts = host_queued_res.stmts
-        all_host_stmts: Dict[str, str] = {**host_existing_stmts, **host_queued_stmts}
+        all_host_stmts: dict[str, str] = {**host_existing_stmts, **host_queued_stmts}
 
         for hname, hstmt in all_host_stmts.items():
             if hname in symbol_to_stmt:
@@ -2840,13 +2834,13 @@ def _collect_host_missing_imports(
 def _safely_prepare_helper_and_imports(
     host_plan: _FilePatchPlan,
     helper_code: str,
-    scope: Dict[str, Any],
-    source_texts: Sequence[Union[str, Tuple[Any, ...]]],
+    scope: dict[str, Any],
+    source_texts: Sequence[str | tuple[Any, ...]],
     f1_plan: _FilePatchPlan,
-    f2_plan: Optional[_FilePatchPlan],
-    host_mod: Optional[str] = None,
+    f2_plan: _FilePatchPlan | None,
+    host_mod: str | None = None,
     is_host_pkg: bool = False,
-) -> Tuple[str, Optional[List[str]]]:
+) -> tuple[str, list[str] | None]:
     """Canonicalizes helper relative imports and collects host imports, handling conflicts."""
     try:
         source_mods = [
@@ -2877,13 +2871,13 @@ def _safely_prepare_helper_and_imports(
 def _safely_collect_host_missing_imports(
     host_plan: _FilePatchPlan,
     helper_code: str,
-    scope: Dict[str, Any],
-    source_texts: Sequence[Union[str, Tuple[Any, ...]]],
+    scope: dict[str, Any],
+    source_texts: Sequence[str | tuple[Any, ...]],
     f1_plan: _FilePatchPlan,
-    f2_plan: Optional[_FilePatchPlan],
-    host_mod: Optional[str] = None,
+    f2_plan: _FilePatchPlan | None,
+    host_mod: str | None = None,
     is_host_pkg: bool = False,
-) -> Optional[List[str]]:
+) -> list[str] | None:
     """Legacy helper: collects host imports or records skip comments on plans if a conflict is detected."""
     _, maybe_imports = _safely_prepare_helper_and_imports(
         host_plan=host_plan,
@@ -2904,8 +2898,8 @@ def _safely_resolve_shared_module_file(
     root: Path,
     shared_module_name: str,
     f1_plan: _FilePatchPlan,
-    f2_plan: Optional[_FilePatchPlan] = None,
-) -> Optional[Path]:
+    f2_plan: _FilePatchPlan | None = None,
+) -> Path | None:
     """Resolves the shared module file path, appending skip advisory comments on containment error."""
     try:
         resolved = resolve_shared_module_file(
@@ -2953,7 +2947,7 @@ def _register_plan_dependencies_in_graph(
 def _format_patch_relative_path(
     target_path: Path,
     primary_root: Path,
-    fallback_root: Optional[Path] = None,
+    fallback_root: Path | None = None,
 ) -> str:
     """Formats target_path relative to primary_root, falling back to fallback_root or filename."""
     try:
@@ -2987,7 +2981,7 @@ def _is_same_file_or_resolved(p1: Path, p2: Path) -> bool:
 
 def _validate_clone_file_path(
     raw_path: str, candidate_roots: Sequence[Path]
-) -> Tuple[Optional[Path], bool]:
+) -> tuple[Path | None, bool]:
     """Validates raw_path across candidate roots, returning (resolved_path, is_rejected).
 
     Returns:
@@ -3016,7 +3010,7 @@ def _validate_clone_file_path(
 
 def _resolve_safe_clone_file_path(
     raw_path: str, candidate_roots: Sequence[Path]
-) -> Optional[Path]:
+) -> Path | None:
     """Resolves raw_path across candidate roots, rejecting symlinks and resolution errors."""
     resolved, is_rejected = _validate_clone_file_path(raw_path, candidate_roots)
     if is_rejected or resolved is None:
@@ -3070,10 +3064,10 @@ _NO_REFACTOR_RE = re.compile(r"#\s*pragma\s*:\s*no[-_]refactor\b", re.IGNORECASE
 
 
 def _unit_has_no_refactor_pragma(
-    unit: Dict[str, Any],
-    file_lines: Optional[Sequence[str]],
-    orig_text: Optional[str] = None,
-    tree: Optional[ast.AST] = None,
+    unit: dict[str, Any],
+    file_lines: Sequence[str] | None,
+    orig_text: str | None = None,
+    tree: ast.AST | None = None,
 ) -> bool:
     """Checks whether the unit contains a '# pragma: no-refactor' directive."""
     if not file_lines and not orig_text:
@@ -3123,9 +3117,9 @@ def _unit_has_no_refactor_pragma(
 
 
 def _determine_unit_receiver_kind(
-    fn: Optional[Dict[str, Any]],
-    unit: Dict[str, Any],
-    enc: Optional[Dict[str, Any]],
+    fn: dict[str, Any] | None,
+    unit: dict[str, Any],
+    enc: dict[str, Any] | None,
 ) -> str:
     """Determines the receiver kind ('instance', 'class', 'static', 'none') for a unit."""
     non_method_kinds = (
@@ -3146,8 +3140,8 @@ def _determine_unit_receiver_kind(
 
 def _record_skip_comment(
     f1_plan: _FilePatchPlan,
-    f2_plan: Optional[_FilePatchPlan],
-    skip_reasons: Dict[str, int],
+    f2_plan: _FilePatchPlan | None,
+    skip_reasons: dict[str, int],
     reason_key: str,
     comment: str,
 ) -> None:
@@ -3158,27 +3152,27 @@ def _record_skip_comment(
         f2_plan.comments.append(comment)
 
 
-def _unit_start(u: Dict[str, Any]) -> int:
+def _unit_start(u: dict[str, Any]) -> int:
     """Returns the clamped 1-based start line of a unit dictionary."""
     return max(1, parse_unit_coord(u, "start", default=1))
 
 
 def _generate_refactoring_patch_impl(
-    clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
-    repo_root: Optional[str] = None,
+    clones: list[tuple[float, dict[str, Any], dict[str, Any]]],
+    repo_root: str | None = None,
     type_merge_strategy: str = "fallback_any",
     replace_clones: bool = False,
     method_binding: str = "auto",
     cross_file_strategy: str = "auto",
     shared_module_name: str = "_common.py",
-    depgraph: Optional[ModuleDependencyGraph] = None,
+    depgraph: ModuleDependencyGraph | None = None,
     skip_pre_unit_closures: bool = False,
-    closure_strictness: Optional[str] = None,
+    closure_strictness: str | None = None,
 ) -> str:
     """Generates a git-apply compatible unified diff patch proposing shared helper extractions."""
     if not clones:
         return ""
-    skip_reasons: Dict[str, int] = defaultdict(int)
+    skip_reasons: dict[str, int] = defaultdict(int)
     fs_root = Path(repo_root or os.getcwd()).resolve()
     if fs_root.is_file():
         fs_root = fs_root.parent
@@ -3207,7 +3201,7 @@ def _generate_refactoring_patch_impl(
     )
     if effective_skip_closures:
         logger.debug("Generating patches in lenient closure strictness mode")
-    graph_holder: List[Optional[ModuleDependencyGraph]] = [
+    graph_holder: list[ModuleDependencyGraph | None] = [
         depgraph.copy() if depgraph is not None else None
     ]
 
@@ -3218,7 +3212,7 @@ def _generate_refactoring_patch_impl(
             graph_holder[0] = g
         return g
 
-    file_plans: Dict[Path, _FilePatchPlan] = {}
+    file_plans: dict[Path, _FilePatchPlan] = {}
 
     def _get_plan(
         file_p: Path, rel_f: str, text: str, is_new_file: bool = False
@@ -3248,7 +3242,7 @@ def _generate_refactoring_patch_impl(
         # module) to ensure O(touched_plans) = O(1) complexity per pair rather than
         # O(pairs * total_plans).
         initial_plan_keys = set(file_plans.keys())
-        plans_snapshot: Dict[Path, _PlanSnapshot] = {}
+        plans_snapshot: dict[Path, _PlanSnapshot] = {}
         graph_snapshot = graph_holder[0].copy() if graph_holder[0] is not None else None
 
         try:
@@ -3282,7 +3276,7 @@ def _generate_refactoring_patch_impl(
             orig_lines = f1_plan.orig_lines
 
             f2_raw = normalize_path_string(str(u2.get("file") or ""), strip_anchor=True)
-            f2_path: Optional[Path] = None
+            f2_path: Path | None = None
             if f2_raw:
                 f2_path, is_f2_rejected = _validate_clone_file_path(
                     f2_raw, candidate_roots
@@ -3305,7 +3299,7 @@ def _generate_refactoring_patch_impl(
             elif _is_same_file_path(f1_raw, f2_raw, repo_root=str(root)):
                 is_same_file = True
 
-            f2_plan: Optional[_FilePatchPlan] = None
+            f2_plan: _FilePatchPlan | None = None
             if is_same_file:
                 pass
             elif f2_raw:
@@ -3340,7 +3334,7 @@ def _generate_refactoring_patch_impl(
             else:
                 u2_eff = dict(u2)
 
-            f2_text: Optional[str] = (
+            f2_text: str | None = (
                 f2_plan.orig_text
                 if f2_plan is not None
                 else (f1_plan.orig_text if is_same_file else None)
@@ -3719,9 +3713,9 @@ def _generate_refactoring_patch_impl(
             base_helper = (
                 f"_shared_{base_name1}" if base_name1 == base_name2 else f"_shared_{base_name1}_{base_name2}"
             )
-            shared_p: Optional[Path] = None
-            target_host_plan: Optional[_FilePatchPlan] = None
-            target_host_text: Optional[str] = None
+            shared_p: Path | None = None
+            target_host_plan: _FilePatchPlan | None = None
+            target_host_text: str | None = None
             cross_file_action = cross_file_strategy
             if not is_same_file and cross_file_action in ("skip", "none"):
                 skip_reasons["cross-file refactoring skipped"] += 1
@@ -4037,16 +4031,7 @@ def _generate_refactoring_patch_impl(
                             tentative_dg, mod_host, host_plan.path, host_imports
                         )
 
-                    caller_evaluations: List[
-                        Tuple[
-                            _FilePatchPlan,
-                            Dict[str, Any],
-                            List[str],
-                            List[str],
-                            str,
-                            Optional[List[str]],
-                        ]
-                    ] = []
+                    caller_evaluations: list[tuple[_FilePatchPlan, dict[str, Any], list[str], list[str], str, list[str] | None]] = []
                     for c_plan, c_unit, c_tin, c_tout in callers:
                         c_mod = _derive_module_import_path(c_plan.path, import_root)
                         c_cycle = (
@@ -4367,8 +4352,8 @@ def _generate_refactoring_patch_impl(
         reason_summary = ", ".join(f"{cnt} {reason}" for reason, cnt in sorted_reasons)
         logger.info("%d clone pair(s) skipped: %s", total_skipped, reason_summary)
 
-    patch_chunks: List[str] = []
-    seen_comments: Set[str] = set()
+    patch_chunks: list[str] = []
+    seen_comments: set[str] = set()
     for plan in file_plans.values():
         chunk = _render_file_patch_plan(
             plan, replace_clones=replace_clones, repo_root=str(patch_root)
@@ -4384,16 +4369,16 @@ def _generate_refactoring_patch_impl(
 
 
 def generate_refactoring_patch(
-    clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
-    repo_root: Optional[str] = None,
+    clones: list[tuple[float, dict[str, Any], dict[str, Any]]],
+    repo_root: str | None = None,
     type_merge_strategy: str = "fallback_any",
     replace_clones: bool = False,
     method_binding: str = "auto",
     cross_file_strategy: str = "auto",
     shared_module_name: str = "_common.py",
-    depgraph: Optional[ModuleDependencyGraph] = None,
+    depgraph: ModuleDependencyGraph | None = None,
     skip_pre_unit_closures: bool = False,
-    closure_strictness: Optional[str] = None,
+    closure_strictness: str | None = None,
 ) -> str:
     """Generates a git-apply compatible unified diff patch proposing shared helper extractions."""
     return _generate_refactoring_patch_impl(
