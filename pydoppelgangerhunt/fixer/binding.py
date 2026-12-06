@@ -6,7 +6,8 @@ import ast
 import os
 from pathlib import Path
 import re
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from collections.abc import Iterable, Sequence
+from typing import Any
 
 from pydoppelgangerhunt.config import normalize_path_string, paths_match_boundary
 from pydoppelgangerhunt.fixer._df_cache import (
@@ -37,10 +38,10 @@ __all__ = [
 
 def _inspect_enclosing_node(
     source_text: str,
-    unit: Dict[str, Any],
-    node_types: Tuple[type, ...],
-    tree: Optional[ast.AST] = None,
-) -> Optional[Dict[str, Any]]:
+    unit: dict[str, Any],
+    node_types: tuple[type, ...],
+    tree: ast.AST | None = None,
+) -> dict[str, Any] | None:
     """Locates and extracts metadata for the innermost enclosing AST node of matching types."""
     res = _find_innermost_enclosing_node(source_text, unit, node_types, tree=tree)
     if not res:
@@ -61,7 +62,7 @@ def _extract_child_indentation(
     lines: Sequence[str],
     line_numbers: Iterable[int],
     parent_indent: str,
-) -> Optional[str]:
+) -> str | None:
     """Finds the indentation of the first line from line_numbers that is more indented than parent_indent."""
     for line_num in line_numbers:
         if 1 <= line_num <= len(lines):
@@ -74,9 +75,9 @@ def _extract_child_indentation(
 
 def find_enclosing_class(
     source_text: str,
-    unit: Dict[str, Any],
-    tree: Optional[ast.AST] = None,
-) -> Optional[Dict[str, Any]]:
+    unit: dict[str, Any],
+    tree: ast.AST | None = None,
+) -> dict[str, Any] | None:
     """Locates the innermost enclosing ClassDef for an AST code unit.
 
     Args:
@@ -101,9 +102,9 @@ def find_enclosing_class(
     node = meta.get("node")
     suite_indent = None
     def_start = meta.get("def_start", c_start)
-    direct_methods: Set[Tuple[int, int]] = set()
+    direct_methods: set[tuple[int, int]] = set()
     if isinstance(node, ast.ClassDef) and node.body:
-        cand_lines: List[int] = []
+        cand_lines: list[int] = []
         for stmt in node.body:
             stmt_lineno = int(getattr(stmt, "lineno", 0))
             earliest_line = stmt_lineno
@@ -135,9 +136,9 @@ def find_enclosing_class(
 
 def find_enclosing_function(
     source_text: str,
-    unit: Dict[str, Any],
-    tree: Optional[ast.AST] = None,
-) -> Optional[Dict[str, Any]]:
+    unit: dict[str, Any],
+    tree: ast.AST | None = None,
+) -> dict[str, Any] | None:
     """Locates the innermost enclosing FunctionDef/AsyncFunctionDef for an AST code unit."""
     meta = _inspect_enclosing_node(
         source_text, unit, (ast.FunctionDef, ast.AsyncFunctionDef), tree=tree
@@ -153,7 +154,7 @@ def find_enclosing_function(
     meta["is_class_method"] = any(is_decorator_named(d, "classmethod") for d in decs)
     receiver_param = None
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        all_pos = list(getattr(node.args, "posonlyargs", [])) + list(node.args.args)
+        all_pos = list(node.args.posonlyargs) + list(node.args.args)
         if all_pos:
             receiver_param = all_pos[0].arg
     meta["receiver_param"] = receiver_param
@@ -162,7 +163,7 @@ def find_enclosing_function(
 
 def _normalize_file_path(
     f_str: str,
-    repo_root: Optional[str] = None,
+    repo_root: str | None = None,
 ) -> str:
     """Normalizes a file path string to a canonical resolved POSIX path."""
     norm = normalize_path_string(f_str)
@@ -180,7 +181,7 @@ def _normalize_file_path(
 def _is_same_file_path(
     f1_str: str,
     f2_str: str,
-    repo_root: Optional[str] = None,
+    repo_root: str | None = None,
 ) -> bool:
     """Checks whether two file path strings refer to the identical file on disk."""
     if not f1_str or not f2_str:
@@ -205,8 +206,8 @@ def _is_same_file_path(
 
 
 def _is_method_of_class(
-    fn_meta: Optional[Dict[str, Any]],
-    cls_meta: Optional[Dict[str, Any]],
+    fn_meta: dict[str, Any] | None,
+    cls_meta: dict[str, Any] | None,
 ) -> bool:
     """Returns True if the function is a direct method defined inside the enclosing class."""
     if not fn_meta or not cls_meta:
@@ -223,9 +224,9 @@ def _is_method_of_class(
 
 
 def _has_receiver_reference(
-    unit: Dict[str, Any],
-    scope: Optional[Dict[str, Any]] = None,
-    repo_root: Optional[str] = None,
+    unit: dict[str, Any],
+    scope: dict[str, Any] | None = None,
+    repo_root: str | None = None,
 ) -> bool:
     """Checks if a unit actually references an instance or class receiver in its executable body."""
     target_scope = (
@@ -239,16 +240,16 @@ def _has_receiver_reference(
 
 
 def _prune_unshared_receivers(
-    inputs: List[str],
-    u1: Dict[str, Any],
-    u2: Dict[str, Any],
-    scope1: Dict[str, Any],
-    scope2: Dict[str, Any],
-    repo_root: Optional[str] = None,
-) -> List[str]:
+    inputs: list[str],
+    u1: dict[str, Any],
+    u2: dict[str, Any],
+    scope1: dict[str, Any],
+    scope2: dict[str, Any],
+    repo_root: str | None = None,
+) -> list[str]:
     """Removes receiver parameters from inputs when only one unit receives them and neither references them."""
     res = list(inputs)
-    rec_candidates: Set[str] = {"self", "cls"}
+    rec_candidates: set[str] = {"self", "cls"}
     for u in (u1, u2):
         rec_p = u.get("receiver_param")
         if rec_p:
@@ -263,7 +264,7 @@ def _prune_unshared_receivers(
     return res
 
 
-def _get_enclosing_receiver_kind(fn_info: Optional[Dict[str, Any]]) -> str:
+def _get_enclosing_receiver_kind(fn_info: dict[str, Any] | None) -> str:
     """Returns the receiver kind for an enclosing function: static, class, instance, or none."""
     if not fn_info:
         return "none"
@@ -310,9 +311,9 @@ def _unit_ast_has_async_or_yield(
     u_end: int,
     *,
     is_subroutine: bool = False,
-    u_start_col: Optional[int] = None,
-    u_end_col: Optional[int] = None,
-) -> Tuple[bool, bool]:
+    u_start_col: int | None = None,
+    u_end_col: int | None = None,
+) -> tuple[bool, bool]:
     """Detects whether AST statements within unit bounds contain yield or async operations."""
     has_yield = False
     has_await = False
@@ -320,7 +321,7 @@ def _unit_ast_has_async_or_yield(
     root_node = _find_innermost_ast_scope(
         tree, u_start, u_end, is_subroutine=is_subroutine
     )
-    stack: List[ast.AST] = [root_node]
+    stack: list[ast.AST] = [root_node]
     while stack:
         node = stack.pop()
         lineno = getattr(node, "lineno", None)
@@ -380,10 +381,10 @@ def _unit_ast_has_async_or_yield(
 
 
 def _populate_unit_receiver_metadata(
-    unit: Dict[str, Any],
-    repo_root: Optional[str] = None,
-    source_text: Optional[str] = None,
-    tree: Optional[ast.AST] = None,
+    unit: dict[str, Any],
+    repo_root: str | None = None,
+    source_text: str | None = None,
+    tree: ast.AST | None = None,
 ) -> None:
     """Populates receiver_kind, enclosing_class, and is_static on a unit from AST if absent."""
     is_expr_unit = unit.get("kind") in ("comprehension", "complex_expr")
@@ -466,7 +467,7 @@ def _populate_unit_receiver_metadata(
             unit["is_async"] = fn_is_async
 
 
-def _base_unit_name(u: Dict[str, Any]) -> str:
+def _base_unit_name(u: dict[str, Any]) -> str:
     """Extracts base function or method name from unit dictionary for helper synthesis."""
     name = str(u.get("name") or "")
     if u.get("kind") == "closure" and ":" in name:
@@ -481,8 +482,8 @@ def _base_unit_name(u: Dict[str, Any]) -> str:
 
 
 def _is_pair_in_method(
-    u1: Dict[str, Any],
-    u2: Dict[str, Any],
+    u1: dict[str, Any],
+    u2: dict[str, Any],
     *,
     method_binding: str = "auto",
     has_super: bool = False,
@@ -508,7 +509,7 @@ def _resolve_effective_binding(
     is_static: bool = False,
     receiver_kinds_differ: bool = False,
     is_in_method: bool = True,
-    receiver_kind: Optional[str] = None,
+    receiver_kind: str | None = None,
 ) -> str:
     """Resolve the effective helper binding mode ('method' vs 'module')."""
     if method_binding == "module":

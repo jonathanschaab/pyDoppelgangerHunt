@@ -9,7 +9,8 @@ from __future__ import annotations
 import ast
 import builtins
 import logging
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from collections.abc import Iterable, Sequence
+from typing import Any
 
 from pydoppelgangerhunt.fixer._df_cache import (
     _MAX_DOWNSTREAM_CACHE_SIZE,
@@ -45,14 +46,14 @@ from pydoppelgangerhunt.fixer.source import _find_innermost_enclosing_node
 
 logger = logging.getLogger(__name__)
 
-_BUILTIN_NAMES: Set[str] = set(dir(builtins))
+_BUILTIN_NAMES: set[str] = set(dir(builtins))
 
 
 def _resolve_downstream_scope_node(
     source_text: str,
-    unit: Dict[str, Any],
-    tree: Optional[ast.AST],
-) -> Optional[ast.AST]:
+    unit: dict[str, Any],
+    tree: ast.AST | None,
+) -> ast.AST | None:
     """Resolves the innermost enclosing function AST node or falls back to module scope."""
     enc = _find_innermost_enclosing_node(
         source_text, unit, (ast.FunctionDef, ast.AsyncFunctionDef), tree=tree
@@ -66,11 +67,11 @@ def _find_enclosing_loops(
     scope_node: ast.AST,
     u_start: int,
     u_end: int,
-    u_start_col: Optional[int] = None,
-) -> List[Tuple[int, int]]:
+    u_start_col: int | None = None,
+) -> list[tuple[int, int]]:
     """Detects loops enclosing the unit boundaries for loop-carried dependence analysis."""
-    def _compute() -> List[Tuple[int, int, int]]:
-        loops: List[Tuple[int, int, int]] = []
+    def _compute() -> list[tuple[int, int, int]]:
+        loops: list[tuple[int, int, int]] = []
         for node in ast.walk(scope_node):
             if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
                 l_start = getattr(node, "lineno", None) or 0
@@ -150,7 +151,7 @@ def _stmts_enclose_unit(stmts: Sequence[ast.stmt], u_start: int, u_end: int) -> 
     return s_start <= u_start and u_end <= s_end
 
 
-def _nodes_load_any_name(nodes: Iterable[ast.AST], names: Set[str]) -> bool:
+def _nodes_load_any_name(nodes: Iterable[ast.AST], names: set[str]) -> bool:
     """Checks whether any AST node in the sequence loads one of the given variable names."""
     for node in nodes:
         for sub in ast.walk(node):
@@ -165,10 +166,10 @@ def _nodes_load_any_name(nodes: Iterable[ast.AST], names: Set[str]) -> bool:
 
 def _get_scope_try_and_with_blocks(
     scope_node: ast.AST,
-) -> List[ast.AST]:
+) -> list[ast.AST]:
     """Caches all Try, TryStar, With, and AsyncWith blocks within scope."""
-    def _compute() -> List[ast.AST]:
-        blocks: List[ast.AST] = []
+    def _compute() -> list[ast.AST]:
+        blocks: list[ast.AST] = []
         for node in ast.walk(scope_node):
             if node is scope_node:
                 continue
@@ -187,13 +188,13 @@ def _execute_read_pass(
     visitor_cls: type,
     u_start: int,
     u_end: int,
-    u_end_col: Optional[int],
-    candidates: Optional[Set[str]],
-    enclosing_loops: Sequence[Tuple[int, int]],
+    u_end_col: int | None,
+    candidates: set[str] | None,
+    enclosing_loops: Sequence[tuple[int, int]],
     pass_mode: _VisitorPassMode,
     is_module: bool,
-    u_start_col: Optional[int] = None,
-) -> Set[str]:
+    u_start_col: int | None = None,
+) -> set[str]:
     """Runs a downstream read visitor pass over a scope node and returns loaded names."""
     visitor = visitor_cls(
         u_start,
@@ -216,9 +217,9 @@ def _execute_read_pass(
 def _scope_reads_outputs_after_line(
     scope_node: ast.AST,
     line: int,
-    outputs: Set[str],
-    end_col: Optional[int] = None,
-    start_line: Optional[int] = None,
+    outputs: set[str],
+    end_col: int | None = None,
+    start_line: int | None = None,
 ) -> bool:
     """Checks whether any statement in the scope loads outputs after the given line,
     including loop-carried reads if the statement sits inside an enclosing loop."""
@@ -282,7 +283,7 @@ def _compound_stmt_reads_outputs_after(
     scope_node: ast.AST,
     node: ast.AST,
     stmts: Sequence[ast.AST],
-    outputs: Set[str],
+    outputs: set[str],
 ) -> bool:
     """Checks whether outputs are read downstream of an enclosing compound statement."""
     end_raw = getattr(node, "end_lineno", None)
@@ -303,10 +304,10 @@ def _compound_stmt_reads_outputs_after(
 
 
 def _enclosing_try_reads_outputs(
-    scope_node: Optional[ast.AST],
+    scope_node: ast.AST | None,
     u_start: int,
     u_end: int,
-    outputs: Set[str],
+    outputs: set[str],
 ) -> bool:
     """Returns True if unit is inside an enclosing try, else, or except block whose
     handlers/finally read outputs, or whose handlers fall through and outputs are read
@@ -355,7 +356,7 @@ def _enclosing_try_reads_outputs(
                 # If unit is inside try body, exceptions during execution jump to handlers.
                 # If handlers read needed outputs, reject.
                 if in_body:
-                    handler_nodes: List[ast.AST] = []
+                    handler_nodes: list[ast.AST] = []
                     for handler in handlers:
                         handler_nodes.extend(getattr(handler, "body", []))
                         if getattr(handler, "type", None):
@@ -385,9 +386,9 @@ def _enclosing_try_reads_outputs(
 
 
 def _merge_pre_unit_closure_reads(
-    loaded: Set[str],
-    pre_unit_captured_reads: Set[str],
-    candidates: Optional[Set[str]],
+    loaded: set[str],
+    pre_unit_captured_reads: set[str],
+    candidates: set[str] | None,
 ) -> None:
     """Merges escaping pre-unit closure free reads into live downstream names fail-closed."""
     if candidates is not None:
@@ -409,14 +410,14 @@ def _merge_pre_unit_closure_reads(
 
 def collect_downstream_read_names(
     source_text: str,
-    unit: Dict[str, Any],
-    candidates: Optional[Set[str]] = None,
+    unit: dict[str, Any],
+    candidates: set[str] | None = None,
     *,
-    tree: Optional[ast.AST] = None,
+    tree: ast.AST | None = None,
     skip_pre_unit_closures: bool = False,
-    source_digest: Optional[str] = None,
-    unit_inputs: Optional[Set[str]] = None,
-) -> Optional[Set[str]]:
+    source_digest: str | None = None,
+    unit_inputs: set[str] | None = None,
+) -> set[str] | None:
     """Identifies variable names loaded downstream of a unit within its lexical execution scope.
 
     Module-Level Fallback:
@@ -454,7 +455,7 @@ def collect_downstream_read_names(
             effective_tree = _get_or_parse_tree(source_text, source_digest=source_digest)
 
         u_end_col = _extract_unit_end_col(unit)
-        scope_node: Optional[ast.AST] = None
+        scope_node: ast.AST | None = None
         if u_end_col is None:
             scope_node = _resolve_downstream_scope_node(source_text, unit, effective_tree)
             if scope_node is None:
@@ -499,7 +500,7 @@ def collect_downstream_read_names(
         )
 
         if skip_pre_unit_closures:
-            pre_unit_captured_reads: Set[str] = set()
+            pre_unit_captured_reads: set[str] = set()
             with _downstream_cache_lock:
                 if not _warned_lenient_closure[0]:
                     _warned_lenient_closure[0] = True
@@ -541,7 +542,7 @@ def collect_downstream_read_names(
             visitor.visit(stmt)
 
         loaded = set(visitor.loaded)
-        loop_visitor: Optional[_DownstreamReadVisitor] = None
+        loop_visitor: _DownstreamReadVisitor | None = None
         if enclosing_loops:
             loop_visitor = _DownstreamReadVisitor(
                 u_start,
@@ -609,7 +610,7 @@ def collect_downstream_read_names(
 
 
 def has_async_generator_delegation_hazard(
-    *scopes: Optional[Dict[str, Any]],
+    *scopes: dict[str, Any] | None,
     has_outputs: bool = False,
 ) -> bool:
     """Checks whether scopes represent an async generator that cannot safely be delegated

@@ -6,7 +6,8 @@ import ast
 import difflib
 import re
 import typing
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from collections.abc import Sequence
+from typing import Any
 
 from pydoppelgangerhunt.config import normalize_path_string
 from pydoppelgangerhunt.reporters import extract_unit_source_code
@@ -52,9 +53,9 @@ _ASSIGN_STMT_RE = re.compile(
 
 
 def _attach_pragmas(
-    lines: List[str],
-    pragmas: Sequence[Dict[str, Any]],
-) -> List[str]:
+    lines: list[str],
+    pragmas: Sequence[dict[str, Any]],
+) -> list[str]:
     """Attaches extracted boundary pragmas (# type: ignore, # noqa) to lines if not present."""
     result = list(lines)
     for p in pragmas:
@@ -78,7 +79,7 @@ def _node_references_name(node: ast.AST, name: str) -> bool:
         return True
 
 
-def _parse_dedented_stmts(raw_text: str) -> List[ast.stmt]:
+def _parse_dedented_stmts(raw_text: str) -> list[ast.stmt]:
     """Parses a raw source block into AST statements, handling column-0 multiline strings."""
     dedented = dedent_source_text(raw_text)
     stripped = dedented.strip()
@@ -98,7 +99,7 @@ def _parse_dedented_stmts(raw_text: str) -> List[ast.stmt]:
     return []
 
 
-def _strip_stmt_target_lines(lines: Sequence[str]) -> List[str]:
+def _strip_stmt_target_lines(lines: Sequence[str]) -> list[str]:
     """Strips assignment targets from statement lines to yield clean expression lines."""
     try:
         parsed = _parse_dedented_stmts("\n".join(lines))
@@ -124,7 +125,7 @@ def _strip_stmt_target_lines(lines: Sequence[str]) -> List[str]:
     return list(lines)
 
 
-def _extract_augassign_unreferenced_target(lines: Sequence[str]) -> Optional[str]:
+def _extract_augassign_unreferenced_target(lines: Sequence[str]) -> str | None:
     """Extracts target identifier of an AugAssign statement if not referenced in its RHS value."""
     try:
         parsed = _parse_dedented_stmts("\n".join(lines))
@@ -138,7 +139,7 @@ def _extract_augassign_unreferenced_target(lines: Sequence[str]) -> Optional[str
     return None
 
 
-def _is_subline_unit(unit: Dict[str, Any]) -> bool:
+def _is_subline_unit(unit: dict[str, Any]) -> bool:
     """Returns True if the unit represents a sub-line token span rather than a whole statement."""
     return any(
         unit.get(k) is not None
@@ -146,7 +147,7 @@ def _is_subline_unit(unit: Dict[str, Any]) -> bool:
     )
 
 
-def _align_pair_expr_kinds(u1: Dict[str, Any], u2: Dict[str, Any]) -> bool:
+def _align_pair_expr_kinds(u1: dict[str, Any], u2: dict[str, Any]) -> bool:
     """Aligns missing expression unit kinds across a clone pair or returns False on conflict."""
     k1_expr = u1.get("kind") in ("comprehension", "complex_expr")
     k2_expr = u2.get("kind") in ("comprehension", "complex_expr")
@@ -159,7 +160,7 @@ def _align_pair_expr_kinds(u1: Dict[str, Any], u2: Dict[str, Any]) -> bool:
     return True
 
 
-def _is_valid_expr_unit_lines(unit: Dict[str, Any], lines: Sequence[str]) -> bool:
+def _is_valid_expr_unit_lines(unit: dict[str, Any], lines: Sequence[str]) -> bool:
     """Checks that a whole-line expression unit parses to a supported single-statement form."""
     if _is_subline_unit(unit):
         return True
@@ -174,10 +175,10 @@ def _is_valid_expr_unit_lines(unit: Dict[str, Any], lines: Sequence[str]) -> boo
     return False
 
 
-def _indent_code_lines(lines: Sequence[str], prefix: str) -> List[str]:
+def _indent_code_lines(lines: Sequence[str], prefix: str) -> list[str]:
     """Indents code lines by prefix while leaving multiline string continuation lines untouched."""
     cont_lines = _find_multiline_string_continuation_lines("\n".join(lines))
-    out: List[str] = []
+    out: list[str] = []
     for idx, ln in enumerate(lines, start=1):
         if idx in cont_lines:
             out.append(ln)
@@ -192,7 +193,7 @@ def _indent_code_lines(lines: Sequence[str], prefix: str) -> List[str]:
 
 def _extract_stmt_lhs_and_rhs_nodes(
     stmt: ast.AST,
-) -> Tuple[List[ast.AST], Optional[ast.AST]]:
+) -> tuple[list[ast.AST], ast.AST | None]:
     """Extracts LHS target/annotation AST nodes and the RHS value node from a parsed AST statement."""
     if isinstance(stmt, ast.Assign) and stmt.value is not None:
         return list(stmt.targets), stmt.value
@@ -209,7 +210,7 @@ def _extract_stmt_lhs_and_rhs_nodes(
 
 def _extract_lhs_and_rhs_nodes(
     lines: Sequence[str],
-) -> Tuple[List[ast.AST], Optional[ast.AST]]:
+) -> tuple[list[ast.AST], ast.AST | None]:
     """Extracts LHS target/annotation AST nodes and the RHS value node from an assignment or expression."""
     try:
         parsed = _parse_dedented_stmts("\n".join(lines))
@@ -221,8 +222,8 @@ def _extract_lhs_and_rhs_nodes(
 
 
 def _extract_unreferenced_lhs_loads(
-    lines_or_stmt: Union[Sequence[str], ast.AST],
-) -> Set[str]:
+    lines_or_stmt: Sequence[str] | ast.AST,
+) -> set[str]:
     """Extracts identifiers loaded in an assignment LHS or annotation but not referenced in RHS."""
     if isinstance(lines_or_stmt, ast.AST):
         lhs_nodes, rhs_node = _extract_stmt_lhs_and_rhs_nodes(lines_or_stmt)
@@ -245,7 +246,7 @@ def _order_inputs_by_rhs_loads(
     candidates: Sequence[str],
     rhs_node: ast.AST,
     receiver_names: Sequence[str] = ("self", "cls", "this", "klass"),
-) -> List[str]:
+) -> list[str]:
     """Orders input identifiers by their first free-load appearance in rhs_node, keeping receivers first."""
     try:
         rhs_visitor = _OuterExprVisitor()
@@ -268,10 +269,10 @@ def _order_inputs_by_rhs_loads(
 
 
 def _prune_unreferenced_lhs_scope(
-    unit: Dict[str, Any],
-    scope_dict: Dict[str, Any],
+    unit: dict[str, Any],
+    scope_dict: dict[str, Any],
     lines: Sequence[str],
-) -> Set[str]:
+) -> set[str]:
     """Prunes LHS-only loaded identifiers and receiver attributes for whole-line expr units."""
     if _is_subline_unit(unit) or unit.get("kind") not in (
         "comprehension",
@@ -379,10 +380,10 @@ def _prune_unreferenced_lhs_scope(
 
 
 def _prune_pair_lhs_and_augassign_scopes(
-    u1: Dict[str, Any],
-    u2: Dict[str, Any],
-    scope1: Dict[str, Any],
-    scope2: Dict[str, Any],
+    u1: dict[str, Any],
+    u2: dict[str, Any],
+    scope1: dict[str, Any],
+    scope2: dict[str, Any],
     lines1: Sequence[str],
     lines2: Sequence[str],
 ) -> bool:
@@ -412,15 +413,15 @@ def _prune_pair_lhs_and_augassign_scopes(
 
 
 def _format_call_arguments(
-    inputs: List[str],
-    param_details: List[Dict[str, Any]],
-    receiver_to_omit: Optional[str] = None,
-    target_inputs: Optional[List[str]] = None,
+    inputs: list[str],
+    param_details: list[dict[str, Any]],
+    receiver_to_omit: str | None = None,
+    target_inputs: list[str] | None = None,
     *,
     positional_target_map: bool = False,
 ) -> str:
     """Formats argument strings for helper call sites, preserving keyword-only, vararg, and kwarg syntax."""
-    param_map: Dict[str, str] = {
+    param_map: dict[str, str] = {
         p["name"].lstrip("*"): p.get("kind", "pos") for p in param_details
     }
     sorted_inputs = sorted(inputs, key=lambda v: _rank_param_kind(v, param_map))
@@ -428,13 +429,13 @@ def _format_call_arguments(
         if not positional_target_map and set(inputs) == set(target_inputs):
             inp_to_target = {k: k for k in inputs}
         else:
-            inp_to_target = dict(zip(inputs, target_inputs))
+            inp_to_target = dict(zip(inputs, target_inputs, strict=True))
         sorted_targets = [inp_to_target.get(k, k) for k in sorted_inputs]
     else:
         sorted_targets = sorted_inputs
 
-    formatted_args: List[str] = []
-    for h_var, t_var in zip(sorted_inputs, sorted_targets):
+    formatted_args: list[str] = []
+    for h_var, t_var in zip(sorted_inputs, sorted_targets, strict=True):
         clean_h = h_var.lstrip("*")
         clean_t = t_var.lstrip("*")
         if receiver_to_omit and (
@@ -458,9 +459,9 @@ def _format_call_arguments(
 
 def _advance_quote_state(
     char: str,
-    active_quote: Optional[str],
+    active_quote: str | None,
     escaped: bool,
-) -> Tuple[Optional[str], bool]:
+) -> tuple[str | None, bool]:
     """Updates quote tracking state for a single character."""
     if active_quote:
         if escaped:
@@ -475,7 +476,7 @@ def _advance_quote_state(
     return None, False
 
 
-_MATCHING_BRACKETS: Dict[str, str] = {"]": "[", ")": "(", "}": "{"}
+_MATCHING_BRACKETS: dict[str, str] = {"]": "[", ")": "(", "}": "{"}
 
 
 def _split_delimited_type_string(
@@ -484,12 +485,12 @@ def _split_delimited_type_string(
     *,
     require_balanced: bool = True,
     allow_empty: bool = False,
-) -> List[str]:
+) -> list[str]:
     """Splits a type string by a top-level delimiter, respecting brackets and quotes."""
-    chunks: List[str] = []
-    current: List[str] = []
-    bracket_stack: List[str] = []
-    active_quote: Optional[str] = None
+    chunks: list[str] = []
+    current: list[str] = []
+    bracket_stack: list[str] = []
+    active_quote: str | None = None
     escaped = False
     has_imbalance = False
     for char in text:
@@ -524,14 +525,14 @@ def _split_delimited_type_string(
     return chunks
 
 
-def _split_type_args(type_str: str) -> List[str]:
+def _split_type_args(type_str: str) -> list[str]:
     """Splits top-level arguments of a generic type string, respecting brackets and quotes."""
     cleaned = type_str.strip()
     if not cleaned.endswith("]") or "[" not in cleaned:
         return []
     bracket_idx = cleaned.find("[")
     depth = 0
-    active_quote: Optional[str] = None
+    active_quote: str | None = None
     escaped = False
     for idx in range(bracket_idx, len(cleaned)):
         ch = cleaned[idx]
@@ -560,17 +561,17 @@ def _split_type_args(type_str: str) -> List[str]:
     ]
 
 
-def _split_pipe_union_args(type_str: str) -> List[str]:
+def _split_pipe_union_args(type_str: str) -> list[str]:
     """Splits top-level pipe-separated types outside brackets and quotes."""
     return _split_delimited_type_string(
         type_str, "|", require_balanced=False, allow_empty=False
     )
 
 
-def _flatten_union_args(args: Sequence[str]) -> List[str]:
+def _flatten_union_args(args: Sequence[str]) -> list[str]:
     """Flattens nested Union, typing.Union, and Optional parameter types into a
     flat argument list."""
-    flattened: List[str] = []
+    flattened: list[str] = []
     for a in args:
         if (
             a.startswith(("Union[", "typing.Union[", "typing_extensions.Union["))
@@ -586,7 +587,7 @@ def _flatten_union_args(args: Sequence[str]) -> List[str]:
     return flattened
 
 
-def _format_union_or_optional(unique_parts: List[str]) -> str:
+def _format_union_or_optional(unique_parts: list[str]) -> str:
     """Formats unique union arguments, converting None unions to Optional."""
     if not unique_parts:
         return ""
@@ -614,7 +615,7 @@ def _is_single_quoted_literal(text: str) -> bool:
     """Returns True if text is wrapped in a single pair of outer quotes closing at the end."""
     if len(text) < 2 or text[0] not in ("'", '"') or text[-1] != text[0]:
         return False
-    active_quote: Optional[str] = None
+    active_quote: str | None = None
     escaped = False
     for idx, ch in enumerate(text):
         active_quote, escaped = _advance_quote_state(ch, active_quote, escaped)
@@ -623,7 +624,7 @@ def _is_single_quoted_literal(text: str) -> bool:
     return False
 
 
-def _normalize_pipe_unions(type_str: Optional[str]) -> str:
+def _normalize_pipe_unions(type_str: str | None) -> str:
     """Normalizes PEP 604 pipe unions (A | B) to typing.Union[A, B] syntax.
 
     Recursively converts stringified annotations (PEP 563) while preserving literal
@@ -650,7 +651,7 @@ def _normalize_pipe_unions(type_str: Optional[str]) -> str:
         bracket_idx = cleaned.find("[")
         prefix = cleaned[:bracket_idx].strip()
         depth = 0
-        active_quote: Optional[str] = None
+        active_quote: str | None = None
         escaped = False
         closes_at_end = False
         for idx in range(bracket_idx, len(cleaned)):
@@ -709,7 +710,7 @@ def _strip_container_module_prefix(type_str: str) -> str:
     return type_str
 
 
-def _unwrap_iterable_item_type(type_str: str) -> Optional[str]:
+def _unwrap_iterable_item_type(type_str: str) -> str | None:
     """Unwraps the yielded element type from an iterable or union-of-iterables type."""
     norm_t = _normalize_pipe_unions(type_str)
     if not norm_t:
@@ -721,7 +722,7 @@ def _unwrap_iterable_item_type(type_str: str) -> Optional[str]:
         union_args = _split_type_args(norm_t)
         if not union_args:
             return None
-        unwrapped_members: List[str] = []
+        unwrapped_members: list[str] = []
         for arg in union_args:
             unwrapped = _unwrap_iterable_item_type(arg)
             if unwrapped is None:
@@ -735,10 +736,10 @@ def _unwrap_iterable_item_type(type_str: str) -> Optional[str]:
     target_t = _strip_container_module_prefix(norm_t)
     prefixes = (
         "Iterator[", "Iterable[", "Generator[", "List[", "Sequence[", "Set[",
-        "Tuple[", "Dict[", "Collection[", "Mapping[", "MutableMapping[",
-        "DefaultDict[", "OrderedDict[", "list[", "set[", "tuple[", "dict[",
-        "defaultdict[", "mapping[", "mutablemapping[", "sequence[", "iterable[",
-        "iterator[", "collection[",
+        "FrozenSet[", "Tuple[", "Dict[", "Collection[", "Mapping[", "MutableMapping[",
+        "DefaultDict[", "OrderedDict[", "list[", "set[", "frozenset[", "tuple[",
+        "dict[", "frozendict[", "defaultdict[", "mapping[", "mutablemapping[",
+        "sequence[", "iterable[", "iterator[", "collection[",
     )
 
     for prefix in prefixes:
@@ -761,7 +762,7 @@ def _unwrap_iterable_item_type(type_str: str) -> Optional[str]:
     return None
 
 
-def _merge_types(t1: Optional[str], t2: Optional[str], strategy: str) -> str:
+def _merge_types(t1: str | None, t2: str | None, strategy: str) -> str:
     """Merges two type annotations according to the specified merge strategy."""
     if t1 and t2:
         if t1 == t2:
@@ -773,13 +774,13 @@ def _merge_types(t1: Optional[str], t2: Optional[str], strategy: str) -> str:
     return _normalize_pipe_unions(res) if res != "Any" else "Any"
 
 
-TYPING_SYMBOLS: Set[str] = set(typing.__all__)
+TYPING_SYMBOLS: set[str] = set(typing.__all__)
 
 
-def _extract_required_typing_imports(signature_or_func_text: str) -> List[str]:
+def _extract_required_typing_imports(signature_or_func_text: str) -> list[str]:
     """Identifies typing symbols referenced in type annotations via AST inspection."""
     text = signature_or_func_text.strip()
-    tree: Optional[ast.AST] = None
+    tree: ast.AST | None = None
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError, UnicodeDecodeError, RecursionError, MemoryError):
@@ -811,10 +812,10 @@ def _extract_required_typing_imports(signature_or_func_text: str) -> List[str]:
         or type(n).__name__ == "TypeAlias"
         for n in ast.walk(tree)
     )
-    needed: Set[str] = set()
-    tp_names: Set[str] = set()
+    needed: set[str] = set()
+    tp_names: set[str] = set()
     for node in ast.walk(tree):
-        annotations: List[ast.AST] = []
+        annotations: list[ast.AST] = []
         for tp in getattr(node, "type_params", ()):
             tp_name = getattr(tp, "name", None)
             if isinstance(tp_name, str):
@@ -853,23 +854,23 @@ def _extract_required_typing_imports(signature_or_func_text: str) -> List[str]:
 
 def _format_helper_parameters(
     inputs: Sequence[str],
-    meta1: Dict[str, Any],
-    meta2: Dict[str, Any],
+    meta1: dict[str, Any],
+    meta2: dict[str, Any],
     *,
     effective_binding: str,
     is_static_clone: bool,
     is_class_receiver: bool,
     type_merge_strategy: str,
-    inputs2: Optional[Sequence[str]] = None,
-    receiver_param: Optional[str] = None,
+    inputs2: Sequence[str] | None = None,
+    receiver_param: str | None = None,
     positional_target_map: bool = False,
-) -> List[str]:
+) -> list[str]:
     """Formats helper function parameters with type annotations and default values."""
-    params: List[str] = []
+    params: list[str] = []
     seen_kwonly = False
 
     # Extract parameter descriptors
-    descriptors: List[Dict[str, Any]] = []
+    descriptors: list[dict[str, Any]] = []
     use_positional_meta2 = bool(
         inputs2 is not None
         and len(inputs2) == len(inputs)
@@ -905,7 +906,7 @@ def _format_helper_parameters(
     secondary_receiver = "self" if is_class_receiver else "cls"
     all_receivers = {primary_receiver, "self", "cls", "this", "klass"}
 
-    def _kind_rank(desc: Dict[str, Any]) -> Tuple[int, int]:
+    def _kind_rank(desc: dict[str, Any]) -> tuple[int, int]:
         var = desc["var"]
         kind = desc["kind"]
         if var == primary_receiver:
@@ -992,17 +993,17 @@ def _wrap_conditional_optional(type_str: str, is_conditional: bool) -> str:
 
 
 def _infer_outputs_return_type(
-    helper_outputs: List[str],
-    conditional_outs: Set[str],
-    meta1: Dict[str, Any],
-    meta2: Dict[str, Any],
+    helper_outputs: list[str],
+    conditional_outs: set[str],
+    meta1: dict[str, Any],
+    meta2: dict[str, Any],
     type_merge_strategy: str = "fallback_any",
     resolved_ret: str = "Any",
-    outputs2: Optional[List[str]] = None,
-) -> Optional[str]:
+    outputs2: list[str] | None = None,
+) -> str | None:
     """Infers the aggregated return type annotation for helper outputs."""
     if len(helper_outputs) >= 2:
-        out_types: List[str] = []
+        out_types: list[str] = []
         for idx, out_var in enumerate(helper_outputs):
             t1 = meta1.get(out_var, {}).get("type")
             if outputs2 and idx < len(outputs2):
@@ -1048,17 +1049,17 @@ def _infer_outputs_return_type(
 
 def _infer_helper_return_type(
     resolved_ret: str,
-    helper_outputs: List[str],
-    conditional_outs: Set[str],
-    scope: Dict[str, Any],
-    meta1: Dict[str, Any],
-    meta2: Dict[str, Any],
+    helper_outputs: list[str],
+    conditional_outs: set[str],
+    scope: dict[str, Any],
+    meta1: dict[str, Any],
+    meta2: dict[str, Any],
     *,
     type_merge_strategy: str = "fallback_any",
     is_async: bool = False,
-    is_subroutine: Optional[bool] = None,
-    unit_kind: Optional[str] = None,
-    outputs2: Optional[List[str]] = None,
+    is_subroutine: bool | None = None,
+    unit_kind: str | None = None,
+    outputs2: list[str] | None = None,
 ) -> str:
     """Infers the return type annotation for a synthesized shared helper function."""
     resolved_ret = _normalize_pipe_unions(resolved_ret)
@@ -1200,8 +1201,8 @@ def _infer_helper_return_type(
 
 def _format_helper_docstring(
     call_target: str,
-    helper_outputs: List[str],
-    scope: Dict[str, Any],
+    helper_outputs: list[str],
+    scope: dict[str, Any],
     *,
     is_async: bool = False,
     doc_indent: str = "    ",
@@ -1241,7 +1242,7 @@ def _format_helper_docstring(
     return "\n".join(docstring_lines)
 
 
-def _extract_probe_active_idents(probe_src: str, return_type: str) -> Set[str]:
+def _extract_probe_active_idents(probe_src: str, return_type: str) -> set[str]:
     """Extracts referenced AST Name identifiers and annotation string-constant identifiers."""
     try:
         probe_tree = ast.parse(probe_src)
@@ -1279,29 +1280,29 @@ def _extract_probe_active_idents(probe_src: str, return_type: str) -> Set[str]:
 
 
 def synthesize_shared_helper_code(
-    u1: Dict[str, Any],
-    u2: Dict[str, Any],
+    u1: dict[str, Any],
+    u2: dict[str, Any],
     type_merge_strategy: str = "fallback_any",
     include_imports: bool = False,
     preserve_pragmas: bool = True,
     method_binding: str = "auto",
     indent: str = "",
     is_static: bool = False,
-    receiver_kind: Optional[str] = None,
-    step: Optional[str] = None,
-    repo_root: Optional[str] = None,
-    helper_name: Optional[str] = None,
-    source_text1: Optional[str] = None,
-    source_text2: Optional[str] = None,
-    tree1: Optional[ast.AST] = None,
-    tree2: Optional[ast.AST] = None,
+    receiver_kind: str | None = None,
+    step: str | None = None,
+    repo_root: str | None = None,
+    helper_name: str | None = None,
+    source_text1: str | None = None,
+    source_text2: str | None = None,
+    tree1: ast.AST | None = None,
+    tree2: ast.AST | None = None,
     skip_pre_unit_closures: bool = False,
-    closure_strictness: Optional[str] = None,
-    outputs: Optional[List[str]] = None,
-    outputs2: Optional[List[str]] = None,
-    scope1: Optional[Dict[str, Any]] = None,
-    scope2: Optional[Dict[str, Any]] = None,
-    scope: Optional[Dict[str, Any]] = None,
+    closure_strictness: str | None = None,
+    outputs: list[str] | None = None,
+    outputs2: list[str] | None = None,
+    scope1: dict[str, Any] | None = None,
+    scope2: dict[str, Any] | None = None,
+    scope: dict[str, Any] | None = None,
 ) -> str:
     """Synthesizes a proposed shared helper function stub from two clone units.
 
@@ -1351,8 +1352,8 @@ def synthesize_shared_helper_code(
 
     orig_lines1 = list(lines1)
     orig_lines2 = list(lines2)
-    pragmas1: List[Dict[str, Any]] = []
-    pragmas2: List[Dict[str, Any]] = []
+    pragmas1: list[dict[str, Any]] = []
+    pragmas2: list[dict[str, Any]] = []
     if preserve_pragmas:
         raw1 = "\n".join(orig_lines1)
         raw2 = "\n".join(orig_lines2)
@@ -1371,7 +1372,7 @@ def synthesize_shared_helper_code(
 
     # Find common lines using difflib matching
     matcher = difflib.SequenceMatcher(None, lines1, lines2)
-    common_lines: List[str] = []
+    common_lines: list[str] = []
     for tag, i1, i2, _, _ in matcher.get_opcodes():
         if tag == "equal":
             common_lines.extend(lines1[i1:i2])
@@ -1383,10 +1384,10 @@ def synthesize_shared_helper_code(
         common_lines = _attach_pragmas(common_lines, pragmas1 + pragmas2)
 
     def _resolve_tree(
-        given_tree: Optional[ast.AST],
-        given_src: Optional[str],
-        unit: Dict[str, Any],
-    ) -> Optional[ast.AST]:
+        given_tree: ast.AST | None,
+        given_src: str | None,
+        unit: dict[str, Any],
+    ) -> ast.AST | None:
         if given_tree is not None:
             return given_tree
         raw_text = given_src or _load_unit_file_text(unit, repo_root=repo_root)
@@ -1401,7 +1402,7 @@ def synthesize_shared_helper_code(
     has_precomputed_scopes = (
         scope1 is not None and scope2 is not None and scope is not None
     )
-    scopes: List[Dict[str, Any]] = []
+    scopes: list[dict[str, Any]] = []
     for u_item, s_text, t_item, pre_s in (
         (u1, source_text1, tree1, scope1),
         (u2, source_text2, tree2, scope2),
@@ -1469,7 +1470,7 @@ def synthesize_shared_helper_code(
 
     inputs = list(scope["inputs"])
 
-    def _unit_receiver_kind(u: Dict[str, Any], u_scope: Dict[str, Any]) -> str:
+    def _unit_receiver_kind(u: dict[str, Any], u_scope: dict[str, Any]) -> str:
         if u.get("receiver_kind"):
             return str(u["receiver_kind"])
         if "receiver_kind" in u and u.get("receiver_kind") is None:
@@ -1605,7 +1606,7 @@ def synthesize_shared_helper_code(
         return ""
     is_sub = is_sub1
 
-    eff_outputs: List[str]
+    eff_outputs: list[str]
     if outputs is not None and outputs2 is not None:
         eff_outputs, u2_outs = list(outputs), list(outputs2)
     else:
@@ -1640,7 +1641,7 @@ def synthesize_shared_helper_code(
     if len(eff_outputs) == len(u2_outs):
         filtered_pairs = [
             (v1, v2)
-            for v1, v2 in zip(eff_outputs, u2_outs)
+            for v1, v2 in zip(eff_outputs, u2_outs, strict=True)
             if v1 not in g1
             and v1 not in nl1
             and v2 not in g1
@@ -1682,7 +1683,7 @@ def synthesize_shared_helper_code(
     ]
 
     # Prepend scope modifiers and conditional variable initializations to preserve runtime safety
-    prefix_stmts: List[str] = []
+    prefix_stmts: list[str] = []
     if scope.get("globals"):
         g_vars = sorted(set(scope["globals"]))
         if not any(ln.strip().startswith("global ") for ln in common_lines):
@@ -1706,7 +1707,7 @@ def synthesize_shared_helper_code(
     if u1.get("kind") in ("comprehension", "complex_expr"):
         if not has_trailing_return:
             full_code = "\n".join(common_lines).strip()
-            stripped_expr: Optional[str] = None
+            stripped_expr: str | None = None
             try:
                 parsed_body = _parse_dedented_stmts("\n".join(common_lines))
                 if len(parsed_body) > 1:
@@ -1830,7 +1831,7 @@ def synthesize_shared_helper_code(
         active_idents = common_tp_idents | _extract_probe_active_idents(
             probe_src, return_type
         )
-        kept_tps: List[str] = []
+        kept_tps: list[str] = []
         while True:
             next_tps = [
                 tp
@@ -1866,7 +1867,7 @@ def synthesize_shared_helper_code(
 
     if include_imports:
         needed_typing = _extract_required_typing_imports(helper_def)
-        import_header_parts: List[str] = []
+        import_header_parts: list[str] = []
         if needed_typing:
             import_header_parts.append(f"from typing import {', '.join(sorted(needed_typing))}")
         for loc_imp in scope.get("local_imports", []):

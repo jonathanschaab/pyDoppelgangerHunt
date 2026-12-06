@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Python 3.15 Support**: Added Python 3.15 to the CI test matrix and package Trove classifiers,
+  guarded PEP 798 `ast.DictComp` unpacking (`{**d for d in dicts}`, where `value` is `None`)
+  across scope, dataflow, and patch AST visitors, preserved PEP 810 explicit `lazy import` /
+  `lazy from ... import` statements during import extraction and emitted distinct `LazyImport` /
+  `LazyImportFrom` AST tokens, and recognized PEP 814 `frozendict` as an eager generator-expression
+  consumer (when present in `builtins`) and unwrappable mapping annotation (`frozendict[K, V]`,
+  alongside `frozenset[T]` / `FrozenSet[T]`).
 - **Closure Strictness Modes (`--closure-strictness {strict,lenient,fail_closed,fast,skip}`)**:
   User-facing CLI flag and configuration setting (`closure_strictness` in `pyproject.toml`) to
   select closure strictness during generator subroutine refactoring (`strict` / `fail_closed`
@@ -35,6 +42,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compiler stages.
 
 ### Changed
+- **BREAKING** - **Minimum Python Version Raised to 3.10**: Dropped support for end-of-life
+  Python 3.9 (`requires-python = ">=3.10"`). Removed Python 3.9 from the CI matrix and Trove
+  classifiers, removed redundant `python_version >= '3.10'` markers and `min_python = "3.10"`
+  gate guards for `deptry` and `pip-audit`, replaced dynamic Python 3.9 `ast.Match*` / `match_case`
+  / `NamedExpr` / `posonlyargs` compatibility workarounds and `# pragma: no cover (py310+)`
+  exclusions with direct typed `ast` checks and `match`/`case` dispatch, included `ast.Match`
+  in module-level conditional import scanning (clamping module helper insertion ahead of eager
+  module-level call sites across `match`, `if`, `try`, `with`, and trailing imports while skipping
+  extractions whose eager helper headers depend on names bound, referenced, or mutated in the
+  statements the helper is moved ahead of), added `strict=True` to equal-length `zip()` calls,
+  added `slots=True` to dataclasses (`CanonicalPath`, `EffectiveScanConfig`, and internal baseline
+  context dataclasses), and modernized source, script, and test type annotations to PEP 585 /
+  PEP 604 syntax (`UnitDict` typed with `typing.TypeAlias`). Synthesized helper annotations
+  continue normalizing unions to `typing.Union` / `typing.Optional` so quoted forward references
+  remain runtime-safe on Python 3.10–3.13 without `from __future__ import annotations`.
+  **Migration**: Upgrade runtime environments to Python 3.10 or newer (3.10–3.15).
 - **Scoped Subroutine Colon Fallback**: Restricted colon detection in unit names to units with
   unspecified kind (`not kind`), preventing named functions containing colons from false
   subroutine classifications while maintaining support for legacy kind-less blocks.

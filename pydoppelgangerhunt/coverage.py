@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any
 import xml.etree.ElementTree as ET
 
 from pydoppelgangerhunt.config import find_matching_path_value, normalize_path_string
 from pydoppelgangerhunt.source_lines import resolve_unit_line_bounds
 
 
-def _read_sqlite_coverage(coverage_path: str) -> Dict[str, Set[int]]:
+def _read_sqlite_coverage(coverage_path: str) -> dict[str, set[int]]:
     """Reads covered line sets per file from SQLite-based .coverage file."""
-    coverage_map: Dict[str, Set[int]] = {}
+    coverage_map: dict[str, set[int]] = {}
     if not os.path.isfile(coverage_path):
         return coverage_map
     conn = None
@@ -69,9 +69,9 @@ def _read_sqlite_coverage(coverage_path: str) -> Dict[str, Set[int]]:
     return coverage_map
 
 
-def _read_xml_coverage(xml_path: str) -> Dict[str, Set[int]]:
+def _read_xml_coverage(xml_path: str) -> dict[str, set[int]]:
     """Reads covered line sets per file from Cobertura coverage.xml."""
-    coverage_map: Dict[str, Set[int]] = {}
+    coverage_map: dict[str, set[int]] = {}
     if not os.path.isfile(xml_path):
         return coverage_map
 
@@ -98,7 +98,7 @@ def _read_xml_coverage(xml_path: str) -> Dict[str, Set[int]]:
     return coverage_map
 
 
-def read_coverage_data(coverage_path: str) -> Dict[str, Set[int]]:
+def read_coverage_data(coverage_path: str) -> dict[str, set[int]]:
     """Dispatches to SQLite or XML coverage reader based on file format."""
     if coverage_path.endswith(".xml"):
         return _read_xml_coverage(coverage_path)
@@ -106,7 +106,7 @@ def read_coverage_data(coverage_path: str) -> Dict[str, Set[int]]:
 
 
 def compute_unit_coverage(
-    unit: Dict[str, Any], coverage_data: Dict[str, Set[int]]
+    unit: dict[str, Any], coverage_data: dict[str, set[int]]
 ) -> float:
     """Computes statement coverage percentage for an AST unit's line range."""
     if not coverage_data or not unit:
@@ -123,11 +123,11 @@ def compute_unit_coverage(
 
 
 def check_asymmetric_coverage(
-    u1: Dict[str, Any],
-    u2: Dict[str, Any],
-    coverage_data: Dict[str, Set[int]],
+    u1: dict[str, Any],
+    u2: dict[str, Any],
+    coverage_data: dict[str, set[int]],
     min_diff: float = 0.40,
-) -> Optional[Tuple[float, float]]:
+) -> tuple[float, float] | None:
     """Detects if a clone pair has asymmetrical test coverage, posing a silent bug risk."""
     cov1 = compute_unit_coverage(u1, coverage_data)
     cov2 = compute_unit_coverage(u2, coverage_data)

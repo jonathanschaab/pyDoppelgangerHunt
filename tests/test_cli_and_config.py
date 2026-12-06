@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 from unittest import mock
 import pytest
 
@@ -650,7 +650,7 @@ def test_batch_55_baseline_prune_repo_root_and_html_reporter(tmp_path: Path) -> 
 
     # Test prune_baseline fallback when git function raises TypeError
     with mock.patch("pydoppelgangerhunt.git_diff.get_git_modified_line_ranges") as mock_git_err:
-        def _err_call(since_ref: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+        def _err_call(since_ref: str | None = None, **kwargs: Any) -> dict[str, Any]:
             if "repo_root" in kwargs:
                 raise TypeError("unexpected keyword argument 'repo_root'")
             return {}
@@ -1474,7 +1474,7 @@ def test_cli_record_baseline_and_differential_scan_calibration(tmp_path: Path, m
 
     # Step 2: Run scan with --baseline to ensure calibration forwarding to scan_target
     import pydoppelgangerhunt.cli as cli_mod  # pylint: disable=import-outside-toplevel
-    captured_kwargs: List[Dict[str, Any]] = []
+    captured_kwargs: list[dict[str, Any]] = []
     orig_scan = cli_mod.scan_target
 
     def spy_scan_target(*args: Any, **kwargs: Any) -> Any:
@@ -2460,9 +2460,9 @@ def test_cli_main_passes_bag_of_tokens_and_tfidf_to_scan_target(
     f1 = pkg / "mod.py"
     f1.write_text("x = 1\n", encoding="utf-8")
 
-    captured_kwargs: Dict[str, Any] = {}
+    captured_kwargs: dict[str, Any] = {}
 
-    def mock_scan_target(*args: Any, **kwargs: Any) -> List[Any]:
+    def mock_scan_target(*args: Any, **kwargs: Any) -> list[Any]:
         captured_kwargs.update(kwargs)
         return []
 
@@ -2519,9 +2519,9 @@ def test_cli_novel_pair_budget_resolution_and_forwarding(
     pkg.mkdir()
     (pkg / "mod.py").write_text("x = 1\n", encoding="utf-8")
 
-    captured_kwargs: Dict[str, Any] = {}
+    captured_kwargs: dict[str, Any] = {}
 
-    def mock_scan_target(*args: Any, **kwargs: Any) -> List[Any]:
+    def mock_scan_target(*args: Any, **kwargs: Any) -> list[Any]:
         captured_kwargs.update(kwargs)
         return []
 

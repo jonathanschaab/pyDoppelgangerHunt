@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import sys
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -216,7 +216,7 @@ def test_conditional_variable_escape_prevention(tmp_path: Path) -> None:
     assert "Optional" in helper_code
 
     # Execute synthesized helper dynamically in namespace to verify no UnboundLocalError occurs when flag=False
-    namespace: Dict[str, Any] = {}
+    namespace: dict[str, Any] = {}
     exec(helper_code, namespace)  # nosec
     helper_fn = namespace["_shared_compute_summary"]
     assert helper_fn(False) is None
@@ -405,7 +405,6 @@ def test_lambda_parameter_scoping_no_leakage(tmp_path: Path) -> None:
     assert "items" in scope["inputs"]
     assert "x" not in scope["inputs"]
 
-@pytest.mark.skipif(sys.version_info < (3, 10), reason="Pattern matching requires Python 3.10+")
 def test_match_pattern_bound_variables_not_treated_as_inputs(tmp_path: Path) -> None:
     """Verifies that pattern-bound variables in match statements are recognized as stores, not inputs."""
     code = (
@@ -427,7 +426,6 @@ def test_match_pattern_bound_variables_not_treated_as_inputs(tmp_path: Path) -> 
     assert "tail" not in scope["inputs"]
     assert "total" in scope["outputs"]
 
-@pytest.mark.skipif(sys.version_info < (3, 10), reason="Pattern matching requires Python 3.10+")
 def test_match_definite_assignment_requires_irrefutable_default() -> None:
     """Verifies that match block assignments require an irrefutable pattern to be definite."""
     code_no_default = (
@@ -1073,7 +1071,6 @@ def test_try_terminating_handlers_definite_assignment(tmp_path: Path) -> None:
     assert "val" in scope2["definite_stores"]
     assert "val" not in scope2["conditional_outputs"]
 
-@pytest.mark.skipif(sys.version_info < (3, 10), reason="Pattern matching requires Python 3.10+")
 def test_match_terminating_case_definite_assignment() -> None:
     """Verifies that Match with a terminating case preserves definite assignment across non-terminating branches."""
     code = (
@@ -1300,7 +1297,7 @@ def test_type2_arity_mismatch_skips_delegation(tmp_path: Path) -> None:
 
     real_scope = analyze_unit_variable_scope
 
-    def fake_scope(unit: Dict[str, Any], *args: Any, **kwargs: Any) -> Dict[str, Any]:
+    def fake_scope(unit: dict[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
         res = real_scope(unit, *args, **kwargs)
         if unit.get("name") == "compute_second":
             res["inputs"] = ["a"]
@@ -1343,7 +1340,6 @@ def test_partially_overlapping_inputs_preserves_full_signature(tmp_path: Path) -
     assert "return _shared_compute_delta_compute_delta_v2(x, y, timeout)" in patch
     assert "return _shared_compute_delta_compute_delta_v2(a, b, timeout)" in patch
 
-@pytest.mark.skipif(sys.version_info < (3, 10), reason="Pattern matching requires Python 3.10+")
 def test_is_irrefutable_pattern_and_case() -> None:
     """Verifies that _is_irrefutable_case identifies wildcard, as, and alternative irrefutable patterns."""
     from pydoppelgangerhunt.fixer import _is_irrefutable_case  # pylint: disable=import-outside-toplevel
@@ -1391,7 +1387,6 @@ def test_is_irrefutable_pattern_and_case() -> None:
     # case [a, b]:
     assert _is_irrefutable_case(cases[8]) is False
 
-@pytest.mark.skipif(sys.version_info < (3, 10), reason="Pattern matching requires Python 3.10+")
 def test_match_pattern_stores_deletion_and_as_pattern_definite_assignment() -> None:
     """Verifies that variable deletions inside match bodies discard pattern-bound stores, and as-patterns are definite."""
     code = (
@@ -1419,7 +1414,6 @@ def test_match_pattern_stores_deletion_and_as_pattern_definite_assignment() -> N
     assert "fallback" in conditional
     assert "fallback" not in definite
 
-@pytest.mark.skipif(sys.version_info < (3, 10), reason="Pattern matching requires Python 3.10+")
 def test_match_guard_walrus_definite_in_case_body() -> None:
     """Verifies that walrus variables defined in match guards are recognized as definite within the case body."""
     code = (
@@ -1854,7 +1848,7 @@ def test_unit_ast_has_async_or_yield_coinciding_subroutine_and_same_line_class()
     assert has_yield is False
     assert has_await is False
 
-    unit_sub: Dict[str, Any] = {
+    unit_sub: dict[str, Any] = {
         "start": 2,
         "end": 3,
         "kind": "compound_block",

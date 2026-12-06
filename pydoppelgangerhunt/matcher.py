@@ -8,7 +8,8 @@ import logging
 import math
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple, Union, overload
+from collections.abc import Sequence
+from typing import Any, Literal, overload
 
 from pydoppelgangerhunt.canonical_path import (
     CanonicalPathResolver,
@@ -36,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 MAX_NOVEL_SHINGLE_PAIR_BUDGET: int = 10_000
 
-DEFAULT_STOP_SHINGLES: Set[Tuple[str, ...]] = {
+DEFAULT_STOP_SHINGLES: set[tuple[str, ...]] = {
     # Main guard boilerplate: if __name__ == "__main__":
     ("Module", "If", "Compare"),
     ("If", "Compare", "Pass"),
@@ -74,17 +75,17 @@ DEFAULT_STOP_SHINGLES: Set[Tuple[str, ...]] = {
 }
 
 
-def get_boilerplate_stop_shingles() -> Set[Tuple[str, ...]]:
+def get_boilerplate_stop_shingles() -> set[tuple[str, ...]]:
     """Returns a copy of the default set of boilerplate stop-shingles."""
     return set(DEFAULT_STOP_SHINGLES)
 
 
-def _normalize_matcher_file(file_str: Optional[str]) -> str:
+def _normalize_matcher_file(file_str: str | None) -> str:
     """Normalizes unit file path string for robust matching, preserving cell anchors."""
     return canonical_path_key(file_str, strip_anchor=False)
 
 
-def _split_exemption_endpoint(ep: str) -> Tuple[str, Optional[str]]:
+def _split_exemption_endpoint(ep: str) -> tuple[str, str | None]:
     """Splits an exemption endpoint into (file_path, symbol_name), accounting for Windows drive letters."""
     if ":" not in ep:
         return ep, None
@@ -95,7 +96,7 @@ def _split_exemption_endpoint(ep: str) -> Tuple[str, Optional[str]]:
 
 
 def _normalize_exemption_endpoint(
-    ep: str, repo_root: Optional[Union[str, Path]] = None
+    ep: str, repo_root: str | Path | None = None
 ) -> str:
     """Normalizes an exemption endpoint by normalizing the file portion relative to repo root."""
     f_part, sym_part = _split_exemption_endpoint(ep)
@@ -112,12 +113,12 @@ def _normalize_exemption_endpoint(
     return norm_file
 
 
-def _sorted_pair(a: str, b: str) -> Tuple[str, str]:
+def _sorted_pair(a: str, b: str) -> tuple[str, str]:
     """Returns an order-invariant sorted 2-tuple of two string keys."""
     return (a, b) if a <= b else (b, a)
 
 
-def _shingle_sort_key(k: Any) -> Tuple[int, Any]:
+def _shingle_sort_key(k: Any) -> tuple[int, Any]:
     """Fast, deterministic sort key for shingle indexing without JSON serialization overhead."""
     if isinstance(k, tuple):
         return (0, tuple((type(x).__name__, x if isinstance(x, (int, float, str)) else str(x)) for x in k))
@@ -129,7 +130,7 @@ def _shingle_sort_key(k: Any) -> Tuple[int, Any]:
 def lcs_alignment_similarity(
     tokens_a: Sequence[str],
     tokens_b: Sequence[str],
-    threshold: Optional[float] = None,
+    threshold: float | None = None,
 ) -> float:
     """Computes CCAligner-style Longest Common Subsequence alignment similarity between two token sequences."""
     if not tokens_a or not tokens_b:
@@ -165,7 +166,7 @@ def call_sequence_similarity(seq1: Sequence[str], seq2: Sequence[str]) -> float:
     return lcs_alignment_similarity(seq1, seq2)
 
 
-def jaccard_similarity(set_a: Set[Any], set_b: Set[Any]) -> float:
+def jaccard_similarity(set_a: set[Any], set_b: set[Any]) -> float:
     """Computes Jaccard similarity score between two shingle sets."""
     if not set_a or not set_b:
         return 0.0
@@ -175,7 +176,7 @@ def jaccard_similarity(set_a: Set[Any], set_b: Set[Any]) -> float:
 
 
 def tfidf_multiset_jaccard_similarity(
-    vec_a: Dict[Any, int], vec_b: Dict[Any, int], idf_weights: Dict[Any, float]
+    vec_a: dict[Any, int], vec_b: dict[Any, int], idf_weights: dict[Any, float]
 ) -> float:
     """Computes TF-IDF weighted multiset Jaccard similarity between two token frequency vectors."""
     if not vec_a or not vec_b:
@@ -190,13 +191,13 @@ def tfidf_multiset_jaccard_similarity(
     return intersection_sum / union_sum if union_sum > 0 else 0.0
 
 
-def multiset_jaccard_similarity(vec_a: Dict[str, int], vec_b: Dict[str, int]) -> float:
+def multiset_jaccard_similarity(vec_a: dict[str, int], vec_b: dict[str, int]) -> float:
     """Computes multiset Jaccard (Ruzicka) similarity between two token frequency vectors."""
     return tfidf_multiset_jaccard_similarity(vec_a, vec_b, idf_weights={})
 
 
 def tfidf_jaccard_similarity(
-    set_a: Set[Any], set_b: Set[Any], idf_weights: Dict[Any, float]
+    set_a: set[Any], set_b: set[Any], idf_weights: dict[Any, float]
 ) -> float:
     """Computes TF-IDF weighted Jaccard similarity between two shingle sets."""
     if not idf_weights:
@@ -207,15 +208,15 @@ def tfidf_jaccard_similarity(
 
 
 def compute_pair_similarity(
-    u1: Dict[str, Any],
-    u2: Dict[str, Any],
+    u1: dict[str, Any],
+    u2: dict[str, Any],
     *,
     bag_of_tokens: bool = False,
     tfidf: bool = False,
     gapped_tolerance: bool = False,
     call_sequences: bool = False,
-    idf_weights: Optional[Dict[Any, float]] = None,
-    threshold: Optional[float] = None,
+    idf_weights: dict[Any, float] | None = None,
+    threshold: float | None = None,
 ) -> float:
     """Computes similarity between two code units under configured metric."""
     if call_sequences:
@@ -256,8 +257,8 @@ def compute_pair_similarity(
 
 
 def _update_merged_unit_columns(
-    target_unit: Dict[str, Any],
-    donor_unit: Dict[str, Any],
+    target_unit: dict[str, Any],
+    donor_unit: dict[str, Any],
     target_start: int,
     target_end: int,
     donor_start: int,
@@ -284,9 +285,9 @@ def _check_column_bounds_relationship(
     p_end: int,
     c_start: int,
     c_end: int,
-    p_unit: Dict[str, Any],
-    c_unit: Dict[str, Any],
-) -> Tuple[bool, bool]:
+    p_unit: dict[str, Any],
+    c_unit: dict[str, Any],
+) -> tuple[bool, bool]:
     """Evaluates whether child unit columns are enclosed within and/or strictly smaller than parent.
 
     Returns:
@@ -313,19 +314,19 @@ def _check_column_bounds_relationship(
 
 
 def merge_adjacent_clones(
-    clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
+    clones: list[tuple[float, dict[str, Any], dict[str, Any]]],
     line_tolerance: int = 2,
-    threshold: Optional[float] = None,
+    threshold: float | None = None,
     bag_of_tokens: bool = False,
     tfidf: bool = False,
-    idf_weights: Optional[Dict[Any, float]] = None,
+    idf_weights: dict[Any, float] | None = None,
     gapped_tolerance: bool = False,
-) -> List[Tuple[float, Dict[str, Any], Dict[str, Any]]]:
+) -> list[tuple[float, dict[str, Any], dict[str, Any]]]:
     """Merges adjacent and overlapping clone pairs into maximal continuous clone regions."""
     if not clones:
         return []
 
-    canonical: List[Tuple[float, Dict[str, Any], Dict[str, Any]]] = []
+    canonical: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
     for sim, u1, u2 in clones:
         f1 = _normalize_matcher_file(u1.get("file"))
         f2 = _normalize_matcher_file(u2.get("file"))
@@ -341,8 +342,8 @@ def merge_adjacent_clones(
 
     while changed:
         changed = False
-        new_clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]] = []
-        skip: Set[int] = set()
+        new_clones: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
+        skip: set[int] = set()
 
         for i, (sim_a, u1_a, u2_a) in enumerate(merged_clones):
             if i in skip:
@@ -455,14 +456,14 @@ def merge_adjacent_clones(
 
 
 def suppress_subclones(
-    clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
+    clones: list[tuple[float, dict[str, Any], dict[str, Any]]],
     sim_tolerance: float = 0.05,
-) -> List[Tuple[float, Dict[str, Any], Dict[str, Any]]]:
+) -> list[tuple[float, dict[str, Any], dict[str, Any]]]:
     """Eliminates redundant sub-clones geometrically contained within an enclosing parent clone."""
     if len(clones) <= 1:
         return clones
 
-    suppressed_indices: Set[int] = set()
+    suppressed_indices: set[int] = set()
 
     for i, (sim_parent, p1, p2) in enumerate(clones):
         if i in suppressed_indices:
@@ -523,7 +524,7 @@ def suppress_subclones(
 
 
 
-def _lookup_calib_freq(calib_freqs: Optional[Dict[Any, Any]], key: Any) -> Optional[Any]:
+def _lookup_calib_freq(calib_freqs: dict[Any, Any] | None, key: Any) -> Any | None:
     """Looks up a shingle key in calibration frequencies supporting tuples, tagged keys, and legacy keys."""
     if not calib_freqs or not isinstance(calib_freqs, dict):
         return None
@@ -562,10 +563,10 @@ def _lookup_calib_freq(calib_freqs: Optional[Dict[Any, Any]], key: Any) -> Optio
 
 def _compute_max_posting_len(
     total_units: int,
-    freq: Optional[float],
+    freq: float | None,
     min_corpus: int,
-    fallback: Optional[int] = None,
-) -> Optional[int]:
+    fallback: int | None = None,
+) -> int | None:
     """Calculates max posting length for frequency-based pruning, handling overflow safely."""
     try:
         if freq is not None and int(total_units) >= int(min_corpus):
@@ -577,9 +578,9 @@ def _compute_max_posting_len(
     return fallback
 
 
-def _resolve_git_root_path(target: Union[str, Path]) -> Optional[Path]:
+def _resolve_git_root_path(target: str | Path) -> Path | None:
     """Resolves Git worktree root as an absolute Path, or None if not in a git repository."""
-    target_dir: Union[str, Path]
+    target_dir: str | Path
     try:
         t_p = Path(target)
         target_dir = t_p.parent if (t_p.is_file() or (not t_p.is_dir() and t_p.suffix.lower() in (".py", ".ipynb"))) else t_p
@@ -597,9 +598,9 @@ def _resolve_git_root_path(target: Union[str, Path]) -> Optional[Path]:
 
 
 def _add_candidate_pairs(
-    candidate_pairs: Set[Tuple[int, int]],
+    candidate_pairs: set[tuple[int, int]],
     indices: Sequence[int],
-    diff_unit_indices: Optional[Set[int]] = None,
+    diff_unit_indices: set[int] | None = None,
 ) -> None:
     """Populates candidate pairs from posting list, filtering by diff units if active."""
     if diff_unit_indices is None:
@@ -608,8 +609,8 @@ def _add_candidate_pairs(
                 candidate_pairs.add((idx1, idx2))
         return
 
-    diff_in: List[int] = []
-    diff_out: List[int] = []
+    diff_in: list[int] = []
+    diff_out: list[int] = []
     for idx in indices:
         if idx in diff_unit_indices:
             diff_in.append(idx)
@@ -629,11 +630,11 @@ def _add_candidate_pairs(
 
 
 def _extract_unit_shingle_keys(
-    u: Dict[str, Any],
+    u: dict[str, Any],
     *,
     call_sequences: bool = False,
     bag_of_tokens: bool = False,
-) -> Set[Any]:
+) -> set[Any]:
     """Extracts shingle keys for indexing, DF counting, or TF-IDF weighting."""
     if call_sequences:
         return set(u.get("calls") or ())
@@ -643,21 +644,21 @@ def _extract_unit_shingle_keys(
 
 
 def _build_calibration_metadata(
-    units: Sequence[Dict[str, Any]],
+    units: Sequence[dict[str, Any]],
     *,
-    max_index_frequency: Optional[float],
-    min_corpus_size: Optional[int],
+    max_index_frequency: float | None,
+    min_corpus_size: int | None,
     filter_stop_shingles: bool,
-    stop_shingles: Optional[Set[Any]],
+    stop_shingles: set[Any] | None,
     bag_of_tokens: bool,
     call_sequences: bool,
     audit_tests: bool = False,
     include_notebooks: bool = False,
-    excludes: Optional[Sequence[str]] = None,
-    scope: Optional[str] = None,
-    target_repo_relative: Optional[str] = None,
+    excludes: Sequence[str] | None = None,
+    scope: str | None = None,
+    target_repo_relative: str | None = None,
     **kwargs: Any,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Helper to compute baseline corpus calibration dictionary."""
     from pydoppelgangerhunt.baseline import compute_corpus_calibration
     return compute_corpus_calibration(
@@ -685,13 +686,13 @@ def _find_calibration_mode_mismatch(
     filter_stop_shingles: bool = False,
     audit_tests: bool = False,
     include_notebooks: bool = False,
-    max_index_frequency: Optional[float] = 0.25,
-    min_corpus_size: Optional[int] = None,
+    max_index_frequency: float | None = 0.25,
+    min_corpus_size: int | None = None,
     min_frequency: int = 1,
-    excludes: Optional[Sequence[str]] = None,
-    target_scope: Optional[str] = None,
+    excludes: Sequence[str] | None = None,
+    target_scope: str | None = None,
     **kwargs: Any,
-) -> Optional[str]:
+) -> str | None:
     """Validates that corpus calibration was generated with compatible representation, filtering, and AST shaping features.
 
     Returns:
@@ -827,11 +828,11 @@ def _is_calibration_mode_compatible(
     filter_stop_shingles: bool = False,
     audit_tests: bool = False,
     include_notebooks: bool = False,
-    max_index_frequency: Optional[float] = 0.25,
-    min_corpus_size: Optional[int] = None,
+    max_index_frequency: float | None = 0.25,
+    min_corpus_size: int | None = None,
     min_frequency: int = 1,
-    excludes: Optional[Sequence[str]] = None,
-    target_scope: Optional[str] = None,
+    excludes: Sequence[str] | None = None,
+    target_scope: str | None = None,
     **kwargs: Any,
 ) -> bool:
     """Validates that corpus calibration was generated with compatible representation, filtering, and AST shaping features."""
@@ -855,62 +856,59 @@ def _is_calibration_mode_compatible(
     return True
 
 
-def _worker_harvest_file(task_kwargs: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _worker_harvest_file(task_kwargs: dict[str, Any]) -> list[dict[str, Any]]:
     """Worker task wrapper for process pool executor."""
     return harvest_file_units(**task_kwargs)
 
 
 @overload
 def scan_target(
-    target_dir: Union[str, Path],
+    target_dir: str | Path,
     *,
     return_calibration: Literal[False] = False,
-    diff_files: Optional[Sequence[str]] = None,
+    diff_files: Sequence[str] | None = None,
     call_sequences: bool = False,
     bag_of_tokens: bool = False,
-    novel_pair_budget: Optional[int] = None,
+    novel_pair_budget: int | None = None,
     **kwargs: Any,
-) -> List[Tuple[float, Dict[str, Any], Dict[str, Any]]]: ...
+) -> list[tuple[float, dict[str, Any], dict[str, Any]]]: ...
 
 
 @overload
 def scan_target(
-    target_dir: Union[str, Path],
+    target_dir: str | Path,
     *,
     return_calibration: Literal[True],
-    diff_files: Optional[Sequence[str]] = None,
+    diff_files: Sequence[str] | None = None,
     call_sequences: bool = False,
     bag_of_tokens: bool = False,
-    novel_pair_budget: Optional[int] = None,
+    novel_pair_budget: int | None = None,
     **kwargs: Any,
-) -> Tuple[List[Tuple[float, Dict[str, Any], Dict[str, Any]]], Dict[str, Any]]: ...
+) -> tuple[list[tuple[float, dict[str, Any], dict[str, Any]]], dict[str, Any]]: ...
 
 
 @overload
 def scan_target(
-    target_dir: Union[str, Path],
+    target_dir: str | Path,
     *,
     return_calibration: bool = False,
-    diff_files: Optional[Sequence[str]] = None,
+    diff_files: Sequence[str] | None = None,
     call_sequences: bool = False,
     bag_of_tokens: bool = False,
-    novel_pair_budget: Optional[int] = None,
+    novel_pair_budget: int | None = None,
     **kwargs: Any,
-) -> Union[
-    List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
-    Tuple[List[Tuple[float, Dict[str, Any], Dict[str, Any]]], Dict[str, Any]],
-]: ...
+) -> list[tuple[float, dict[str, Any], dict[str, Any]]] | tuple[list[tuple[float, dict[str, Any], dict[str, Any]]], dict[str, Any]]: ...
 
 
 def scan_target(
-    target_dir: Union[str, Path],
+    target_dir: str | Path,
     *,
     min_lines: int = 8,
     min_tokens: int = 15,
     threshold: float = 0.90,
-    repo_root: Optional[Union[str, Path]] = None,
-    diff_files: Optional[Sequence[str]] = None,
-    excludes: Optional[List[str]] = None,
+    repo_root: str | Path | None = None,
+    diff_files: Sequence[str] | None = None,
+    excludes: list[str] | None = None,
     functions_only: bool = False,
     sliding_window: bool = False,
     window_size: int = 5,
@@ -936,22 +934,22 @@ def scan_target(
     gapped_tolerance: bool = False,
     call_sequences: bool = False,
     audit_tests: bool = False,
-    exemptions: Optional[List[Tuple[str, str]]] = None,
-    workers: Optional[int] = None,
+    exemptions: list[tuple[str, str]] | None = None,
+    workers: int | None = None,
     sort_by: str = "similarity",
-    top_n: Optional[int] = None,
+    top_n: int | None = None,
     include_notebooks: bool = False,
     strip_docstrings: bool = True,
-    max_index_frequency: Optional[float] = 0.25,
+    max_index_frequency: float | None = 0.25,
     filter_stop_shingles: bool = False,
-    stop_shingles: Optional[Set[Any]] = None,
-    min_corpus_size: Optional[int] = None,
-    corpus_calibration: Optional[Dict[str, Any]] = None,
+    stop_shingles: set[Any] | None = None,
+    min_corpus_size: int | None = None,
+    corpus_calibration: dict[str, Any] | None = None,
     return_calibration: bool = False,
     min_frequency: int = 1,
-    novel_pair_budget: Optional[int] = None,
+    novel_pair_budget: int | None = None,
     **kwargs: Any,
-) -> Union[List[Tuple[float, Dict[str, Any], Dict[str, Any]]], Tuple[List[Tuple[float, Dict[str, Any], Dict[str, Any]]], Dict[str, Any]]]:
+) -> list[tuple[float, dict[str, Any], dict[str, Any]]] | tuple[list[tuple[float, dict[str, Any], dict[str, Any]]], dict[str, Any]]:
     effective_min_freq = min_frequency
     if "min_calibration_frequency" in kwargs and kwargs["min_calibration_frequency"] is not None:
         try:
@@ -967,7 +965,7 @@ def scan_target(
     if effective_novel_budget is None:
         effective_novel_budget = MAX_NOVEL_SHINGLE_PAIR_BUDGET
 
-    units: List[Dict[str, Any]] = []
+    units: list[dict[str, Any]] = []
     try:
         res_target_dir = Path(target_dir).resolve()
     except (ValueError, OSError, RuntimeError):
@@ -1003,7 +1001,7 @@ def scan_target(
     )
 
     effective_workers = workers if workers is not None else 1
-    harvest_mode_opts: Dict[str, Any] = {
+    harvest_mode_opts: dict[str, Any] = {
         "min_lines": min_lines,
         "min_tokens": min_tokens,
         "functions_only": functions_only,
@@ -1056,7 +1054,7 @@ def scan_target(
     )
     resolver = CanonicalPathResolver(target_root=target_root_dir, repo_root=effective_repo)
 
-    diff_unit_indices: Optional[Set[int]] = None
+    diff_unit_indices: set[int] | None = None
     if diff_files is not None:
         diff_keys = build_diff_path_keys(diff_files, resolver)
         unique_unit_files = {u.get("file") for u in units if u.get("file")}
@@ -1103,7 +1101,7 @@ def scan_target(
                 )
             return []
 
-    effective_stop_shingles: Set[Any] = set()
+    effective_stop_shingles: set[Any] = set()
     if filter_stop_shingles:
         effective_stop_shingles.update(DEFAULT_STOP_SHINGLES)
     if stop_shingles is not None:
@@ -1149,16 +1147,16 @@ def scan_target(
                 except (TypeError, ValueError, RecursionError):
                     continue
 
-    idf_weights: Dict[Any, float] = {}
-    df_counts: Dict[Any, int] = {}
+    idf_weights: dict[Any, float] = {}
+    df_counts: dict[Any, int] = {}
     calib_units_tfidf = 0
     corpus_size = len(units)
-    calib_freqs: Dict[Any, Any] = {}
+    calib_freqs: dict[Any, Any] = {}
     if tfidf and units:
         if corpus_calibration is not None:
             calib_units_tfidf = _safe_total_units(corpus_calibration.get("total_units"))
             corpus_size = max(len(units), calib_units_tfidf)
-            active_indices: Union[Set[int], range] = (
+            active_indices: set[int] | range = (
                 diff_unit_indices if diff_unit_indices is not None else range(len(units))
             )
         else:
@@ -1184,7 +1182,7 @@ def scan_target(
             calib_freqs_raw if isinstance(calib_freqs_raw, dict) else {}
         )
 
-    shingle_index: Dict[Any, List[int]] = {}
+    shingle_index: dict[Any, list[int]] = {}
     for idx, u in enumerate(units):
         index_keys = _extract_unit_shingle_keys(
             u, call_sequences=call_sequences, bag_of_tokens=bag_of_tokens
@@ -1205,8 +1203,8 @@ def scan_target(
     )
     effective_min_corpus = _safe_min_corpus(raw_min_corpus, filter_stop_shingles)
 
-    candidate_pairs: Set[Tuple[int, int]] = set()
-    calib_freqs_map: Optional[Dict[Any, Any]] = None
+    candidate_pairs: set[tuple[int, int]] = set()
+    calib_freqs_map: dict[Any, Any] | None = None
     calib_units = 0
     active_max_freq = _safe_index_frequency(max_index_frequency)
     if corpus_calibration is not None:
@@ -1345,7 +1343,7 @@ def scan_target(
             corpus_calibration["skipped_novel_shingles"] = skipped_novel_shingles
 
     if tfidf and units and candidate_pairs:
-        keys_to_weight: Set[Any] = set(df_counts.keys())
+        keys_to_weight: set[Any] = set(df_counts.keys())
         active_candidate_units = {idx for pair in candidate_pairs for idx in pair}
         for u_idx in active_candidate_units:
             u = units[u_idx]
@@ -1378,8 +1376,8 @@ def scan_target(
                 idf_weights[k] = 1.0
 
     raw_exemptions = exemptions if exemptions is not None else []
-    normalized_exemptions: Set[Tuple[str, str]] = set()
-    basename_exemptions: Set[Tuple[str, str]] = set()
+    normalized_exemptions: set[tuple[str, str]] = set()
+    basename_exemptions: set[tuple[str, str]] = set()
     for pair in raw_exemptions:
         if len(pair) == 2:
             k1, k2 = pair
@@ -1407,7 +1405,7 @@ def scan_target(
         else ("src/", "pydoppelgangerhunt/")
     )
 
-    clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]] = []
+    clones: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
     # Determinism vs Scaling Rationale:
     # candidate_pairs is explicitly sorted by (i, j) index tuples to guarantee 100% deterministic,
     # reproducible clone detection orders across OS platforms, Python hash seeds, and thread scheduling.
@@ -1535,13 +1533,13 @@ def scan_target(
     return clones
 
 
-def _unit_sloc(unit: Dict[str, Any]) -> int:
+def _unit_sloc(unit: dict[str, Any]) -> int:
     """Computes non-negative line count for an AST unit using parsed coordinates."""
     s, e = resolve_unit_line_bounds(unit)
     return max(0, e - s + 1)
 
 
-def _safe_unit_complexity(unit: Dict[str, Any]) -> int:
+def _safe_unit_complexity(unit: dict[str, Any]) -> int:
     """Safely extracts integer cyclomatic complexity, defaulting to 1 on malformed values."""
     raw = unit.get("complexity")
     if raw is None:
@@ -1555,8 +1553,8 @@ def _safe_unit_complexity(unit: Dict[str, Any]) -> int:
 
 def compute_priority_score(
     sim: float,
-    u1: Dict[str, Any],
-    u2: Dict[str, Any],
+    u1: dict[str, Any],
+    u2: dict[str, Any],
 ) -> float:
     """Calculates refactoring priority based on similarity, line length, and cyclomatic complexity."""
     if not isinstance(u1, dict) or not isinstance(u2, dict):

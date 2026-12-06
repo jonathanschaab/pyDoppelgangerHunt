@@ -824,13 +824,12 @@ def test_batch_43_ast_constructs_canonicalizers_and_branch_harvesting(tmp_path: 
     c_isnot2 = _CommutativeCanonicalizer().visit(t_isnot2)
     assert ast.dump(c_isnot1) == ast.dump(c_isnot2)
 
-    # 3. _CommutativeCanonicalizer with MatchOr (Python 3.10+)
-    if hasattr(ast, "MatchOr"):
-        t_mor1 = ast.parse("match val:\n    case int() | float():\n        pass")
-        t_mor2 = ast.parse("match val:\n    case float() | int():\n        pass")
-        c_mor1 = _CommutativeCanonicalizer().visit(t_mor1)
-        c_mor2 = _CommutativeCanonicalizer().visit(t_mor2)
-        assert ast.dump(c_mor1) == ast.dump(c_mor2)
+    # 3. _CommutativeCanonicalizer with MatchOr
+    t_mor1 = ast.parse("match val:\n    case int() | float():\n        pass")
+    t_mor2 = ast.parse("match val:\n    case float() | int():\n        pass")
+    c_mor1 = _CommutativeCanonicalizer().visit(t_mor1)
+    c_mor2 = _CommutativeCanonicalizer().visit(t_mor2)
+    assert ast.dump(c_mor1) == ast.dump(c_mor2)
 
     # 4. _IdiomCanonicalizer with Attribute append target (self.items.append(x))
     t_attr_loop = ast.parse("for x in data:\n    self.items.append(x)")
@@ -841,18 +840,17 @@ def test_batch_43_ast_constructs_canonicalizers_and_branch_harvesting(tmp_path: 
     assert isinstance(c_attr_loop.body[0].value, ast.ListComp)
 
     # 5. compute_cyclomatic_complexity with Match cases and TryStar
-    if hasattr(ast, "Match"):
-        t_match = ast.parse(
-            "def handle(val):\n"
-            "    match val:\n"
-            "        case 1:\n"
-            "            return 10\n"
-            "        case 2:\n"
-            "            return 20\n"
-            "        case _:\n"
-            "            return 30\n"
-        ).body[0]
-        assert compute_cyclomatic_complexity(t_match) == 4
+    t_match = ast.parse(
+        "def handle(val):\n"
+        "    match val:\n"
+        "        case 1:\n"
+        "            return 10\n"
+        "        case 2:\n"
+        "            return 20\n"
+        "        case _:\n"
+        "            return 30\n"
+    ).body[0]
+    assert compute_cyclomatic_complexity(t_match) == 4
 
     if hasattr(ast, "TryStar"):
         t_trystar = ast.parse(
@@ -872,9 +870,8 @@ def test_batch_43_ast_constructs_canonicalizers_and_branch_harvesting(tmp_path: 
     assert ast.Try in COMPOUND_BLOCK_TYPES
     assert ast.If in BRANCH_NODE_TYPES
     assert ast.ExceptHandler in BRANCH_NODE_TYPES
-    if hasattr(ast, "Match"):
-        assert getattr(ast, "Match") in COMPOUND_BLOCK_TYPES
-        assert getattr(ast, "match_case") in BRANCH_NODE_TYPES
+    assert ast.Match in COMPOUND_BLOCK_TYPES
+    assert ast.match_case in BRANCH_NODE_TYPES
     if hasattr(ast, "TryStar"):
         assert getattr(ast, "TryStar") in COMPOUND_BLOCK_TYPES
         assert getattr(ast, "TryStar") in BRANCH_NODE_TYPES
@@ -890,10 +887,9 @@ def test_batch_43_ast_constructs_canonicalizers_and_branch_harvesting(tmp_path: 
         except SyntaxError:
             pass
 
-    if hasattr(ast, "match_case"):
-        t_guard = ast.parse("match x:\n    case 1 if a > 0:\n        pass")
-        nodes_guard = _walk_ast_nodes(t_guard, abstract_expressions=True)
-        assert any(isinstance(n, ast.Name) and n.id == "__ABSTRACT_COND__" for n in nodes_guard)
+    t_guard = ast.parse("match x:\n    case 1 if a > 0:\n        pass")
+    nodes_guard = _walk_ast_nodes(t_guard, abstract_expressions=True)
+    assert any(isinstance(n, ast.Name) and n.id == "__ABSTRACT_COND__" for n in nodes_guard)
 
     # 8. Clause-level branch harvesting across Try (else, finally) and Match (cases)
     src_try = tmp_path / "clause_try.py"
@@ -923,37 +919,36 @@ def test_batch_43_ast_constructs_canonicalizers_and_branch_harvesting(tmp_path: 
     assert "try_proc:try_else" in c_names
     assert "try_proc:try_finally" in c_names
 
-    if hasattr(ast, "Match"):
-        src_match = tmp_path / "clause_match.py"
-        src_match.write_text(
-            "def match_proc(val):\n"
-            "    init_val = 0\n"
-            "    match val:\n"
-            "        case 1:\n"
-            "            a = 1\n"
-            "            b = 2\n"
-            "            c = 3\n"
-            "        case 2:\n"
-            "            d = 4\n"
-            "            e = 5\n"
-            "            f = 6\n",
-            encoding="utf-8",
-        )
-        # Without clause_level: harvested as compound block
-        units_m_block = harvest_file_units(
-            str(src_match), str(tmp_path), min_lines=4, min_tokens=8, clause_level=False
-        )
-        m_block_kinds = {u["name"]: u["kind"] for u in units_m_block}
-        assert "match_proc:Match" in m_block_kinds
-        assert m_block_kinds["match_proc:Match"] == "compound_block"
+    src_match = tmp_path / "clause_match.py"
+    src_match.write_text(
+        "def match_proc(val):\n"
+        "    init_val = 0\n"
+        "    match val:\n"
+        "        case 1:\n"
+        "            a = 1\n"
+        "            b = 2\n"
+        "            c = 3\n"
+        "        case 2:\n"
+        "            d = 4\n"
+        "            e = 5\n"
+        "            f = 6\n",
+        encoding="utf-8",
+    )
+    # Without clause_level: harvested as compound block
+    units_m_block = harvest_file_units(
+        str(src_match), str(tmp_path), min_lines=4, min_tokens=8, clause_level=False
+    )
+    m_block_kinds = {u["name"]: u["kind"] for u in units_m_block}
+    assert "match_proc:Match" in m_block_kinds
+    assert m_block_kinds["match_proc:Match"] == "compound_block"
 
-        # With clause_level: case branches harvested
-        units_m_clause = harvest_file_units(
-            str(src_match), str(tmp_path), min_lines=2, min_tokens=5, clause_level=True
-        )
-        m_clause_names = {u["name"] for u in units_m_clause if u.get("kind") == "clause_branch"}
-        assert "match_proc:case_1" in m_clause_names
-        assert "match_proc:case_2" in m_clause_names
+    # With clause_level: case branches harvested
+    units_m_clause = harvest_file_units(
+        str(src_match), str(tmp_path), min_lines=2, min_tokens=5, clause_level=True
+    )
+    m_clause_names = {u["name"] for u in units_m_clause if u.get("kind") == "clause_branch"}
+    assert "match_proc:case_1" in m_clause_names
+    assert "match_proc:case_2" in m_clause_names
 
 
 def test_batch_45_idiom_canonicalizer_and_baseline_legacy(tmp_path: Path) -> None:
@@ -1126,18 +1121,26 @@ def test_batch_50_parser_and_baseline_deep_hardening(tmp_path: Path) -> None:
     assert len(visitor.closure_parents) >= 1
 
     # 5. is_decorator_named across Name, Call, and Attribute nodes
-    assert is_decorator_named(ast.Name(id="staticmethod"), "staticmethod") is True
-    assert is_decorator_named(ast.Name(id="staticmethod"), "classmethod") is False
+    assert is_decorator_named(ast.Name(id="staticmethod", ctx=ast.Load()), "staticmethod") is True
+    assert is_decorator_named(ast.Name(id="staticmethod", ctx=ast.Load()), "classmethod") is False
     assert (
         is_decorator_named(
-            ast.Call(func=ast.Name(id="pytest_fixture"), args=[], keywords=[]),
+            ast.Call(
+                func=ast.Name(id="pytest_fixture", ctx=ast.Load()),
+                args=[],
+                keywords=[],
+            ),
             "pytest_fixture",
         )
         is True
     )
     assert (
         is_decorator_named(
-            ast.Attribute(value=ast.Name(id="pytest"), attr="mark"),
+            ast.Attribute(
+                value=ast.Name(id="pytest", ctx=ast.Load()),
+                attr="mark",
+                ctx=ast.Load(),
+            ),
             "mark",
         )
         is True

@@ -8,7 +8,7 @@ import json
 import os
 from pathlib import Path
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 from pydoppelgangerhunt.canonical_path import parse_notebook_cell_anchor
 from pydoppelgangerhunt.config import normalize_path_string
@@ -21,7 +21,7 @@ from pydoppelgangerhunt.source_lines import (
 )
 
 
-def _safe_unit_coord(unit: Dict[str, Any], key: str) -> Optional[int]:
+def _safe_unit_coord(unit: dict[str, Any], key: str) -> int | None:
     """Safely extracts and parses an integer coordinate, returning None on failure."""
     try:
         return parse_unit_coord(unit, key, default=None)
@@ -40,7 +40,7 @@ COLOR_MAGENTA = "\033[35m"
 COLOR_CYAN = "\033[36m"
 
 
-def supports_color(color_override: Optional[bool] = None) -> bool:
+def supports_color(color_override: bool | None = None) -> bool:
     """Determines whether the terminal environment supports ANSI colors."""
     if color_override is not None:
         return color_override
@@ -58,12 +58,12 @@ def colorize(text: str, color_code: str, enabled: bool) -> str:
     return f"{color_code}{text}{COLOR_RESET}"
 
 
-def _unit_line_bounds(unit: Dict[str, Any]) -> Tuple[int, int]:
+def _unit_line_bounds(unit: dict[str, Any]) -> tuple[int, int]:
     """Extracts parsed (start, end) line coordinates from a unit dictionary."""
     return resolve_unit_line_bounds(unit)
 
 
-def extract_unit_source_code(unit: Dict[str, Any], repo_root: Optional[str] = None) -> List[str]:
+def extract_unit_source_code(unit: dict[str, Any], repo_root: str | None = None) -> list[str]:
     """Reads raw source code lines for a given unit from provided lines or disk.
 
     Supports pre-sliced unit lines, full-file line lists, in-memory source_text,
@@ -147,9 +147,9 @@ def extract_unit_source_code(unit: Dict[str, Any], repo_root: Optional[str] = No
 
 
 def generate_clone_diff(
-    u1: Dict[str, Any],
-    u2: Dict[str, Any],
-    repo_root: Optional[str] = None,
+    u1: dict[str, Any],
+    u2: dict[str, Any],
+    repo_root: str | None = None,
     color: bool = False,
 ) -> str:
     """Produces unified line diff between two cloned code blocks, with optional syntax coloring."""
@@ -170,7 +170,7 @@ def generate_clone_diff(
     if not color:
         return "\n".join(diff)
 
-    colored_diff: List[str] = []
+    colored_diff: list[str] = []
     for line in diff:
         if line.startswith("---") or line.startswith("+++"):
             colored_diff.append(colorize(line, COLOR_BOLD + COLOR_CYAN, True))
@@ -186,7 +186,7 @@ def generate_clone_diff(
 
 
 def synthesize_refactoring_suggestion(
-    u1: Dict[str, Any], u2: Dict[str, Any], repo_root: Optional[str] = None
+    u1: dict[str, Any], u2: dict[str, Any], repo_root: str | None = None
 ) -> str:
     """Synthesizes actionable refactoring recommendation and shared helper template."""
     lines1 = extract_unit_source_code(u1, repo_root)
@@ -230,12 +230,12 @@ def synthesize_refactoring_suggestion(
 
 
 def format_sarif_report(
-    clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
+    clones: list[tuple[float, dict[str, Any], dict[str, Any]]],
     target: str,
     threshold: float,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Formats detected clones into OASIS SARIF 2.1.0 standard schema for GitHub Code Scanning."""
-    results: List[Dict[str, Any]] = []
+    results: list[dict[str, Any]] = []
     for idx, (sim, u1, u2) in enumerate(clones):
         f1_norm = normalize_path_string(str(u1.get("file") or ""), strip_anchor=False)
         f2_norm = normalize_path_string(str(u2.get("file") or ""), strip_anchor=False)
@@ -249,7 +249,7 @@ def format_sarif_report(
             f"is {sim:.1%} structurally identical to '{n2}' in {f2_norm}:{s2}-{e2} "
             f"(threshold >= {threshold:.0%})."
         )
-        r1: Dict[str, Any] = {
+        r1: dict[str, Any] = {
             "startLine": s1,
             "endLine": e1,
         }
@@ -260,7 +260,7 @@ def format_sarif_report(
         if ec1 is not None:
             r1["endColumn"] = max(1, ec1 + 1)
 
-        r2: Dict[str, Any] = {
+        r2: dict[str, Any] = {
             "startLine": s2,
             "endLine": e2,
         }
@@ -271,7 +271,7 @@ def format_sarif_report(
         if ec2 is not None:
             r2["endColumn"] = max(1, ec2 + 1)
 
-        result_item: Dict[str, Any] = {
+        result_item: dict[str, Any] = {
             "ruleId": rule_id,
             "ruleIndex": 0,
             "level": "warning" if sim < 0.95 else "error",
@@ -345,11 +345,11 @@ def format_sarif_report(
 
 
 def _format_unit_json(
-    unit: Dict[str, Any], default_name: str, include_tokens: bool = False
-) -> Dict[str, Any]:
+    unit: dict[str, Any], default_name: str, include_tokens: bool = False
+) -> dict[str, Any]:
     """Formats an AST unit into a structured JSON dictionary."""
     s, e = _unit_line_bounds(unit)
-    data: Dict[str, Any] = {
+    data: dict[str, Any] = {
         "name": str(unit.get("name") or default_name),
         "file": normalize_path_string(str(unit.get("file") or ""), strip_anchor=False),
         "start": s,
@@ -362,14 +362,14 @@ def _format_unit_json(
 
 
 def format_json_report(
-    clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
+    clones: list[tuple[float, dict[str, Any], dict[str, Any]]],
     target: str,
     threshold: float,
-    families: Optional[List[Dict[str, Any]]] = None,
-    stats: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    families: list[dict[str, Any]] | None = None,
+    stats: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Generates structured JSON representation of clone matches."""
-    data: Dict[str, Any] = {
+    data: dict[str, Any] = {
         "tool": "pyDoppelgangerHunt",
         "version": "1.0.0",
         "target": target,
@@ -412,7 +412,7 @@ def format_json_report(
     return data
 
 
-def format_markdown_summary(stats: Dict[str, Any], target: str) -> str:
+def format_markdown_summary(stats: dict[str, Any], target: str) -> str:
     """Formats GitHub Step Summary Markdown report."""
     clean_target = str(target).replace("`", "'")
     dry_score = float(stats.get("dry_score", 100.0))
@@ -423,7 +423,7 @@ def format_markdown_summary(stats: Dict[str, Any], target: str) -> str:
     clone_pairs = int(stats.get("clone_pairs", 0))
     clone_fams = int(stats.get("clone_families", 0))
 
-    md_lines: List[str] = [
+    md_lines: list[str] = [
         "## pyDoppelgangerHunt DRY Quality Audit Summary",
         "",
         f"**Audit Target:** `{clean_target}`",
@@ -451,7 +451,7 @@ def format_markdown_summary(stats: Dict[str, Any], target: str) -> str:
 
 
 def emit_structured_report(
-    data: Dict[str, Any], fmt_label: str, output_path: Optional[str]
+    data: dict[str, Any], fmt_label: str, output_path: str | None
 ) -> None:
     """Emits formatted JSON or SARIF report to stdout or output file."""
     text = json.dumps(data, indent=2)
@@ -466,10 +466,10 @@ def emit_structured_report(
 
 
 def format_github_annotations(
-    clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]]
-) -> List[str]:
+    clones: list[tuple[float, dict[str, Any], dict[str, Any]]]
+) -> list[str]:
     """Generates GitHub Actions workflow commands to annotate PR line diffs."""
-    annotations: List[str] = []
+    annotations: list[str] = []
     for sim, u1, u2 in clones:
         f1 = normalize_path_string(str(u1.get("file") or ""), strip_anchor=True)
         s1, e1 = _unit_line_bounds(u1)
@@ -507,12 +507,12 @@ def format_github_annotations(
 
 
 def generate_html_report(
-    clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
+    clones: list[tuple[float, dict[str, Any], dict[str, Any]]],
     target: str,
     threshold: float,
-    families: Optional[List[Dict[str, Any]]] = None,
-    stats: Optional[Dict[str, Any]] = None,
-    repo_root: Optional[str] = None,
+    families: list[dict[str, Any]] | None = None,
+    stats: dict[str, Any] | None = None,
+    repo_root: str | None = None,
 ) -> str:
     """Generates a standalone, self-contained interactive HTML audit report."""
     effective_repo_root = (
@@ -530,7 +530,7 @@ def generate_html_report(
     circumference = 282.74  # 2 * pi * 45
     dashoffset = circumference * (1.0 - (dry_score / 100.0))
 
-    cards_html: List[str] = []
+    cards_html: list[str] = []
     for idx, (sim, u1, u2) in enumerate(clones, 1):
         diff_txt = generate_clone_diff(u1, u2, repo_root=effective_repo_root)
         sug_txt = synthesize_refactoring_suggestion(u1, u2, repo_root=effective_repo_root)
@@ -580,7 +580,7 @@ def generate_html_report(
         """
         cards_html.append(card)
 
-    families_html: List[str] = []
+    families_html: list[str] = []
     if families:
         for fam in families:
             medoid_name = (
@@ -590,7 +590,7 @@ def generate_html_report(
             )
             coherence_val = fam.get("coherence")
             coherence_str = f" &bull; {coherence_val:.1%} coherence" if coherence_val is not None else ""
-            members_li_parts: List[str] = []
+            members_li_parts: list[str] = []
             for m in fam.get("members", []):
                 m_file = html.escape(
                     normalize_path_string(str(m.get("file") or ""), strip_anchor=False)

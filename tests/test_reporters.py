@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any
 
 import pytest
 
@@ -318,7 +318,7 @@ def test_clustering_transitivity_and_medoid_coherence(tmp_path: Path) -> None:
     assert m_score > 0.8
 
     # Memoization validation
-    memo: Dict[Tuple[str, ...], Tuple[str, float]] = {}
+    memo: dict[tuple[str, ...], tuple[str, float]] = {}
     m_key_c, m_score_c = compute_medoid(["k1", "k2", "k3"], sim_map, cache=memo)
     assert m_key_c == "k2"
     assert len(memo) == 1
@@ -387,13 +387,13 @@ def test_defensive_reporting_and_metrics_with_none_fields(tmp_path: Path) -> Non
     assert extract_unit_namespace(None) == "."  # type: ignore[arg-type]
     assert extract_unit_namespace("") == "."
 
-    u1: Dict[str, Any] = {
+    u1: dict[str, Any] = {
         "file": None,
         "name": None,
         "start": None,
         "end": None,
     }
-    u2: Dict[str, Any] = {
+    u2: dict[str, Any] = {
         "file": None,
         "name": None,
         "start": None,
@@ -440,8 +440,8 @@ def test_defensive_reporting_and_metrics_with_none_fields(tmp_path: Path) -> Non
     assert stats["clone_pairs"] == 1
 
     # 7. cluster_clone_families
-    u_a: Dict[str, Any] = {"file": None, "name": "a", "start": None, "end": None}
-    u_b: Dict[str, Any] = {"file": None, "name": "b", "start": None, "end": None}
+    u_a: dict[str, Any] = {"file": None, "name": "a", "start": None, "end": None}
+    u_b: dict[str, Any] = {"file": None, "name": "b", "start": None, "end": None}
     families = cluster_clone_families([(0.95, u_a, u_b)], min_similarity_floor=0.8)
     assert len(families) == 1
 
@@ -494,11 +494,11 @@ def test_syntax_error_fallback_delegation_and_defensive_extract_source_code() ->
     assert "return x + 1" not in del_m
 
     # 3. extract_unit_source_code with empty or missing files and None bounds/names
-    u_none: Dict[str, Any] = {"file": "", "name": None, "start": 40, "end": None}
+    u_none: dict[str, Any] = {"file": "", "name": None, "start": 40, "end": None}
     lines_none = extract_unit_source_code(u_none)
     assert lines_none == ["# Source for unit lines 40-40\n"]
 
-    u_missing: Dict[str, Any] = {"file": "nonexistent_file_xyz.py", "name": None, "start": 55, "end": None}
+    u_missing: dict[str, Any] = {"file": "nonexistent_file_xyz.py", "name": None, "start": 55, "end": None}
     lines_missing = extract_unit_source_code(u_missing)
     assert lines_missing == ["# Source for unit lines 55-55\n"]
 
@@ -513,7 +513,7 @@ def test_extract_unit_source_code_rejects_out_of_root_absolute_path(tmp_path: Pa
     inside_file = sub_root / "inside.py"
     inside_file.write_text("public = 1\n", encoding="utf-8")
 
-    u_outside: Dict[str, Any] = {
+    u_outside: dict[str, Any] = {
         "file": str(outside_file),
         "name": "secret_var",
         "start": 1,
@@ -523,7 +523,7 @@ def test_extract_unit_source_code_rejects_out_of_root_absolute_path(tmp_path: Pa
     assert lines == ["# Source for secret_var lines 1-1\n"]
     assert "secret = 42" not in "".join(lines)
 
-    u_inside: Dict[str, Any] = {
+    u_inside: dict[str, Any] = {
         "file": str(inside_file),
         "name": "public_var",
         "start": 1,
@@ -557,7 +557,7 @@ def test_extract_unit_source_code_relative_path_containment_in_repo_root(
     assert lines_non_py == ["# Source for cfg lines 1-1\n"]
 
     # 4. generate_html_report with family member None values
-    fam: Dict[str, Any] = {
+    fam: dict[str, Any] = {
         "family_id": "CF-001",
         "member_count": 1,
         "avg_similarity": 0.9,
@@ -623,7 +623,7 @@ def test_batch_66_artifact_dirs_clustering_helper_and_defensive_scoring(tmp_path
     assert isinstance(score, float)
 
     # 6. format_markdown_summary with empty stats and backticks / pipes in names
-    empty_stats: Dict[str, Any] = {
+    empty_stats: dict[str, Any] = {
         "package_sloc": {"pkg|sub`dir": 120},
     }
     md_summary = format_markdown_summary(empty_stats, target="target`pkg")

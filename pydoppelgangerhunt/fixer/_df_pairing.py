@@ -8,19 +8,8 @@ from __future__ import annotations
 
 import ast
 import logging
-from typing import (
-    Any,
-    Dict,
-    List,
-    Literal,
-    NamedTuple,
-    Optional,
-    Sequence,
-    Set,
-    Tuple,
-    Union,
-    overload,
-)
+from collections.abc import Sequence
+from typing import Any, Literal, NamedTuple, overload
 
 from pydoppelgangerhunt.fixer._df_cache import (
     _extract_first_unit_coord,
@@ -52,18 +41,18 @@ logger = logging.getLogger(__name__)
 class CloneOutputResolution(NamedTuple):
     """Result of clone pair output resolution."""
 
-    outputs: Optional[Tuple[List[str], List[str]]]
-    skip_reason: Optional[str] = None
+    outputs: tuple[list[str], list[str]] | None
+    skip_reason: str | None = None
 
 
 def _check_enclosing_try_cleanup_hazard(
-    unit: Dict[str, Any],
+    unit: dict[str, Any],
     needed_outs: Sequence[str],
-    source_text: Optional[str],
-    tree: Optional[ast.AST],
+    source_text: str | None,
+    tree: ast.AST | None,
     *,
-    scope_node: Optional[ast.AST] = None,
-    bounds: Optional[Tuple[int, int]] = None,
+    scope_node: ast.AST | None = None,
+    bounds: tuple[int, int] | None = None,
 ) -> bool:
     """Checks whether any needed outputs are read in enclosing try/except/finally/with blocks."""
     if not needed_outs:
@@ -80,7 +69,7 @@ def _check_enclosing_try_cleanup_hazard(
     return _enclosing_try_reads_outputs(scope_node, u_s, u_e, set(needed_outs))
 
 
-def _has_unordered_multiset_outputs(unit: Dict[str, Any]) -> bool:
+def _has_unordered_multiset_outputs(unit: dict[str, Any]) -> bool:
     """Returns True if unit outputs are stored in an unordered set with multiple items."""
     for key in ("precomputed_outputs", "outputs"):
         val = unit.get(key)
@@ -90,14 +79,14 @@ def _has_unordered_multiset_outputs(unit: Dict[str, Any]) -> bool:
 
 
 def _validate_try_cleanup_hazard(
-    unit: Dict[str, Any],
+    unit: dict[str, Any],
     needed_outs: Sequence[str],
-    source_text: Optional[str],
-    tree: Optional[ast.AST],
+    source_text: str | None,
+    tree: ast.AST | None,
     *,
     side_idx: int,
     context: str,
-) -> Optional[CloneOutputResolution]:
+) -> CloneOutputResolution | None:
     """Validates that needed outputs are not read in enclosing try/except/finally/with blocks."""
     if not needed_outs:
         return None
@@ -129,10 +118,10 @@ def _validate_try_cleanup_hazard(
 
 
 def _pair_clone_outputs(
-    u1_outs: Union[Sequence[str], Set[str], frozenset[str]],
-    u2_outs: Union[Sequence[str], Set[str], frozenset[str]],
+    u1_outs: Sequence[str] | set[str] | frozenset[str],
+    u2_outs: Sequence[str] | set[str] | frozenset[str],
     allow_permuted_outputs: bool = False,
-) -> List[Tuple[str, str]]:
+) -> list[tuple[str, str]]:
     """Establishes an ordered 1-to-1 mapping between clone output variables."""
     if isinstance(u1_outs, (set, frozenset)) or isinstance(u2_outs, (set, frozenset)):
         logger.debug(
@@ -174,16 +163,16 @@ def _pair_clone_outputs(
         )
         return []
     # True 1-to-1 positional pairing
-    return list(zip(u1_dedup, u2_dedup))
+    return list(zip(u1_dedup, u2_dedup, strict=True))
 
 
 def _filter_valid_output_pairs(
-    pairs: Sequence[Tuple[str, str]],
-    u1_allowed: Optional[Set[str]],
-    u2_allowed: Optional[Set[str]],
+    pairs: Sequence[tuple[str, str]],
+    u1_allowed: set[str] | None,
+    u2_allowed: set[str] | None,
     *,
     reason: str,
-) -> Optional[Tuple[List[str], List[str]]]:
+) -> tuple[list[str], list[str]] | None:
     """Validates output pairs against allowed bindings and returns separated output lists."""
     for side_label, allowed_set, col_idx in (("u1", u1_allowed, 0), ("u2", u2_allowed, 1)):
         effective_allowed = set() if allowed_set is None else allowed_set
@@ -203,15 +192,15 @@ class GeneratorCloneSideData(NamedTuple):
     """Encapsulates per-side output candidates, downstream reads, and definite stores."""
 
     outputs: Sequence[str]
-    downstream: Optional[Set[str]] = None
-    definite: Optional[Set[str]] = None
+    downstream: set[str] | None = None
+    definite: set[str] | None = None
 
 
 def resolve_generator_subroutine_outputs(
     side1: GeneratorCloneSideData,
     side2: GeneratorCloneSideData,
     allow_permuted_outputs: bool = False,
-) -> Optional[Tuple[List[str], List[str]]]:
+) -> tuple[list[str], list[str]] | None:
     """Selects output variables needed downstream by either clone side, preserving
     per-side necessity."""
     outs1 = list(side1.outputs)
@@ -263,8 +252,8 @@ def resolve_generator_subroutine_outputs(
 
 
 def _extract_effective_unit_outputs(
-    unit: Dict[str, Any], scope: Dict[str, Any]
-) -> List[str]:
+    unit: dict[str, Any], scope: dict[str, Any]
+) -> list[str]:
     """Extracts non-global, non-local outputs from precomputed unit dict or analyzed scope."""
     raw = resolve_unit_declared_outputs(unit)
 
@@ -289,18 +278,18 @@ def _extract_effective_unit_outputs(
 
 @overload
 def resolve_clone_generator_subroutine_outputs(
-    u1: Dict[str, Any],
-    u2: Dict[str, Any],
-    scope1: Dict[str, Any],
-    scope2: Dict[str, Any],
-    source_text1: Optional[str] = None,
-    source_text2: Optional[str] = None,
-    tree1: Optional[ast.AST] = None,
-    tree2: Optional[ast.AST] = None,
-    repo_root: Optional[str] = None,
+    u1: dict[str, Any],
+    u2: dict[str, Any],
+    scope1: dict[str, Any],
+    scope2: dict[str, Any],
+    source_text1: str | None = None,
+    source_text2: str | None = None,
+    tree1: ast.AST | None = None,
+    tree2: ast.AST | None = None,
+    repo_root: str | None = None,
     skip_pre_unit_closures: bool = False,
-    source_digest1: Optional[str] = None,
-    source_digest2: Optional[str] = None,
+    source_digest1: str | None = None,
+    source_digest2: str | None = None,
     allow_permuted_outputs: bool = False,
     *,
     return_details: Literal[True],
@@ -309,58 +298,58 @@ def resolve_clone_generator_subroutine_outputs(
 
 @overload
 def resolve_clone_generator_subroutine_outputs(
-    u1: Dict[str, Any],
-    u2: Dict[str, Any],
-    scope1: Dict[str, Any],
-    scope2: Dict[str, Any],
-    source_text1: Optional[str] = None,
-    source_text2: Optional[str] = None,
-    tree1: Optional[ast.AST] = None,
-    tree2: Optional[ast.AST] = None,
-    repo_root: Optional[str] = None,
+    u1: dict[str, Any],
+    u2: dict[str, Any],
+    scope1: dict[str, Any],
+    scope2: dict[str, Any],
+    source_text1: str | None = None,
+    source_text2: str | None = None,
+    tree1: ast.AST | None = None,
+    tree2: ast.AST | None = None,
+    repo_root: str | None = None,
     skip_pre_unit_closures: bool = False,
-    source_digest1: Optional[str] = None,
-    source_digest2: Optional[str] = None,
+    source_digest1: str | None = None,
+    source_digest2: str | None = None,
     allow_permuted_outputs: bool = False,
     return_details: Literal[False] = False,
-) -> Optional[Tuple[List[str], List[str]]]: ...
+) -> tuple[list[str], list[str]] | None: ...
 
 
 @overload
 def resolve_clone_generator_subroutine_outputs(
-    u1: Dict[str, Any],
-    u2: Dict[str, Any],
-    scope1: Dict[str, Any],
-    scope2: Dict[str, Any],
-    source_text1: Optional[str] = None,
-    source_text2: Optional[str] = None,
-    tree1: Optional[ast.AST] = None,
-    tree2: Optional[ast.AST] = None,
-    repo_root: Optional[str] = None,
+    u1: dict[str, Any],
+    u2: dict[str, Any],
+    scope1: dict[str, Any],
+    scope2: dict[str, Any],
+    source_text1: str | None = None,
+    source_text2: str | None = None,
+    tree1: ast.AST | None = None,
+    tree2: ast.AST | None = None,
+    repo_root: str | None = None,
     skip_pre_unit_closures: bool = False,
-    source_digest1: Optional[str] = None,
-    source_digest2: Optional[str] = None,
+    source_digest1: str | None = None,
+    source_digest2: str | None = None,
     allow_permuted_outputs: bool = False,
     return_details: bool = False,
-) -> Union[Optional[Tuple[List[str], List[str]]], CloneOutputResolution]: ...
+) -> tuple[list[str], list[str]] | None | CloneOutputResolution: ...
 
 
 def resolve_clone_generator_subroutine_outputs(
-    u1: Dict[str, Any],
-    u2: Dict[str, Any],
-    scope1: Dict[str, Any],
-    scope2: Dict[str, Any],
-    source_text1: Optional[str] = None,
-    source_text2: Optional[str] = None,
-    tree1: Optional[ast.AST] = None,
-    tree2: Optional[ast.AST] = None,
-    repo_root: Optional[str] = None,
+    u1: dict[str, Any],
+    u2: dict[str, Any],
+    scope1: dict[str, Any],
+    scope2: dict[str, Any],
+    source_text1: str | None = None,
+    source_text2: str | None = None,
+    tree1: ast.AST | None = None,
+    tree2: ast.AST | None = None,
+    repo_root: str | None = None,
     skip_pre_unit_closures: bool = False,
-    source_digest1: Optional[str] = None,
-    source_digest2: Optional[str] = None,
+    source_digest1: str | None = None,
+    source_digest2: str | None = None,
     allow_permuted_outputs: bool = False,
     return_details: bool = False,
-) -> Union[Optional[Tuple[List[str], List[str]]], CloneOutputResolution]:
+) -> tuple[list[str], list[str]] | None | CloneOutputResolution:
     """Resolves output variable bindings for clone generator subroutines across two code units.
 
     Ensures necessity by analyzing downstream reads and enforces definite assignment
@@ -440,9 +429,9 @@ def resolve_clone_generator_subroutine_outputs(
         (u1, cands1, source_text1, tree1, source_digest1, scope1),
         (u2, cands2, source_text2, tree2, source_digest2, scope2),
     ]
-    target_srcs: List[Optional[str]] = []
-    target_trees: List[Optional[ast.AST]] = []
-    downstream_reads: List[Optional[Set[str]]] = []
+    target_srcs: list[str | None] = []
+    target_trees: list[ast.AST | None] = []
+    downstream_reads: list[set[str] | None] = []
     for u_item, cands, s_text, tr, s_digest, sc in targets:
         src = (
             s_text
@@ -543,20 +532,20 @@ def resolve_clone_generator_subroutine_outputs(
 
 @overload
 def resolve_clone_pair_outputs(
-    u1: Dict[str, Any],
-    u2: Dict[str, Any],
-    scope1: Dict[str, Any],
-    scope2: Dict[str, Any],
-    source_text1: Optional[str] = None,
-    source_text2: Optional[str] = None,
-    tree1: Optional[ast.AST] = None,
-    tree2: Optional[ast.AST] = None,
-    repo_root: Optional[str] = None,
+    u1: dict[str, Any],
+    u2: dict[str, Any],
+    scope1: dict[str, Any],
+    scope2: dict[str, Any],
+    source_text1: str | None = None,
+    source_text2: str | None = None,
+    tree1: ast.AST | None = None,
+    tree2: ast.AST | None = None,
+    repo_root: str | None = None,
     skip_pre_unit_closures: bool = False,
-    source_digest1: Optional[str] = None,
-    source_digest2: Optional[str] = None,
-    closure_strictness: Optional[str] = None,
-    require_pairing: Optional[bool] = None,
+    source_digest1: str | None = None,
+    source_digest2: str | None = None,
+    closure_strictness: str | None = None,
+    require_pairing: bool | None = None,
     allow_permuted_outputs: bool = False,
     *,
     return_details: Literal[True],
@@ -565,64 +554,64 @@ def resolve_clone_pair_outputs(
 
 @overload
 def resolve_clone_pair_outputs(
-    u1: Dict[str, Any],
-    u2: Dict[str, Any],
-    scope1: Dict[str, Any],
-    scope2: Dict[str, Any],
-    source_text1: Optional[str] = None,
-    source_text2: Optional[str] = None,
-    tree1: Optional[ast.AST] = None,
-    tree2: Optional[ast.AST] = None,
-    repo_root: Optional[str] = None,
+    u1: dict[str, Any],
+    u2: dict[str, Any],
+    scope1: dict[str, Any],
+    scope2: dict[str, Any],
+    source_text1: str | None = None,
+    source_text2: str | None = None,
+    tree1: ast.AST | None = None,
+    tree2: ast.AST | None = None,
+    repo_root: str | None = None,
     skip_pre_unit_closures: bool = False,
-    source_digest1: Optional[str] = None,
-    source_digest2: Optional[str] = None,
-    closure_strictness: Optional[str] = None,
-    require_pairing: Optional[bool] = None,
+    source_digest1: str | None = None,
+    source_digest2: str | None = None,
+    closure_strictness: str | None = None,
+    require_pairing: bool | None = None,
     allow_permuted_outputs: bool = False,
     return_details: Literal[False] = False,
-) -> Optional[Tuple[List[str], List[str]]]: ...
+) -> tuple[list[str], list[str]] | None: ...
 
 
 @overload
 def resolve_clone_pair_outputs(
-    u1: Dict[str, Any],
-    u2: Dict[str, Any],
-    scope1: Dict[str, Any],
-    scope2: Dict[str, Any],
-    source_text1: Optional[str] = None,
-    source_text2: Optional[str] = None,
-    tree1: Optional[ast.AST] = None,
-    tree2: Optional[ast.AST] = None,
-    repo_root: Optional[str] = None,
+    u1: dict[str, Any],
+    u2: dict[str, Any],
+    scope1: dict[str, Any],
+    scope2: dict[str, Any],
+    source_text1: str | None = None,
+    source_text2: str | None = None,
+    tree1: ast.AST | None = None,
+    tree2: ast.AST | None = None,
+    repo_root: str | None = None,
     skip_pre_unit_closures: bool = False,
-    source_digest1: Optional[str] = None,
-    source_digest2: Optional[str] = None,
-    closure_strictness: Optional[str] = None,
-    require_pairing: Optional[bool] = None,
+    source_digest1: str | None = None,
+    source_digest2: str | None = None,
+    closure_strictness: str | None = None,
+    require_pairing: bool | None = None,
     allow_permuted_outputs: bool = False,
     return_details: bool = False,
-) -> Union[Optional[Tuple[List[str], List[str]]], CloneOutputResolution]: ...
+) -> tuple[list[str], list[str]] | None | CloneOutputResolution: ...
 
 
 def resolve_clone_pair_outputs(
-    u1: Dict[str, Any],
-    u2: Dict[str, Any],
-    scope1: Dict[str, Any],
-    scope2: Dict[str, Any],
-    source_text1: Optional[str] = None,
-    source_text2: Optional[str] = None,
-    tree1: Optional[ast.AST] = None,
-    tree2: Optional[ast.AST] = None,
-    repo_root: Optional[str] = None,
+    u1: dict[str, Any],
+    u2: dict[str, Any],
+    scope1: dict[str, Any],
+    scope2: dict[str, Any],
+    source_text1: str | None = None,
+    source_text2: str | None = None,
+    tree1: ast.AST | None = None,
+    tree2: ast.AST | None = None,
+    repo_root: str | None = None,
     skip_pre_unit_closures: bool = False,
-    source_digest1: Optional[str] = None,
-    source_digest2: Optional[str] = None,
-    closure_strictness: Optional[str] = None,
-    require_pairing: Optional[bool] = None,
+    source_digest1: str | None = None,
+    source_digest2: str | None = None,
+    closure_strictness: str | None = None,
+    require_pairing: bool | None = None,
     allow_permuted_outputs: bool = False,
     return_details: bool = False,
-) -> Union[Optional[Tuple[List[str], List[str]]], CloneOutputResolution]:
+) -> tuple[list[str], list[str]] | None | CloneOutputResolution:
     """Resolves output variable bindings between two clone units, enforcing
     strict positional pairing and generator subroutine safety.
 
@@ -717,7 +706,7 @@ def resolve_clone_pair_outputs(
             else None
         )
     if not outs1 and not outs2:
-        res: Tuple[List[str], List[str]] = ([], [])
+        res: tuple[list[str], list[str]] = ([], [])
         return CloneOutputResolution(res, None) if return_details else res
 
     pairs = _pair_clone_outputs(

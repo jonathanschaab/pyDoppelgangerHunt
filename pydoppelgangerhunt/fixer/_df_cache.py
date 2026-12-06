@@ -4,21 +4,11 @@ from __future__ import annotations
 
 import ast
 from collections import OrderedDict
+from collections.abc import Callable, Sequence
 import hashlib
 import logging
 import threading
-from typing import (
-    Any,
-    Callable,
-    Dict,
-    List,
-    NamedTuple,
-    Optional,
-    Sequence,
-    Set,
-    Tuple,
-    TypeVar,
-)
+from typing import Any, NamedTuple, TypeVar
 
 from pydoppelgangerhunt.config import clear_closure_warning_cache
 from pydoppelgangerhunt.source_lines import parse_unit_coord
@@ -31,19 +21,19 @@ _downstream_cache_lock: threading.RLock = threading.RLock()
 _MAX_DOWNSTREAM_CACHE_SIZE: int = 1024
 _MAX_SCOPE_CACHE_SIZE: int = 1024
 _MAX_PARSED_TREE_CACHE_SIZE: int = 128
-_downstream_reads_cache: OrderedDict[Tuple[Any, ...], frozenset[str]] = OrderedDict()
-_parsed_tree_cache: OrderedDict[Tuple[str, int], Optional[ast.AST]] = OrderedDict()
+_downstream_reads_cache: OrderedDict[tuple[Any, ...], frozenset[str]] = OrderedDict()
+_parsed_tree_cache: OrderedDict[tuple[str, int], ast.AST | None] = OrderedDict()
 
-_scope_parent_maps: OrderedDict[ast.AST, Dict[ast.AST, ast.AST]] = OrderedDict()
-_scope_stmts_by_end: OrderedDict[ast.AST, Dict[int, List[ast.stmt]]] = OrderedDict()
-_scope_stmts_by_start: OrderedDict[ast.AST, Dict[int, List[ast.stmt]]] = OrderedDict()
-_scope_closures_cache: OrderedDict[Any, List[Tuple[Any, Set[str]]]] = OrderedDict()
-_scope_loops_cache: OrderedDict[ast.AST, List[Tuple[int, int, int]]] = OrderedDict()
-_scope_try_with_cache: OrderedDict[ast.AST, List[ast.AST]] = OrderedDict()
-_warned_lenient_closure: List[bool] = [False]
+_scope_parent_maps: OrderedDict[ast.AST, dict[ast.AST, ast.AST]] = OrderedDict()
+_scope_stmts_by_end: OrderedDict[ast.AST, dict[int, list[ast.stmt]]] = OrderedDict()
+_scope_stmts_by_start: OrderedDict[ast.AST, dict[int, list[ast.stmt]]] = OrderedDict()
+_scope_closures_cache: OrderedDict[Any, list[tuple[Any, set[str]]]] = OrderedDict()
+_scope_loops_cache: OrderedDict[ast.AST, list[tuple[int, int, int]]] = OrderedDict()
+_scope_try_with_cache: OrderedDict[ast.AST, list[ast.AST]] = OrderedDict()
+_warned_lenient_closure: list[bool] = [False]
 
 
-_SCOPE_ROOT_TYPES: Tuple[type, ...] = (
+_SCOPE_ROOT_TYPES: tuple[type, ...] = (
     ast.Module,
     ast.FunctionDef,
     ast.AsyncFunctionDef,
@@ -52,7 +42,7 @@ _SCOPE_ROOT_TYPES: Tuple[type, ...] = (
 )
 
 
-def _evict_tree_scopes(tree: Optional[ast.AST]) -> None:
+def _evict_tree_scopes(tree: ast.AST | None) -> None:
     """Purges scope-cache entries belonging to an evicted AST tree."""
     if tree is None or not isinstance(tree, ast.AST):
         return
@@ -88,7 +78,7 @@ def _store_lru_cache_entry(
     max_size: int,
 ) -> _CacheValT:
     """Stores key-value pair in an OrderedDict LRU cache with eviction outside lock."""
-    evicted_trees: List[ast.AST] = []
+    evicted_trees: list[ast.AST] = []
     with _downstream_cache_lock:
         if key in cache:
             cache.move_to_end(key)
@@ -131,8 +121,8 @@ def _get_or_compute_scope_cached(
 
 def _get_or_parse_tree(
     source_text: str,
-    source_digest: Optional[str] = None,
-) -> Optional[ast.AST]:
+    source_digest: str | None = None,
+) -> ast.AST | None:
     """Retrieves cached AST tree or parses source_text into an AST tree."""
     if not source_text.strip():
         return None
@@ -148,7 +138,7 @@ def _get_or_parse_tree(
             _parsed_tree_cache.move_to_end(key)
             return cached_tree
 
-    parsed: Optional[ast.AST] = None
+    parsed: ast.AST | None = None
     try:
         parsed = ast.parse(source_text)
         setattr(parsed, "_immutable_cached", True)
@@ -163,16 +153,16 @@ def _get_or_parse_tree(
 
 def _parse_source_tree(
     source_text: str,
-    tree: Optional[ast.AST] = None,
-    source_digest: Optional[str] = None,
-) -> Optional[ast.AST]:
+    tree: ast.AST | None = None,
+    source_digest: str | None = None,
+) -> ast.AST | None:
     """Parses Python source code into an AST tree if not already provided."""
     if tree is not None:
         return tree
     return _get_or_parse_tree(source_text, source_digest=source_digest)
 
 
-def _get_valid_unit_bounds(unit: Any) -> Optional[Tuple[int, int]]:
+def _get_valid_unit_bounds(unit: Any) -> tuple[int, int] | None:
     """Extracts positive start and end line coordinates from a unit dict."""
     if not isinstance(unit, dict):
         return None
@@ -187,8 +177,8 @@ def _get_valid_unit_bounds(unit: Any) -> Optional[Tuple[int, int]]:
 
 
 def _extract_first_unit_coord(
-    unit: Dict[str, Any], keys: Sequence[str]
-) -> Optional[int]:
+    unit: dict[str, Any], keys: Sequence[str]
+) -> int | None:
     """Returns the first successfully parsed coordinate among candidate keys."""
     if not isinstance(unit, dict):
         return None
@@ -203,15 +193,15 @@ def _extract_first_unit_coord(
     return None
 
 
-def _extract_unit_end_col(unit: Dict[str, Any]) -> Optional[int]:
+def _extract_unit_end_col(unit: dict[str, Any]) -> int | None:
     """Extracts end column offset from unit dictionary if present."""
     return _extract_first_unit_coord(unit, ("end_col", "end_col_offset"))
 
 
-def _get_scope_parent_map(scope_node: ast.AST) -> Dict[ast.AST, ast.AST]:
+def _get_scope_parent_map(scope_node: ast.AST) -> dict[ast.AST, ast.AST]:
     """Retrieves or builds cached parent map for AST nodes within the scope."""
-    def _compute() -> Dict[ast.AST, ast.AST]:
-        parent_map: Dict[ast.AST, ast.AST] = {}
+    def _compute() -> dict[ast.AST, ast.AST]:
+        parent_map: dict[ast.AST, ast.AST] = {}
         for parent in ast.walk(scope_node):
             for child in ast.iter_child_nodes(parent):
                 parent_map[child] = parent
@@ -222,9 +212,9 @@ def _get_scope_parent_map(scope_node: ast.AST) -> Dict[ast.AST, ast.AST]:
 
 def _index_scope_stmts(
     scope_node: ast.AST, *, use_end_lineno: bool
-) -> Dict[int, List[ast.stmt]]:
+) -> dict[int, list[ast.stmt]]:
     """Indexes statement nodes within a scope by start or end line number."""
-    m: Dict[int, List[ast.stmt]] = {}
+    m: dict[int, list[ast.stmt]] = {}
     for node in ast.walk(scope_node):
         if node is scope_node or not isinstance(node, ast.stmt):
             continue
@@ -241,7 +231,7 @@ def _index_scope_stmts(
 
 def _get_scope_stmts_by_end_lineno(
     scope_node: ast.AST,
-) -> Dict[int, List[ast.stmt]]:
+) -> dict[int, list[ast.stmt]]:
     """Retrieves or builds cached map of statement end line numbers to statement nodes."""
     return _get_or_compute_scope_cached(
         _scope_stmts_by_end,
@@ -252,7 +242,7 @@ def _get_scope_stmts_by_end_lineno(
 
 def _get_scope_stmts_by_start_lineno(
     scope_node: ast.AST,
-) -> Dict[int, List[ast.stmt]]:
+) -> dict[int, list[ast.stmt]]:
     """Retrieves or builds cached map of statement start line numbers to statement nodes."""
     return _get_or_compute_scope_cached(
         _scope_stmts_by_start,
@@ -262,8 +252,8 @@ def _get_scope_stmts_by_start_lineno(
 
 
 def _resolve_unit_ast_end_col(
-    scope_node: ast.AST, unit: Dict[str, Any]
-) -> Optional[int]:
+    scope_node: ast.AST, unit: dict[str, Any]
+) -> int | None:
     """Resolves end column offset from statement boundaries within the enclosing scope."""
     bounds = _get_valid_unit_bounds(unit)
     if bounds is None:
@@ -274,10 +264,10 @@ def _resolve_unit_ast_end_col(
     stmts_by_end = _get_scope_stmts_by_end_lineno(scope_node)
     matching_stmts = list(stmts_by_end.get(u_end, []))
 
-    inner_stmts: List[ast.stmt] = []
+    inner_stmts: list[ast.stmt] = []
     if matching_stmts:
         matching_set = set(matching_stmts)
-        non_leaf_stmts: Set[ast.stmt] = set()
+        non_leaf_stmts: set[ast.stmt] = set()
         for s in matching_stmts:
             curr = parent_map.get(s)
             while curr is not None:
@@ -341,7 +331,7 @@ def _resolve_unit_ast_end_col(
                     and getattr(s, "lineno", 0) == u_start
                     and getattr(s, "col_offset", 0) == start_col
                     for s in _get_scope_stmts_by_start_lineno(scope_node).get(
-                        u_start, []
+                        u_start, ()
                     )
                 )
             )
@@ -399,15 +389,15 @@ class _DownstreamCacheKey(NamedTuple):
     content_digest: str
     start: int
     end: int
-    start_col: Optional[int]
-    end_col: Optional[int]
-    candidates: Optional[frozenset[str]]
+    start_col: int | None
+    end_col: int | None
+    candidates: frozenset[str] | None
     skip_pre_unit_closures: bool
-    unit_inputs: Optional[frozenset[str]] = None
+    unit_inputs: frozenset[str] | None = None
     is_subroutine: bool = False
 
 
-def _coerce_string_frozenset(raw_items: Any) -> Optional[frozenset[str]]:
+def _coerce_string_frozenset(raw_items: Any) -> frozenset[str] | None:
     """Safely coerces strings and ints from arbitrary raw inputs into a frozenset."""
     if raw_items is None:
         return None
@@ -426,14 +416,14 @@ def _coerce_string_frozenset(raw_items: Any) -> Optional[frozenset[str]]:
 
 def _build_downstream_cache_key(
     source_text: str,
-    unit: Dict[str, Any],
+    unit: dict[str, Any],
     u_start: int,
     u_end: int,
-    candidates: Optional[Set[str]],
+    candidates: set[str] | None,
     skip_pre_unit_closures: bool,
-    source_digest: Optional[str] = None,
-    resolved_end_col: Optional[int] = None,
-    unit_inputs: Optional[Set[str]] = None,
+    source_digest: str | None = None,
+    resolved_end_col: int | None = None,
+    unit_inputs: set[str] | None = None,
 ) -> _DownstreamCacheKey:
     """Forms a persistent cache key for downstream AST read analysis.
 

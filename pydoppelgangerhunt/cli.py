@@ -8,7 +8,8 @@ import logging
 import os
 from pathlib import Path
 import sys
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from collections.abc import Sequence
+from typing import Any
 
 from pydoppelgangerhunt.baseline import (
     BaselineFingerprints,
@@ -259,17 +260,17 @@ def _write_artifact_file(dest_path: str, content: str, label: str, verbose: bool
 
 
 def _audit_clone_risk_warnings(
-    u1: Dict[str, Any],
-    u2: Dict[str, Any],
+    u1: dict[str, Any],
+    u2: dict[str, Any],
     *,
     audit_blame: bool = False,
-    cov_data: Optional[Dict[str, Set[int]]] = None,
+    cov_data: dict[str, set[int]] | None = None,
     use_color: bool = False,
     indent: str = "    ",
-    repo_root: Optional[str] = None,
-) -> List[str]:
+    repo_root: str | None = None,
+) -> list[str]:
     """Audits temporal divergence and asymmetric test coverage risks for a clone pair."""
-    lines: List[str] = []
+    lines: list[str] = []
     if audit_blame:
         div = check_temporal_divergence(u1, u2, repo_root=repo_root)
         if div:
@@ -290,7 +291,7 @@ def _audit_clone_risk_warnings(
 
 def _run_type4_semantic_audit(
     target: str,
-    excludes: List[str],
+    excludes: list[str],
     strict_type4: bool,
     use_color: bool,
 ) -> bool:
@@ -312,9 +313,9 @@ def _run_type4_semantic_audit(
 
 
 def _format_scan_mode_description(
-    args: Optional[argparse.Namespace] = None,
+    args: argparse.Namespace | None = None,
     *,
-    eff_cfg: Optional[EffectiveScanConfig] = None,
+    eff_cfg: EffectiveScanConfig | None = None,
     strip_annotations: bool,
     strip_docstrings: bool,
     idioms_enabled: bool,
@@ -330,7 +331,7 @@ def _format_scan_mode_description(
             return bool(getattr(args, name))
         return False
 
-    modes: List[str] = ["functions"]
+    modes: list[str] = ["functions"]
     if not _flag("functions_only"):
         modes.append("compound blocks")
     flag_modes = [
@@ -365,7 +366,7 @@ def _format_scan_mode_description(
     return " + ".join(modes)
 
 
-def _render_dry_scorecard(stats: Dict[str, Any], use_color: bool) -> None:
+def _render_dry_scorecard(stats: dict[str, Any], use_color: bool) -> None:
     """Emits ASCII scorecard and duplication summary to console."""
     print("\n" + "=" * 55)
     grade = str(stats.get("grade", "A+"))
@@ -378,18 +379,18 @@ def _render_dry_scorecard(stats: Dict[str, Any], use_color: bool) -> None:
 
 
 def _render_pair_diff_and_suggestions(
-    u1: Dict[str, Any],
-    u2: Dict[str, Any],
+    u1: dict[str, Any],
+    u2: dict[str, Any],
     *,
     args: argparse.Namespace,
     target_repo_root: str = ".",
-    repo_root: Optional[str] = None,
+    repo_root: str | None = None,
     use_color: bool,
     indent: str = "    ",
-) -> List[str]:
+) -> list[str]:
     """Renders optional refactoring suggestion and unified diff for a pair of clone units."""
     effective_root = repo_root or target_repo_root
-    lines: List[str] = []
+    lines: list[str] = []
     if args.suggest:
         sug = synthesize_refactoring_suggestion(u1, u2, repo_root=effective_root)
         sug_colored = colorize(sug, COLOR_YELLOW, use_color)
@@ -408,8 +409,8 @@ def _render_pair_diff_and_suggestions(
 
 def _safe_call_git_diff_helper(
     fn: Any,
-    since_ref: Optional[str],
-    repo_root: Optional[str],
+    since_ref: str | None,
+    repo_root: str | None,
 ) -> Any:
     """Invokes git diff helper function supporting optional repo_root parameter."""
     try:
@@ -424,7 +425,7 @@ def _normalize_git_paths_for_target(
     raw_paths: Sequence[str],
     git_root: str,
     target_repo_root: str,
-) -> List[str]:
+) -> list[str]:
     """Filters and retains worktree-relative Git paths located within the target subdirectory."""
     try:
         res_git = Path(git_root).resolve()
@@ -435,8 +436,8 @@ def _normalize_git_paths_for_target(
         return [p for p in raw_paths if p]
 
     resolver = CanonicalPathResolver(target_root=res_target, repo_root=res_git)
-    normalized: List[str] = []
-    seen: Set[str] = set()
+    normalized: list[str] = []
+    seen: set[str] = set()
     for p_str in raw_paths:
         if not p_str or p_str in seen:
             continue
@@ -449,7 +450,7 @@ def _normalize_git_paths_for_target(
 
 
 def _normalize_modified_ranges_for_target(
-    modified_ranges: Dict[str, List[Tuple[int, int]]],
+    modified_ranges: dict[str, list[tuple[int, int]]],
     git_root: str,
     target_repo_root: str,
 ) -> DiffRangeMap:
@@ -475,8 +476,8 @@ def _normalize_modified_ranges_for_target(
         )
 
     resolver = CanonicalPathResolver(target_root=res_target, repo_root=res_git)
-    repo_ranges: Dict[str, List[Tuple[int, int]]] = {}
-    target_ranges: Dict[str, List[Tuple[int, int]]] = {}
+    repo_ranges: dict[str, list[tuple[int, int]]] = {}
+    target_ranges: dict[str, list[tuple[int, int]]] = {}
     for p_str, ranges in modified_ranges.items():
         if not p_str:
             continue
@@ -486,7 +487,7 @@ def _normalize_modified_ranges_for_target(
             repo_ranges[p_str] = ranges
             target_ranges[rel] = ranges
 
-    flat_tagged: Dict[str, List[Tuple[int, int]]] = {}
+    flat_tagged: dict[str, list[tuple[int, int]]] = {}
     for p, r in repo_ranges.items():
         flat_tagged[f"repo:{p}"] = r
         flat_tagged[p] = r
@@ -501,14 +502,14 @@ def _normalize_modified_ranges_for_target(
 
 
 def _apply_baseline_and_diff_filters(
-    clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
+    clones: list[tuple[float, dict[str, Any], dict[str, Any]]],
     args: argparse.Namespace,
-    tool_cfg: Dict[str, Any],
+    tool_cfg: dict[str, Any],
     target_repo_root: str = ".",
-    preloaded_baseline: Optional[BaselineFingerprints] = None,
-    target: Optional[str] = None,
-    repo_root: Optional[str] = None,
-) -> Tuple[List[Tuple[float, Dict[str, Any], Dict[str, Any]]], Optional[int]]:
+    preloaded_baseline: BaselineFingerprints | None = None,
+    target: str | None = None,
+    repo_root: str | None = None,
+) -> tuple[list[tuple[float, dict[str, Any], dict[str, Any]]], int | None]:
     """Applies baseline pruning, baseline suppression, and git diff line filtering.
 
     Returns:
@@ -624,21 +625,21 @@ def _apply_baseline_and_diff_filters(
 
 
 def _render_text_violations(
-    clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
+    clones: list[tuple[float, dict[str, Any], dict[str, Any]]],
     threshold: float,
     sort_by: str,
     *,
     args: argparse.Namespace,
-    families: Optional[List[Dict[str, Any]]] = None,
-    cov_data: Optional[Dict[str, Set[int]]] = None,
+    families: list[dict[str, Any]] | None = None,
+    cov_data: dict[str, set[int]] | None = None,
     use_color: bool = False,
     target_repo_root: str = ".",
-    repo_root: Optional[str] = None,
+    repo_root: str | None = None,
     audit_tests_enabled: bool = False,
-) -> List[str]:
+) -> list[str]:
     """Renders human-readable text output for clone violations (either clustered families or pairwise)."""
     effective_root = repo_root or target_repo_root
-    report_lines: List[str] = []
+    report_lines: list[str] = []
     active_cov = cov_data or {}
     if args.cluster and families is not None:
         title = f"\n[VIOLATION] Clustered into {len(families)} Clone Family/Families (from {len(clones)} pairwise hits) >= {threshold:.0%}:\n"
@@ -742,9 +743,9 @@ def _render_text_violations(
 
 
 def _lookup_config_value(
-    tool_cfg: Dict[str, Any],
+    tool_cfg: dict[str, Any],
     *keys: str,
-) -> Tuple[bool, Any]:
+) -> tuple[bool, Any]:
     """Looks up the first present key from a sequence of alias names in configuration.
 
     Returns:
@@ -758,8 +759,8 @@ def _lookup_config_value(
 
 def _resolve_strip_option(
     args: argparse.Namespace,
-    tool_cfg: Dict[str, Any],
-    active_calib: Dict[str, Any],
+    tool_cfg: dict[str, Any],
+    active_calib: dict[str, Any],
     has_explicit_cfg: bool,
     strip_name: str,
     preserve_name: str,
@@ -805,11 +806,11 @@ def _resolve_strip_option(
 
 
 def _resolve_frequency_option(
-    cli_arg: Optional[float],
-    tool_cfg: Dict[str, Any],
-    active_calib: Dict[str, Any],
+    cli_arg: float | None,
+    tool_cfg: dict[str, Any],
+    active_calib: dict[str, Any],
     has_explicit_cfg: bool,
-) -> Optional[float]:
+) -> float | None:
     """Resolves index frequency with precedence: CLI -> explicit config -> calibration -> implicit config -> default (0.25)."""
     if cli_arg is not None:
         return cli_arg
@@ -828,18 +829,18 @@ def _resolve_frequency_option(
     return 0.25
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class EffectiveScanConfig:
     """Resolved scan configuration attributes after evaluating precedence hierarchies."""
 
     min_lines: int
     min_tokens: int
-    min_corpus_size: Optional[int]
+    min_corpus_size: int | None
     window_size: int
     min_expr_complexity: int
     min_frequency: int
-    max_index_frequency: Optional[float]
-    excludes: List[str]
+    max_index_frequency: float | None
+    excludes: list[str]
     strip_annotations: bool
     strip_docstrings: bool
     call_sequences: bool
@@ -848,7 +849,7 @@ class EffectiveScanConfig:
     stop_shingles: bool
     bag_of_tokens: bool
     tfidf: bool
-    novel_pair_budget: Optional[int] = None
+    novel_pair_budget: int | None = None
     include_notebooks: bool = False
     functions_only: bool = False
     sliding_window: bool = False
@@ -868,7 +869,7 @@ class EffectiveScanConfig:
     abstract_expressions: bool = False
     gapped_tolerance: bool = False
 
-    def to_calibration_config(self, args: Optional[argparse.Namespace] = None, scope: Optional[str] = None) -> Dict[str, Any]:
+    def to_calibration_config(self, args: argparse.Namespace | None = None, scope: str | None = None) -> dict[str, Any]:
         """Builds active configuration dictionary for calibration hashing and comparison."""
         inc_notebooks = self.include_notebooks if self.include_notebooks else (bool(getattr(args, "notebooks", False)) if args else False)
         return {
@@ -910,18 +911,18 @@ class EffectiveScanConfig:
 
 def _resolve_effective_config(
     args: argparse.Namespace,
-    tool_cfg: Dict[str, Any],
-    calib_dict: Optional[Dict[str, Any]],
+    tool_cfg: dict[str, Any],
+    calib_dict: dict[str, Any] | None,
 ) -> EffectiveScanConfig:
     """Resolves effective scan options following CLI -> explicit config -> calibration -> implicit config -> default precedence."""
-    active_calib: Dict[str, Any] = dict(calib_dict) if (calib_dict and isinstance(calib_dict, dict)) else {}
+    active_calib: dict[str, Any] = dict(calib_dict) if (calib_dict and isinstance(calib_dict, dict)) else {}
     has_explicit_cfg = bool(args.config)
 
     max_index_frequency = _resolve_frequency_option(
         args.max_index_frequency, tool_cfg, active_calib, has_explicit_cfg
     )
 
-    int_specs: Sequence[Tuple[str, Tuple[str, ...], Optional[int], int, Optional[int]]] = (
+    int_specs: Sequence[tuple[str, tuple[str, ...], int | None, int, int | None]] = (
         ("min_lines", ("min_lines",), args.min_lines, 1, 8),
         ("min_tokens", ("min_tokens",), args.min_tokens, 1, 15),
         ("min_corpus_size", ("min_corpus_units", "min_corpus_size"), args.min_corpus_units, 0, None),
@@ -930,7 +931,7 @@ def _resolve_effective_config(
         ("min_frequency", ("min_calibration_frequency", "min_frequency"), args.min_calibration_frequency, 1, 1),
         ("novel_pair_budget", ("novel_pair_budget", "max_novel_shingle_pair_budget", "novel_shingle_pair_budget"), args.novel_pair_budget, 0, None),
     )
-    resolved_ints: Dict[str, Optional[int]] = {}
+    resolved_ints: dict[str, int | None] = {}
     for calib_key, cfg_aliases, cli_arg, min_bound, default_val in int_specs:
         has_cfg_entry, cfg_val = _lookup_config_value(tool_cfg, *cfg_aliases)
         if cli_arg is not None:
@@ -970,7 +971,7 @@ def _resolve_effective_config(
     strip_annotations = bool(args.strip_annotations)
     strip_docstrings = bool(args.strip_docstrings)
 
-    bool_specs: Sequence[Tuple[str, str, str, bool]] = (
+    bool_specs: Sequence[tuple[str, str, str, bool]] = (
         ("bag_of_tokens", "bag_of_tokens", "bag_of_tokens", False),
         ("call_sequences", "call_sequences", "call_sequences", False),
         ("filter_stop_shingles", "stop_shingles", "stop_shingles", False),
@@ -992,7 +993,7 @@ def _resolve_effective_config(
         ("comprehensions", "comprehensions", "comprehensions", False),
         ("complex_expressions", "complex_expressions", "complex_expressions", False),
     )
-    resolved_bools: Dict[str, bool] = {}
+    resolved_bools: dict[str, bool] = {}
     for calib_key, cli_attr, cfg_key, default_val in bool_specs:
         has_cfg, cfg_val = _lookup_config_value(tool_cfg, cfg_key, calib_key)
         cli_val = getattr(args, cli_attr, None)
@@ -1055,7 +1056,7 @@ def _resolve_effective_config(
     )
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     """Main execution CLI entrypoint."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
@@ -1072,7 +1073,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     use_color = supports_color(args.color)
 
     # Load configuration from pyproject.toml / config file
-    tool_cfg: Dict[str, Any] = {}
+    tool_cfg: dict[str, Any] = {}
     if args.config:
         tool_cfg = load_tool_config(args.config)
     else:
@@ -1134,7 +1135,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     cfg_skip = _safe_bool(tool_cfg.get("skip_pre_unit_closures", False))
 
     if args.closure_strictness is not None:
-        cli_strictness: Optional[str] = args.closure_strictness
+        cli_strictness: str | None = args.closure_strictness
         cli_skip: bool = _safe_bool(args.skip_pre_unit_closures)
         if (
             str(cli_strictness).strip().lower() in ("strict", "fail_closed")
@@ -1172,9 +1173,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
 
     baseline_path = args.baseline or tool_cfg.get("baseline")
-    preloaded_baseline: Optional[BaselineFingerprints] = None
-    calib_dict: Optional[Dict[str, Any]] = None
-    scan_offset: Optional[str] = None
+    preloaded_baseline: BaselineFingerprints | None = None
+    calib_dict: dict[str, Any] | None = None
+    scan_offset: str | None = None
     if baseline_path and not args.record_baseline and os.path.exists(baseline_path):
         preloaded_baseline = load_baseline(baseline_path)
         calib_dict = getattr(preloaded_baseline, "corpus_calibration", None)
@@ -1236,7 +1237,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     )
                 )
 
-    diff_files: Optional[Sequence[str]] = None
+    diff_files: Sequence[str] | None = None
     if args.diff_only:
         git_diff_root = git_worktree_root
         raw_diff_files = _safe_call_git_diff_helper(
@@ -1306,8 +1307,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         novel_pair_budget=eff_cfg.novel_pair_budget,
     )
 
-    clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]]
-    recorded_calib: Optional[Dict[str, Any]] = None
+    clones: list[tuple[float, dict[str, Any], dict[str, Any]]]
+    recorded_calib: dict[str, Any] | None = None
     if isinstance(scan_res, tuple) and len(scan_res) == 2 and isinstance(scan_res[1], dict):
         clones, recorded_calib = scan_res
     elif isinstance(scan_res, list):
@@ -1439,7 +1440,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.top is not None and 0 < args.top < len(clones):
         clones = clones[:args.top]
 
-    families: Optional[List[Dict[str, Any]]] = None
+    families: list[dict[str, Any]] | None = None
     if args.cluster:
         linkage_strategy = args.linkage or str(tool_cfg.get("linkage", "single"))
         cluster_floor = (
@@ -1459,7 +1460,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             linkage_tolerance=linkage_tol,
         )
 
-    stats: Optional[Dict[str, Any]] = None
+    stats: dict[str, Any] | None = None
     if args.stats or args.summary or args.html:
         stats = compute_repository_dry_stats(
             target,
@@ -1470,7 +1471,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.summary:
             _write_artifact_file(args.summary, format_markdown_summary(stats, target), "SUMMARY", args.format == "text")
 
-    cov_data: Dict[str, Set[int]] = {}
+    cov_data: dict[str, set[int]] = {}
     if args.coverage:
         cov_data = read_coverage_data(args.coverage)
 

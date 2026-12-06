@@ -6,7 +6,7 @@ import ast
 import hashlib
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Set
+from typing import Any
 
 import pytest
 
@@ -333,7 +333,7 @@ def test_helper_inserted_before_decorators(tmp_path: Path) -> None:
 
 def test_static_methods_propagation_in_synthesis_and_patch(tmp_path: Path) -> None:
     """Verifies is_static propagates into synthesize_shared_helper_code and method_binding='method'."""
-    u1: Dict[str, Any] = {
+    u1: dict[str, Any] = {
         "file": "calc.py",
         "start": 3,
         "end": 4,
@@ -341,7 +341,7 @@ def test_static_methods_propagation_in_synthesis_and_patch(tmp_path: Path) -> No
         "kind": "function",
         "enclosing_class": "Calculator",
     }
-    u2: Dict[str, Any] = {
+    u2: dict[str, Any] = {
         "file": "calc.py",
         "start": 7,
         "end": 8,
@@ -651,11 +651,11 @@ def test_synthesize_shared_helper_code_body_typing_imports(tmp_path: Path) -> No
 
 def test_defensive_unit_file_and_name_none_handling() -> None:
     """Verifies that units with None or missing file/name attributes are handled without exceptions."""
-    u_none_file: Dict[str, Any] = {"file": None, "start": 1, "end": 5, "name": "test"}
+    u_none_file: dict[str, Any] = {"file": None, "start": 1, "end": 5, "name": "test"}
     assert filter_overlapping_clone_units([u_none_file]) == [u_none_file]
     assert not check_units_overlap(u_none_file, {"file": "a.py", "start": 1, "end": 5})
 
-    u_none_name: Dict[str, Any] = {"file": "a.py", "start": 1, "end": 5, "name": None}
+    u_none_name: dict[str, Any] = {"file": "a.py", "start": 1, "end": 5, "name": None}
     suggestion = synthesize_refactoring_suggestion(u_none_name, u_none_name)
     assert "[REFACTOR SUGGESTION]" in suggestion
 
@@ -1641,9 +1641,8 @@ def test_infer_helper_return_type_untyped_generator_return_value() -> None:
     assert ret_t == "Generator[int, None, Any]"
 
 
-@pytest.mark.skipif(sys.version_info < (3, 10), reason="Pattern matching requires Python 3.10+")
 def test_pattern_match_variable_bindings_scope() -> None:
-    """Verifies that Python 3.10+ pattern match bindings are recognized as local stores, not escaping reads."""
+    """Verifies that pattern match bindings are recognized as local stores, not escaping reads."""
     code = (
         "def process(val):\n"
         "    match val:\n"
@@ -2249,11 +2248,11 @@ def test_file_patch_plan_content_digest_caching() -> None:
     ],
 )
 def test_infer_outputs_return_type_symmetric_conditional_outs(
-    helper_outs: List[str],
-    outs2: List[str],
-    cond_outs: Set[str],
-    meta1: Dict[str, Any],
-    meta2: Dict[str, Any],
+    helper_outs: list[str],
+    outs2: list[str],
+    cond_outs: set[str],
+    meta1: dict[str, Any],
+    meta2: dict[str, Any],
     expected: str,
 ) -> None:
     """Verifies that conditional_outs checks both primary and paired clone variables."""
@@ -2777,12 +2776,12 @@ def test_infer_helper_return_type_yield_from_unsplit_pipe_union() -> None:
     """Verifies _infer_helper_return_type unwraps pipe union iterables in yield from."""
     from pydoppelgangerhunt.fixer.synthesis import _infer_helper_return_type
 
-    scope: Dict[str, Any] = {
+    scope: dict[str, Any] = {
         "has_yield": True,
         "yield_expr_names": [("yield_from", "items")],
     }
-    meta1: Dict[str, Any] = {"items": {"type": "List[int] | List[str]"}}
-    meta2: Dict[str, Any] = {}
+    meta1: dict[str, Any] = {"items": {"type": "List[int] | List[str]"}}
+    meta2: dict[str, Any] = {}
     res = _infer_helper_return_type(
         resolved_ret="Any",
         helper_outputs=[],

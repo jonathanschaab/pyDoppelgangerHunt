@@ -6,7 +6,7 @@ import ast
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any
 
 import pytest
 
@@ -183,7 +183,7 @@ def test_parse_unit_coord_overload_and_default_none() -> None:
     ],
 )
 def test_get_valid_unit_bounds_malformed_coordinates(
-    unit_dict: Dict[str, Any], expected: Optional[Tuple[int, int]]
+    unit_dict: dict[str, Any], expected: tuple[int, int] | None
 ) -> None:
     """Verifies that _get_valid_unit_bounds handles malformed coordinates defensively."""
     assert _get_valid_unit_bounds(unit_dict) == expected
@@ -1737,25 +1737,24 @@ def test_review_edge_cases_multiline_end_col_class_walrus_and_top_config(
     assert "x" in sc_in_a["conditional_outputs"] and "x" in sc_in_b["conditional_outputs"]
     assert not sc_in_a["is_control_flow_safe"] and not sc_in_b["is_control_flow_safe"]
 
-    # 17. Finding 1.3: _extract_helper_symbols handles match/case bindings and bare AnnAssign
-    if sys.version_info >= (3, 10):
-        match_helper_src = (
-            "class C:\n"
-            "    bare_attr: OuterType\n"
-            "    val = bare_attr\n"
-            "    match cmd:\n"
-            "        case [first, *rest]:\n"
-            "            out = first + len(rest)\n"
-            "        case {'k': mapped, **extra}:\n"
-            "            out = mapped + len(extra)\n"
-        )
-        m_free, _, _ = _extract_helper_symbols(ast.parse(match_helper_src))
-        assert "first" not in m_free
-        assert "rest" not in m_free
-        assert "mapped" not in m_free
-        assert "extra" not in m_free
-        assert "bare_attr" in m_free
-        assert "OuterType" in m_free
+    # 17. _extract_helper_symbols handles match/case bindings and bare AnnAssign
+    match_helper_src = (
+        "class C:\n"
+        "    bare_attr: OuterType\n"
+        "    val = bare_attr\n"
+        "    match cmd:\n"
+        "        case [first, *rest]:\n"
+        "            out = first + len(rest)\n"
+        "        case {'k': mapped, **extra}:\n"
+        "            out = mapped + len(extra)\n"
+    )
+    m_free, _, _ = _extract_helper_symbols(ast.parse(match_helper_src))
+    assert "first" not in m_free
+    assert "rest" not in m_free
+    assert "mapped" not in m_free
+    assert "extra" not in m_free
+    assert "bare_attr" in m_free
+    assert "OuterType" in m_free
 
     # 18. Finding 1.4: Interior line pragmas preserved on multi-line expression units
     from pydoppelgangerhunt.fixer.patch import (
@@ -2229,18 +2228,17 @@ def test_review_edge_cases_multiline_end_col_class_walrus_and_top_config(
     )
 
     # 37. Wildcard "_" pattern target ignored in _extract_helper_symbols
-    if sys.version_info >= (3, 10):
-        match_wc_tree = ast.parse(
-            "def _shared_match(val):\n"
-            "    match val:\n"
-            "        case {'k': x, **rest}:\n"
-            "            return _\n"
-        )
-        match_node = match_wc_tree.body[0].body[0]  # type: ignore[attr-defined]
-        match_node.cases[0].pattern.rest = "_"
-        wc_free, wc_def, _ = _extract_helper_symbols(match_wc_tree)
-        assert "_" in wc_free
-        assert "_" not in wc_def
+    match_wc_tree = ast.parse(
+        "def _shared_match(val):\n"
+        "    match val:\n"
+        "        case {'k': x, **rest}:\n"
+        "            return _\n"
+    )
+    match_node = match_wc_tree.body[0].body[0]  # type: ignore[attr-defined]
+    match_node.cases[0].pattern.rest = "_"
+    wc_free, wc_def, _ = _extract_helper_symbols(match_wc_tree)
+    assert "_" in wc_free
+    assert "_" not in wc_def
 
     # 38. Finding 1: ast.For target traversal in _analyze_block_assignment only records Store names
     from pydoppelgangerhunt.fixer.scope import _analyze_block_assignment
@@ -2350,13 +2348,13 @@ def test_review_edge_cases_multiline_end_col_class_walrus_and_top_config(
     from pydoppelgangerhunt.fixer.synthesis import _prune_unreferenced_lhs_scope
 
     super_rhs_lines = ["self.res = [super().transform(x) for x in items]\n"]
-    super_unit: Dict[str, Any] = {
+    super_unit: dict[str, Any] = {
         "kind": "comprehension",
         "inputs": ["self", "items"],
         "receiver_param": "self",
         "receiver_kind": "instance",
     }
-    super_scope: Dict[str, Any] = {
+    super_scope: dict[str, Any] = {
         "inputs": ["self", "items"],
         "free_vars": ["self", "items"],
         "attrs_read": [],

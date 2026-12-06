@@ -7,17 +7,8 @@ import builtins
 import logging
 import re
 import textwrap
-from typing import (
-    Any,
-    Dict,
-    Iterable,
-    List,
-    Optional,
-    Sequence,
-    Set,
-    Tuple,
-    Union,
-)
+from collections.abc import Iterable, Sequence
+from typing import Any
 
 from pydoppelgangerhunt.fixer._df_cache import _get_or_parse_tree
 from pydoppelgangerhunt.fixer._df_closures import (
@@ -26,7 +17,12 @@ from pydoppelgangerhunt.fixer._df_closures import (
     iter_nested_scope_header_nodes,
 )
 from pydoppelgangerhunt.fixer._df_hazards import collect_downstream_read_names
-from pydoppelgangerhunt.fixer._df_visitors import _OuterExprVisitor, _UnitLiveInVisitor
+from pydoppelgangerhunt.fixer._df_visitors import (
+    _OuterExprVisitor,
+    _UnitLiveInVisitor,
+    _extract_pattern_bound_name,
+    _iter_comprehension_element_nodes,
+)
 from pydoppelgangerhunt.reporters import extract_unit_source_code
 from pydoppelgangerhunt.fixer.source import (
     _SUBROUTINE_KINDS,
@@ -44,7 +40,7 @@ from pydoppelgangerhunt.fixer.source import (
 
 logger = logging.getLogger(__name__)
 
-BUILTIN_NAMES: Set[str] = set(dir(builtins))
+BUILTIN_NAMES: set[str] = set(dir(builtins))
 
 
 _SYNTHETIC_WRAPPER_NAME: str = "__pdh_wrapper__"
@@ -57,10 +53,10 @@ def _is_mangled_name(name: str) -> bool:
 
 def _unfold_receiver_attribute(
     node: ast.AST,
-    receiver_names: Optional[Sequence[str]] = None,
-) -> Optional[str]:
+    receiver_names: Sequence[str] | None = None,
+) -> str | None:
     """Unfolds chained attribute access on receiver parameters (e.g. self.config.timeout -> 'self.config.timeout')."""
-    parts: List[str] = []
+    parts: list[str] = []
     curr: ast.AST = node
     while isinstance(curr, ast.Attribute):
         parts.append(curr.attr)
@@ -74,7 +70,7 @@ def _unfold_receiver_attribute(
 
 def _normalize_receiver_attr_name(
     attr: str,
-    receiver_param: Optional[str] = None,
+    receiver_param: str | None = None,
 ) -> str:
     """Normalizes receiver attribute prefix (e.g. 'self.x', 'this.x', 'cls.x') to canonical '<rec>.x'."""
     pfxs = ["self.", "cls."]
@@ -88,12 +84,12 @@ def _normalize_receiver_attr_name(
 
 def _normalize_receiver_attrs(
     attrs: Sequence[str],
-    receiver_param: Optional[str] = None,
-) -> Set[str]:
+    receiver_param: str | None = None,
+) -> set[str]:
     """Normalizes a collection of receiver attribute strings to canonical '<rec>.*' form."""
     return {_normalize_receiver_attr_name(a, receiver_param) for a in attrs}
 
-def _extract_arg_names(args: ast.arguments) -> Set[str]:
+def _extract_arg_names(args: ast.arguments) -> set[str]:
     """Extracts all parameter names from an ast.arguments node."""
     arg_set = {a.arg for a in (args.posonlyargs + args.args + args.kwonlyargs)}
     if args.vararg:
@@ -103,7 +99,7 @@ def _extract_arg_names(args: ast.arguments) -> Set[str]:
     return arg_set
 
 
-def _extract_type_param_names(node: ast.AST) -> Set[str]:
+def _extract_type_param_names(node: ast.AST) -> set[str]:
     """Extracts PEP 695 type parameter names from an AST node."""
     return {
         tp.name
@@ -134,28 +130,28 @@ class _ScopeVisitor(ast.NodeVisitor):
     def __init__(
         self,
         loop_offset: int = 0,
-        source_lines: Optional[Sequence[str]] = None,
+        source_lines: Sequence[str] | None = None,
         is_subroutine: bool = False,
-        receiver_names: Optional[Sequence[str]] = None,
+        receiver_names: Sequence[str] | None = None,
     ) -> None:
-        self.loads: List[str] = []
-        self.stores: List[str] = []
-        self.read_before_write: List[str] = []
-        self.params: List[str] = []
-        self.param_details: List[Dict[str, Any]] = []
-        self.returns: List[str] = []
-        self.return_type: Optional[str] = None
-        self.nonlocals: List[str] = []
-        self.globals: List[str] = []
-        self.attrs_read: List[str] = []
-        self.attrs_written: List[str] = []
-        self.except_vars: Set[str] = set()
-        self.deleted_names: Set[str] = set()
-        self.type_aliases: Set[str] = set()
-        self.type_params: List[str] = []
-        self.type_param_free_vars: List[str] = []
-        self._scope_stack: List[Set[str]] = []
-        self._type_param_scopes: List[Set[str]] = []
+        self.loads: list[str] = []
+        self.stores: list[str] = []
+        self.read_before_write: list[str] = []
+        self.params: list[str] = []
+        self.param_details: list[dict[str, Any]] = []
+        self.returns: list[str] = []
+        self.return_type: str | None = None
+        self.nonlocals: list[str] = []
+        self.globals: list[str] = []
+        self.attrs_read: list[str] = []
+        self.attrs_written: list[str] = []
+        self.except_vars: set[str] = set()
+        self.deleted_names: set[str] = set()
+        self.type_aliases: set[str] = set()
+        self.type_params: list[str] = []
+        self.type_param_free_vars: list[str] = []
+        self._scope_stack: list[set[str]] = []
+        self._type_param_scopes: list[set[str]] = []
         self._comprehension_depth: int = 0
         self.class_depth: int = 0
         self.loop_offset: int = loop_offset
@@ -165,25 +161,25 @@ class _ScopeVisitor(ast.NodeVisitor):
         self.has_yield: bool = False
         self.has_yield_assignment: bool = False
         self.has_try_or_with: bool = False
-        self._ancestors: List[ast.AST] = []
+        self._ancestors: list[ast.AST] = []
         self.has_super: bool = False
         self.has_mangled_names: bool = False
         self.naked_breaks: int = 0
         self.naked_continues: int = 0
-        self.local_imports: List[str] = []
-        self.imported_names: Dict[str, str] = {}
-        self.yield_expr_names: List[Tuple[str, str]] = []
+        self.local_imports: list[str] = []
+        self.imported_names: dict[str, str] = {}
+        self.yield_expr_names: list[tuple[str, str]] = []
         self.is_async: bool = False
         self.is_subroutine: bool = is_subroutine
         self._has_processed_top_func: bool = False
-        self.source_lines: Optional[List[str]] = list(source_lines) if source_lines is not None else None
-        self.receiver_names: Tuple[str, ...] = (
+        self.source_lines: list[str] | None = list(source_lines) if source_lines is not None else None
+        self.receiver_names: tuple[str, ...] = (
             tuple(dict.fromkeys(list(receiver_names) + ["self", "cls"]))
             if receiver_names is not None
             else ("self", "cls")
         )
-        self._unit_top_locals: Set[str] = set()
-        self._unit_top_stored_locals: Set[str] = set()
+        self._unit_top_locals: set[str] = set()
+        self._unit_top_stored_locals: set[str] = set()
 
     def _init_unit_top_locals(self, target_node: ast.AST) -> None:
         self._unit_top_locals = _extract_single_node_local_names(
@@ -230,8 +226,8 @@ class _ScopeVisitor(ast.NodeVisitor):
 
     def _record_arg(
         self,
-        arg_node: Optional[ast.arg],
-        default_node: Optional[ast.expr],
+        arg_node: ast.arg | None,
+        default_node: ast.expr | None,
         kind: str,
     ) -> None:
         if arg_node is None or arg_node.arg in BUILTIN_NAMES:
@@ -264,7 +260,7 @@ class _ScopeVisitor(ast.NodeVisitor):
             "kind": kind,
         })
 
-    def _process_args(self, node: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> None:
+    def _process_args(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         if node.returns is not None:
             try:
                 self.return_type = ast.unparse(node.returns)
@@ -283,7 +279,7 @@ class _ScopeVisitor(ast.NodeVisitor):
 
         self._record_arg(node.args.vararg, None, "vararg")
 
-        for k, kw_def in zip(node.args.kwonlyargs, node.args.kw_defaults):
+        for k, kw_def in zip(node.args.kwonlyargs, node.args.kw_defaults, strict=True):
             self._record_arg(k, kw_def, "kwonly")
 
         self._record_arg(node.args.kwarg, None, "kwarg")
@@ -335,7 +331,7 @@ class _ScopeVisitor(ast.NodeVisitor):
         elif name not in BUILTIN_NAMES and name not in self.stores:
             self.stores.append(name)
 
-    def _process_func(self, node: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> None:
+    def _process_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         if (
             self.is_subroutine
             and len(self._scope_stack) == 0
@@ -402,7 +398,7 @@ class _ScopeVisitor(ast.NodeVisitor):
                 for tp in getattr(node, "type_params", []):
                     self.visit(tp)
                 for arg in (
-                    list(getattr(node.args, "posonlyargs", []))
+                    list(node.args.posonlyargs)
                     + list(node.args.args)
                     + list(node.args.kwonlyargs)
                     + ([node.args.vararg] if node.args.vararg else [])
@@ -547,23 +543,19 @@ class _ScopeVisitor(ast.NodeVisitor):
                 self.has_super = True
         self.generic_visit(node)
 
-    def visit_MatchAs(self, node: ast.AST) -> None:  # pragma: no cover (py310+)
-        name = getattr(node, "name", None)
-        if name and isinstance(name, str) and name != "_":
-            self._record_store_name(name)
+    def visit_MatchAs(
+        self, node: ast.MatchAs | ast.MatchStar | ast.MatchMapping
+    ) -> None:
+        bound = _extract_pattern_bound_name(node)
+        if bound is not None:
+            self._record_store_name(bound)
         self.generic_visit(node)
 
-    def visit_MatchStar(self, node: ast.AST) -> None:  # pragma: no cover (py310+)
-        name = getattr(node, "name", None)
-        if name and isinstance(name, str) and name != "_":
-            self._record_store_name(name)
-        self.generic_visit(node)
+    def visit_MatchStar(self, node: ast.MatchStar) -> None:
+        self.visit_MatchAs(node)
 
-    def visit_MatchMapping(self, node: ast.AST) -> None:  # pragma: no cover (py310+)
-        rest = getattr(node, "rest", None)
-        if rest and isinstance(rest, str) and rest != "_":
-            self._record_store_name(rest)
-        self.generic_visit(node)
+    def visit_MatchMapping(self, node: ast.MatchMapping) -> None:
+        self.visit_MatchAs(node)
 
     def _deferred_scope_depth(self) -> int:
         return (
@@ -685,7 +677,7 @@ class _ScopeVisitor(ast.NodeVisitor):
 
     def _visit_comprehension(
         self,
-        node: Union[ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp],
+        node: ast.ListComp | ast.SetComp | ast.GeneratorExp | ast.DictComp,
     ) -> None:
         if node.generators:
             self.visit(node.generators[0].iter)
@@ -694,7 +686,7 @@ class _ScopeVisitor(ast.NodeVisitor):
         if not self._scope_stack:
             self._scope_stack.append(set(self._unit_top_locals))
             created_outer = True
-        inner_vars: Set[str] = set()
+        inner_vars: set[str] = set()
         self._scope_stack.append(inner_vars)
         if (
             any(getattr(g, "is_async", False) for g in node.generators)
@@ -707,11 +699,8 @@ class _ScopeVisitor(ast.NodeVisitor):
                     self.visit(gen.iter)
                 for sub in (gen.target, *gen.ifs):
                     self.visit(sub)
-            if isinstance(node, ast.DictComp):
-                self.visit(node.key)
-                self.visit(node.value)
-            else:
-                self.visit(node.elt)
+            for elt in _iter_comprehension_element_nodes(node):
+                self.visit(elt)
         finally:
             self._scope_stack.pop()
             if created_outer:
@@ -763,7 +752,7 @@ class _ScopeVisitor(ast.NodeVisitor):
                 )
         self.generic_visit(node)
 
-    def _visit_loop(self, node: Union[ast.For, ast.AsyncFor, ast.While]) -> None:
+    def _visit_loop(self, node: ast.For | ast.AsyncFor | ast.While) -> None:
         self.loop_depth += 1
         try:
             if isinstance(node, (ast.For, ast.AsyncFor)):
@@ -826,7 +815,7 @@ class _ScopeVisitor(ast.NodeVisitor):
         self._record_loop_control(is_break=False)
         self.generic_visit(node)
 
-    def _record_yield_expr(self, kind: str, node: Union[ast.Yield, ast.YieldFrom]) -> None:
+    def _record_yield_expr(self, kind: str, node: ast.Yield | ast.YieldFrom) -> None:
         if len(self._scope_stack) <= 1:
             self.has_yield = True
             if node.value is not None:
@@ -881,8 +870,8 @@ class _ScopeVisitor(ast.NodeVisitor):
                             self.returns.append(elt.id)
         self.generic_visit(node)
 
-    def _record_import_node(self, node: Union[ast.Import, ast.ImportFrom]) -> None:
-        stmt: Optional[str] = None
+    def _record_import_node(self, node: ast.Import | ast.ImportFrom) -> None:
+        stmt: str | None = None
         if self.source_lines is not None:
             lineno = getattr(node, "lineno", None)
             end_lineno = getattr(node, "end_lineno", lineno)
@@ -927,12 +916,12 @@ class _ScopeVisitor(ast.NodeVisitor):
 
 
 def _walrus_in_sequence(
-    items: Sequence[Optional[ast.AST]],
+    items: Sequence[ast.AST | None],
     is_conditional: bool = False,
-) -> Tuple[Set[str], Set[str]]:
+) -> tuple[set[str], set[str]]:
     """Evaluates walrus assignments sequentially across expressions with short-circuiting tail conditions."""
-    definite: Set[str] = set()
-    conditional: Set[str] = set()
+    definite: set[str] = set()
+    conditional: set[str] = set()
     for idx, item in enumerate(items):
         if item is not None:
             d, c = _walrus_assignment_in_expr(item, is_conditional if idx == 0 else True)
@@ -942,12 +931,12 @@ def _walrus_in_sequence(
 
 
 def _walrus_assignment_in_expr(
-    expr: Optional[ast.AST],
+    expr: ast.AST | None,
     is_conditional: bool = False,
-) -> Tuple[Set[str], Set[str]]:
+) -> tuple[set[str], set[str]]:
     """Analyzes walrus assignments in an expression to distinguish definite from conditional stores."""
-    definite: Set[str] = set()
-    conditional: Set[str] = set()
+    definite: set[str] = set()
+    conditional: set[str] = set()
     if expr is None:
         return definite, conditional
 
@@ -1012,26 +1001,24 @@ def _walrus_assignment_in_expr(
     return definite, conditional - definite
 
 
-def _is_irrefutable_pattern(pattern: Optional[ast.AST]) -> bool:  # pragma: no cover (py310+)
+def _is_irrefutable_pattern(pattern: ast.pattern | None) -> bool:
     """Recursively determines if a pattern matching AST node unconditionally matches any subject."""
-    if pattern is None:
-        return True
-    if type(pattern).__name__ == "MatchAs":
-        sub_pat = getattr(pattern, "pattern", None)
-        return sub_pat is None or _is_irrefutable_pattern(sub_pat)
-    if type(pattern).__name__ == "MatchOr":
-        patterns = getattr(pattern, "patterns", [])
-        return any(_is_irrefutable_pattern(p) for p in patterns)
-    return False
+    match pattern:
+        case None:
+            return True
+        case ast.MatchAs(pattern=sub_pat):
+            return sub_pat is None or _is_irrefutable_pattern(sub_pat)
+        case ast.MatchOr(patterns=patterns):
+            return any(_is_irrefutable_pattern(p) for p in patterns)
+        case _:
+            return False
 
 
-def _is_irrefutable_case(case: ast.AST) -> bool:  # pragma: no cover (py310+)
+def _is_irrefutable_case(case: ast.match_case) -> bool:
     """Returns True if the match case has no guard and an irrefutable pattern."""
-    guard = getattr(case, "guard", None)
-    pattern = getattr(case, "pattern", None)
-    if guard is not None or pattern is None:
+    if case.guard is not None:
         return False
-    return _is_irrefutable_pattern(pattern)
+    return _is_irrefutable_pattern(case.pattern)
 
 
 def _block_terminates(statements: Sequence[ast.stmt]) -> bool:
@@ -1049,8 +1036,8 @@ def _block_terminates(statements: Sequence[ast.stmt]) -> bool:
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
             if _block_terminates(stmt.body):
                 return True
-        elif type(stmt).__name__ == "Match":  # pragma: no cover (py310+)
-            cases = getattr(stmt, "cases", [])
+        elif isinstance(stmt, ast.Match):
+            cases = stmt.cases
             has_irrefutable = any(_is_irrefutable_case(c) for c in cases)
             if has_irrefutable and cases and all(_block_terminates(c.body) for c in cases):
                 return True
@@ -1072,9 +1059,9 @@ def _block_terminates(statements: Sequence[ast.stmt]) -> bool:
     return False
 
 
-def _extract_deleted_names(statements: Sequence[ast.AST]) -> Set[str]:
+def _extract_deleted_names(statements: Sequence[ast.AST]) -> set[str]:
     """Finds all variable names deleted within a statement sequence without recursing into nested functions."""
-    deleted: Set[str] = set()
+    deleted: set[str] = set()
     for stmt in statements:
         if isinstance(stmt, ast.Delete):
             for target in stmt.targets:
@@ -1085,9 +1072,9 @@ def _extract_deleted_names(statements: Sequence[ast.AST]) -> Set[str]:
             continue
         elif isinstance(stmt, ast.ExceptHandler):
             deleted.update(_extract_deleted_names(stmt.body))
-        elif type(stmt).__name__ == "Match":  # pragma: no cover (py310+)
-            for case in getattr(stmt, "cases", []):
-                deleted.update(_extract_deleted_names(getattr(case, "body", [])))
+        elif isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                deleted.update(_extract_deleted_names(case.body))
         else:
             for child in ast.iter_child_nodes(stmt):
                 if isinstance(child, (ast.stmt, ast.ExceptHandler)):
@@ -1097,8 +1084,8 @@ def _extract_deleted_names(statements: Sequence[ast.AST]) -> Set[str]:
 
 def _demote_deletions_to_conditional(
     deleted_names: Iterable[str],
-    definite: Set[str],
-    conditional: Set[str],
+    definite: set[str],
+    conditional: set[str],
 ) -> None:
     """Discards deleted variables from definite and promotes previously definite variables to conditional."""
     for v_del in deleted_names:
@@ -1109,12 +1096,12 @@ def _demote_deletions_to_conditional(
 
 def _analyze_block_assignment(
     statements: Sequence[ast.stmt],
-    definite: Optional[Set[str]] = None,
-    conditional: Optional[Set[str]] = None,
+    definite: set[str] | None = None,
+    conditional: set[str] | None = None,
     *,
-    may_deleted: Optional[Set[str]] = None,
-    live_in_deleted: Optional[Set[str]] = None,
-) -> Tuple[Set[str], Set[str]]:
+    may_deleted: set[str] | None = None,
+    live_in_deleted: set[str] | None = None,
+) -> tuple[set[str], set[str]]:
     """Analyzes a sequence of statements to determine unconditionally and conditionally assigned variables.
 
     Returns:
@@ -1204,10 +1191,10 @@ def _analyze_block_assignment(
             definite.update(d_test)
             may_del.difference_update(d_test)
             conditional.update(c_test)
-            b_may: Set[str] = set()
-            b_live: Set[str] = set()
-            o_may: Set[str] = set()
-            o_live: Set[str] = set()
+            b_may: set[str] = set()
+            b_live: set[str] = set()
+            o_may: set[str] = set()
+            o_live: set[str] = set()
             b_def, b_cond = _analyze_block_assignment(
                 stmt.body, may_deleted=b_may, live_in_deleted=b_live
             )
@@ -1258,8 +1245,8 @@ def _analyze_block_assignment(
             sub_stmts = list(stmt.body)
             if hasattr(stmt, "orelse") and stmt.orelse:
                 sub_stmts.extend(stmt.orelse)
-            sub_may: Set[str] = set()
-            sub_live: Set[str] = set()
+            sub_may: set[str] = set()
+            sub_live: set[str] = set()
             sub_def, sub_cond = _analyze_block_assignment(
                 sub_stmts, may_deleted=sub_may, live_in_deleted=sub_live
             )
@@ -1272,7 +1259,7 @@ def _analyze_block_assignment(
             definite.update(d_iter)
             may_del.difference_update(d_iter)
             conditional.update(c_iter)
-            t_names: Set[str] = set()
+            t_names: set[str] = set()
             for p_node in ast.walk(stmt.target):
                 if isinstance(p_node, ast.Name) and isinstance(p_node.ctx, ast.Store):
                     conditional.add(p_node.id)
@@ -1280,8 +1267,8 @@ def _analyze_block_assignment(
             sub_stmts = list(stmt.body)
             if hasattr(stmt, "orelse") and stmt.orelse:
                 sub_stmts.extend(stmt.orelse)
-            for_may: Set[str] = set()
-            for_live: Set[str] = set()
+            for_may: set[str] = set()
+            for_live: set[str] = set()
             sub_def, sub_cond = _analyze_block_assignment(
                 sub_stmts, may_deleted=for_may, live_in_deleted=for_live
             )
@@ -1309,17 +1296,17 @@ def _analyze_block_assignment(
             )
         elif isinstance(stmt, ast.Try) or type(stmt).__name__ == "TryStar":
             t_body = list(getattr(stmt, "body", []))
-            t_may: Set[str] = set()
-            t_live: Set[str] = set()
+            t_may: set[str] = set()
+            t_live: set[str] = set()
             t_def, t_cond = _analyze_block_assignment(
                 t_body, may_deleted=t_may, live_in_deleted=t_live
             )
             live_in_del.update(t_live - definite)
             t_term = _block_terminates(t_body)
             o_stmts = list(getattr(stmt, "orelse", []))
-            o_try_may: Set[str] = set()
+            o_try_may: set[str] = set()
             if o_stmts:
-                o_try_live: Set[str] = set()
+                o_try_live: set[str] = set()
                 o_def, o_cond = _analyze_block_assignment(
                     o_stmts, may_deleted=o_try_may, live_in_deleted=o_try_live
                 )
@@ -1341,9 +1328,9 @@ def _analyze_block_assignment(
                 succ_may = t_may
 
             handlers = list(getattr(stmt, "handlers", []))
-            h_defs: List[Set[str]] = []
-            h_dels: List[Tuple[Set[str], bool]] = []
-            h_mays: List[Set[str]] = []
+            h_defs: list[set[str]] = []
+            h_dels: list[tuple[set[str], bool]] = []
+            h_mays: list[set[str]] = []
             all_handlers_terminate = bool(
                 handlers and all(_block_terminates(getattr(h, "body", [])) for h in handlers)
             )
@@ -1353,8 +1340,8 @@ def _analyze_block_assignment(
                 if getattr(h, "type", None) is not None:
                     d_ht, c_ht = _walrus_assignment_in_expr(h.type, is_conditional=True)
                     conditional.update(d_ht | c_ht)
-                h_may: Set[str] = set()
-                h_live: Set[str] = set()
+                h_may: set[str] = set()
+                h_live: set[str] = set()
                 h_d, h_c = _analyze_block_assignment(
                     h_body, may_deleted=h_may, live_in_deleted=h_live
                 )
@@ -1400,7 +1387,7 @@ def _analyze_block_assignment(
             eff_o_del = _extract_deleted_names(o_stmts) - o_def if o_stmts else set()
             succ_del = eff_try_del | eff_o_del
 
-            surviving_dels: List[Set[str]] = []
+            surviving_dels: list[set[str]] = []
             all_try_dels = succ_del.copy()
             if not t_term:
                 surviving_dels.append(succ_del)
@@ -1428,38 +1415,31 @@ def _analyze_block_assignment(
                     may_deleted=may_del,
                     live_in_deleted=live_in_del,
                 )
-        elif type(stmt).__name__ == "Match":  # pragma: no cover (py310+)
-            d_sub, c_sub = _walrus_assignment_in_expr(getattr(stmt, "subject", None))
+        elif isinstance(stmt, ast.Match):
+            d_sub, c_sub = _walrus_assignment_in_expr(stmt.subject)
             definite.update(d_sub)
             may_del.difference_update(d_sub)
             conditional.update(c_sub)
-            case_defs: List[Set[str]] = []
-            non_term_case_defs: List[Set[str]] = []
-            case_conds: Set[str] = set()
-            case_dels: Set[str] = set()
-            non_term_case_dels: List[Set[str]] = []
+            case_defs: list[set[str]] = []
+            non_term_case_defs: list[set[str]] = []
+            case_conds: set[str] = set()
+            case_dels: set[str] = set()
+            non_term_case_dels: list[set[str]] = []
             has_irrefutable_default = False
-            for case in getattr(stmt, "cases", []):
-                pattern_stores: Set[str] = set()
-                pattern = getattr(case, "pattern", None)
-                if pattern is not None:
-                    for p_node in ast.walk(pattern):
-                        if type(p_node).__name__ in ("MatchAs", "MatchStar"):
-                            p_name = getattr(p_node, "name", None)
-                            if p_name and isinstance(p_name, str) and p_name != "_":
-                                pattern_stores.add(p_name)
-                        elif type(p_node).__name__ == "MatchMapping":
-                            p_rest = getattr(p_node, "rest", None)
-                            if p_rest and isinstance(p_rest, str) and p_rest != "_":
-                                pattern_stores.add(p_rest)
-                guard = getattr(case, "guard", None)
-                d_g: Set[str] = set()
-                c_g: Set[str] = set()
-                if guard is not None:
-                    d_g, c_g = _walrus_assignment_in_expr(guard, is_conditional=False)
+            for case in stmt.cases:
+                pattern_stores: set[str] = {
+                    bound
+                    for p_node in ast.walk(case.pattern)
+                    for bound in (_extract_pattern_bound_name(p_node),)
+                    if bound is not None
+                }
+                d_g: set[str] = set()
+                c_g: set[str] = set()
+                if case.guard is not None:
+                    d_g, c_g = _walrus_assignment_in_expr(case.guard, is_conditional=False)
                 case_init_def = pattern_stores | d_g
-                c_may: Set[str] = set()
-                c_live: Set[str] = set()
+                c_may: set[str] = set()
+                c_live: set[str] = set()
                 c_def, c_cond = _analyze_block_assignment(
                     case.body,
                     definite=case_init_def.copy(),
@@ -1533,7 +1513,7 @@ def _analyze_block_assignment(
 def _determine_binding_kind(
     has_instance_binding: bool,
     has_class_binding: bool,
-) -> Optional[str]:
+) -> str | None:
     """Determines the scope binding category from instance and class binding flags."""
     if has_instance_binding and has_class_binding:
         return "mixed"
@@ -1545,10 +1525,10 @@ def _determine_binding_kind(
 
 
 def _normalize_receiver_order(
-    inputs: List[str],
+    inputs: list[str],
     has_instance_binding: bool,
     has_class_binding: bool,
-    primary_receiver: Optional[str] = None,
+    primary_receiver: str | None = None,
 ) -> None:
     """Ensures self or cls is positioned as the primary receiver parameter in inputs."""
     def _bring_to_front(name: str) -> None:
@@ -1570,8 +1550,8 @@ def _normalize_receiver_order(
 
 def _rank_param_kind(
     var_name: str,
-    param_map: Dict[str, str],
-    receiver_names: Optional[Sequence[str]] = None,
+    param_map: dict[str, str],
+    receiver_names: Sequence[str] | None = None,
 ) -> int:
     """Returns canonical parameter sorting rank: receiver=0, pos=1, vararg=2, kwonly=3, kwarg=4."""
     clean = var_name.lstrip("*")
@@ -1594,9 +1574,9 @@ def _rank_param_kind(
 
 def _find_enclosing_pre_bound_names(
     mod_tree: ast.AST, s_line: int, e_line: int
-) -> Tuple[Set[str], bool]:
+) -> tuple[set[str], bool]:
     """Finds names bound before s_line in scopes enclosing [s_line, e_line] and loop containment."""
-    bound_before: Set[str] = set()
+    bound_before: set[str] = set()
     in_loop = False
     intervals = [
         (earliest_start, n_end, span, node)
@@ -1605,7 +1585,7 @@ def _find_enclosing_pre_bound_names(
     ]
     intervals.sort(key=lambda item: (item[0], -item[1], -item[2]))
     innermost_scope = intervals[-1][3] if intervals else mod_tree
-    active_scopes: List[ast.AST] = []
+    active_scopes: list[ast.AST] = []
     if isinstance(mod_tree, ast.Module):
         active_scopes.append(mod_tree)
     for _estart, _nend, _span, s_node in intervals:
@@ -1625,7 +1605,7 @@ def _find_enclosing_pre_bound_names(
                 + ([scope_node.args.kwarg] if scope_node.args.kwarg else [])
             ):
                 bound_before.add(arg.arg)
-        stack: List[Tuple[ast.AST, bool]] = [
+        stack: list[tuple[ast.AST, bool]] = [
             (stmt, False) for stmt in reversed(getattr(scope_node, "body", []))
         ]
         while stack:
@@ -1698,10 +1678,8 @@ def _find_enclosing_pre_bound_names(
                     and e_line <= c_end
                 ):
                     bound_before.add(curr.name)
-                elif type(curr).__name__ in ("MatchAs", "MatchStar", "MatchMapping"):
-                    m_name = getattr(curr, "name", None) or getattr(curr, "rest", None)
-                    if isinstance(m_name, str) and m_name != "_":
-                        bound_before.add(m_name)
+                elif (m_name := _extract_pattern_bound_name(curr)) is not None:
+                    bound_before.add(m_name)
             child_branched = is_branched or (
                 isinstance(
                     curr,
@@ -1712,9 +1690,10 @@ def _find_enclosing_pre_bound_names(
                         ast.While,
                         ast.Try,
                         ast.ExceptHandler,
+                        ast.Match,
                     ),
                 )
-                or type(curr).__name__ in ("TryStar", "Match")
+                or type(curr).__name__ == "TryStar"
             )
             stack.extend(
                 (ch, child_branched)
@@ -1724,14 +1703,14 @@ def _find_enclosing_pre_bound_names(
 
 
 def _inspect_unit_scope(
-    unit: Dict[str, Any],
-    repo_root: Optional[str] = None,
-    file_tree: Optional[ast.AST] = None,
-) -> Dict[str, Any]:
-    cached_full_source: List[Optional[str]] = [None]
-    full_source_loaded: List[bool] = [False]
+    unit: dict[str, Any],
+    repo_root: str | None = None,
+    file_tree: ast.AST | None = None,
+) -> dict[str, Any]:
+    cached_full_source: list[str | None] = [None]
+    full_source_loaded: list[bool] = [False]
 
-    def _get_full_source() -> Optional[str]:
+    def _get_full_source() -> str | None:
         if not full_source_loaded[0]:
             cached_full_source[0] = _load_unit_file_text(unit, repo_root=repo_root)
             full_source_loaded[0] = True
@@ -1740,7 +1719,7 @@ def _inspect_unit_scope(
     unit_code_lines = extract_unit_source_code(unit, repo_root=repo_root)
     raw_lines = _slice_unit_token_lines(unit, unit_code_lines)
     dedented = dedent_source_text("".join(raw_lines))
-    empty_res: Dict[str, Any] = {
+    empty_res: dict[str, Any] = {
         "inputs": [],
         "outputs": [],
         "stores": [],
@@ -1780,9 +1759,9 @@ def _inspect_unit_scope(
     if not dedented.strip():
         return empty_res
 
-    tree: Optional[ast.AST] = None
+    tree: ast.AST | None = None
     loop_offset = 0
-    candidate_stmts: List[ast.stmt] = []
+    candidate_stmts: list[ast.stmt] = []
 
     parse_candidates = [
         (dedented, 0),
@@ -1870,8 +1849,8 @@ def _inspect_unit_scope(
         rec_kind = unit.get("receiver_kind")
         is_class_rec = rec_kind == "class"
 
-        inst_receivers: Set[str] = {"self", "this"}
-        class_receivers: Set[str] = {"cls", "klass"}
+        inst_receivers: set[str] = {"self", "this"}
+        class_receivers: set[str] = {"cls", "klass"}
         if rec_param:
             if is_class_rec:
                 class_receivers.add(rec_param)
@@ -1889,7 +1868,7 @@ def _inspect_unit_scope(
         )
         visitor.visit(tree)
 
-        hazards: List[str] = []
+        hazards: list[str] = []
         if visitor.naked_breaks > 0:
             hazards.append("naked_break")
         if visitor.naked_continues > 0:
@@ -1928,11 +1907,11 @@ def _inspect_unit_scope(
                 full_src = _get_full_source()
                 if full_src:
                     parsed_tree = _get_or_parse_tree(full_src)
-            enclosing_fn_locals: Set[str] = set()
-            enclosing_cls_locals: Set[str] = set()
+            enclosing_fn_locals: set[str] = set()
+            enclosing_cls_locals: set[str] = set()
             has_enclosing_fn = False
             has_enclosing_cls = False
-            prev_enclosed_cls_name: Optional[str] = None
+            prev_enclosed_cls_name: str | None = None
             if parsed_tree is not None:
                 matched_self = False
                 for earliest_start, n_end, _span, scope_node in _get_tree_scope_intervals(
@@ -2030,8 +2009,8 @@ def _inspect_unit_scope(
                 has_class_scoped_type_params = True
 
         # Definite, conditional, and branch-aware deletion analysis across candidate statements
-        may_deleted: Set[str] = set()
-        live_in_deleted: Set[str] = set()
+        may_deleted: set[str] = set()
+        live_in_deleted: set[str] = set()
         def_assigned, cond_assigned = _analyze_block_assignment(
             candidate_stmts,
             may_deleted=may_deleted,
@@ -2062,7 +2041,7 @@ def _inspect_unit_scope(
                 and v not in visitor.read_before_write
             ]
             if cond_live_ins:
-                pre_bound: Set[str] = set()
+                pre_bound: set[str] = set()
                 u_start = parse_unit_coord(unit, "start", default=0)
                 u_end = parse_unit_coord(unit, "end", default=u_start)
                 mod_tree = file_tree
@@ -2089,7 +2068,7 @@ def _inspect_unit_scope(
             and name not in BUILTIN_NAMES
         ]
 
-        inputs: List[str] = list(visitor.params)
+        inputs: list[str] = list(visitor.params)
         for fv in free_vars:
             if fv not in inputs:
                 inputs.append(fv)
@@ -2129,7 +2108,7 @@ def _inspect_unit_scope(
 
         outputs_ambiguous = False
         alias_cands = visitor.type_aliases & (set(visitor.stores) | set(visitor.nonlocals))
-        downstream_aliases: Set[str] = set()
+        downstream_aliases: set[str] = set()
         if is_subroutine and alias_cands:
             full_src = _get_full_source()
             if full_src:
@@ -2167,7 +2146,7 @@ def _inspect_unit_scope(
         elif visitor.returns:
             outputs = list(visitor.returns)
         elif is_subroutine:
-            seen: Set[str] = set()
+            seen: set[str] = set()
             outputs = []
             for v in visitor.stores:
                 if (
@@ -2251,7 +2230,7 @@ def _inspect_unit_scope(
                 else:
                     unit_is_async = None
 
-        effective_is_async: Optional[bool]
+        effective_is_async: bool | None
         if visitor.is_async or unit.get("kind") in ("async_function", "async_method"):
             effective_is_async = True
         elif "is_async" in unit and unit.get("is_async") is not None:
@@ -2321,15 +2300,15 @@ def _inspect_unit_scope(
 
 
 def inspect_single_unit_scope(
-    unit: Dict[str, Any],
-    repo_root: Optional[str] = None,
-    tree: Optional[ast.AST] = None,
-) -> Dict[str, Any]:
+    unit: dict[str, Any],
+    repo_root: str | None = None,
+    tree: ast.AST | None = None,
+) -> dict[str, Any]:
     """Analyzes AST variable scoping for an individual code unit."""
     return _inspect_unit_scope(unit, repo_root=repo_root, file_tree=tree)
 
 
-def _align_symmetric_var_list(list1: List[str], list2: List[str]) -> List[str]:
+def _align_symmetric_var_list(list1: list[str], list2: list[str]) -> list[str]:
     """Aligns shared variables between two units, preserving side 1 order if equal length."""
     common = [var for var in list1 if var in list2]
     if len(list1) == len(list2):
@@ -2351,14 +2330,14 @@ def _has_type_param_default(tp_str: str) -> bool:
     return False
 
 
-def _merge_type_params(tp1: Sequence[str], tp2: Sequence[str]) -> List[str]:
+def _merge_type_params(tp1: Sequence[str], tp2: Sequence[str]) -> list[str]:
     """Merges PEP 695 type parameters across two units without duplicate parameter names."""
     if not tp2:
         return list(tp1)
     if not tp1:
         return list(tp2)
-    seen: Dict[str, str] = {}
-    order: List[str] = []
+    seen: dict[str, str] = {}
+    order: list[str] = []
     for raw_tp in list(tp1) + list(tp2):
         head = raw_tp.split(":", 1)[0].split("=", 1)[0].strip()
         ident = head.lstrip("*").strip()
@@ -2377,14 +2356,14 @@ def _merge_type_params(tp1: Sequence[str], tp2: Sequence[str]) -> List[str]:
 
 
 def analyze_unit_variable_scope(
-    u1: Dict[str, Any],
-    u2: Optional[Dict[str, Any]] = None,
-    repo_root: Optional[str] = None,
-    tree1: Optional[ast.AST] = None,
-    tree2: Optional[ast.AST] = None,
-    scope1: Optional[Dict[str, Any]] = None,
-    scope2: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    u1: dict[str, Any],
+    u2: dict[str, Any] | None = None,
+    repo_root: str | None = None,
+    tree1: ast.AST | None = None,
+    tree2: ast.AST | None = None,
+    scope1: dict[str, Any] | None = None,
+    scope2: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Analyzes AST variable scoping to determine inputs, outputs, closures, and attributes."""
     info1 = scope1 if scope1 is not None else inspect_single_unit_scope(
         u1, repo_root=repo_root, tree=tree1

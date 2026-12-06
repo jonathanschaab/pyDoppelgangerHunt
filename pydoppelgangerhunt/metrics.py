@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any
 
 from pydoppelgangerhunt.clustering import cluster_clone_families
 from pydoppelgangerhunt.config import canonical_path_key, find_python_files
@@ -13,13 +13,13 @@ from pydoppelgangerhunt.source_lines import resolve_unit_line_bounds
 
 def compute_repository_dry_stats(
     target_dir: str,
-    clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
-    excludes: Optional[List[str]] = None,
+    clones: list[tuple[float, dict[str, Any], dict[str, Any]]],
+    excludes: list[str] | None = None,
     include_notebooks: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Calculates repository-wide DRY metrics: SLOC, DLOC, Duplication %, and DRY Grade."""
     total_sloc = 0
-    package_sloc: Dict[str, int] = {}
+    package_sloc: dict[str, int] = {}
     target_path = Path(target_dir).resolve()
     base_dir = target_path if target_path.is_dir() else target_path.parent
     file_list = find_python_files(
@@ -58,7 +58,7 @@ def compute_repository_dry_stats(
         except OSError:
             continue
 
-    duplicated_lines_by_file: Dict[str, Set[int]] = {}
+    duplicated_lines_by_file: dict[str, set[int]] = {}
     for _sim, u1, u2 in clones:
         for u in (u1, u2):
             f_norm = canonical_path_key(str(u.get("file") or ""), strip_anchor=False)

@@ -11,7 +11,8 @@ import math
 import os
 from pathlib import Path
 import sys
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+from collections.abc import Callable, Sequence
+from typing import Any
 
 from pydoppelgangerhunt.canonical_path import (
     CanonicalPathResolver,
@@ -59,7 +60,7 @@ def _safe_total_units(raw_units: Any) -> int:
     return 0
 
 
-def _safe_int(raw_val: Any, min_val: int = 1) -> Optional[int]:
+def _safe_int(raw_val: Any, min_val: int = 1) -> int | None:
     """Validates and parses an integer >= min_val, or returns None."""
     if raw_val is None or isinstance(raw_val, bool):
         return None
@@ -91,7 +92,7 @@ def _safe_bool(val: Any) -> bool:
     return False
 
 
-HARVEST_BOOLEAN_MODES: Tuple[Tuple[str, bool], ...] = (
+HARVEST_BOOLEAN_MODES: tuple[tuple[str, bool], ...] = (
     ("blind_literals", False),
     ("strip_annotations", True),
     ("strip_docstrings", True),
@@ -112,9 +113,9 @@ HARVEST_BOOLEAN_MODES: Tuple[Tuple[str, bool], ...] = (
 )
 
 
-def _extract_calibration_settings(source: Dict[str, Any]) -> Dict[str, Any]:
+def _extract_calibration_settings(source: dict[str, Any]) -> dict[str, Any]:
     """Extracts and normalizes harvesting flags and integer bounds from a source configuration dict."""
-    settings: Dict[str, Any] = {}
+    settings: dict[str, Any] = {}
     if not isinstance(source, dict):
         return settings
     for flag in (
@@ -176,8 +177,8 @@ def _extract_calibration_settings(source: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _attach_calibration_flags(
-    target: Dict[str, Any],
-    source: Dict[str, Any],
+    target: dict[str, Any],
+    source: dict[str, Any],
 ) -> None:
     """Attaches feature mode flags and bounds from source dictionary to target calibration dict."""
     if isinstance(target, dict) and isinstance(source, dict):
@@ -236,7 +237,7 @@ def _deep_tuple(
     val: Any,
     depth: int = 0,
     max_depth: int = 20,
-    seen: Optional[Set[int]] = None,
+    seen: set[int] | None = None,
 ) -> Any:
     """Recursively converts nested lists and tuples into immutable, hashable tuples."""
     if depth > max_depth:
@@ -289,7 +290,7 @@ def _deserialize_shingle_key(key: ShingleKeyWireFormat) -> Any:
         return key[2:] in ("1", "True", "true")
 
     # Tagged tuple "t:[...]" or legacy untagged JSON tuple "[...]"
-    raw_json: Optional[str] = None
+    raw_json: str | None = None
     if key.startswith("t:"):
         raw_json = key[2:]
     elif key.startswith("[") and key.endswith("]"):
@@ -309,10 +310,10 @@ def _deserialize_shingle_key(key: ShingleKeyWireFormat) -> Any:
 def _sanitize_shingle_frequency_dict(
     raw_freqs: Any,
     key_transform: Callable[[Any], Any],
-    max_units: Optional[int] = None,
-) -> Dict[Any, int]:
+    max_units: int | None = None,
+) -> dict[Any, int]:
     """Sanitizes raw shingle frequencies by filtering positive integers and transforming keys."""
-    cleaned: Dict[Any, int] = {}
+    cleaned: dict[Any, int] = {}
     if not isinstance(raw_freqs, dict):
         return cleaned
     for k, v in raw_freqs.items():
@@ -329,7 +330,7 @@ def _sanitize_shingle_frequency_dict(
     return cleaned
 
 
-def _safe_index_frequency(raw_freq: Any) -> Optional[float]:
+def _safe_index_frequency(raw_freq: Any) -> float | None:
     """Validates and clamps an index frequency to a finite float in (0.0, 1.0], or None."""
     if raw_freq is None or isinstance(raw_freq, bool):
         return None
@@ -342,7 +343,7 @@ def _safe_index_frequency(raw_freq: Any) -> Optional[float]:
     return None
 
 
-def _safe_str(val: Any) -> Optional[str]:
+def _safe_str(val: Any) -> str | None:
     """Validates that a value is a non-empty string."""
     if isinstance(val, str):
         cleaned = val.strip()
@@ -350,7 +351,7 @@ def _safe_str(val: Any) -> Optional[str]:
     return None
 
 
-def _safe_hex_hash(val: Any, allowed_lengths: Tuple[int, ...] = (64,)) -> Optional[str]:
+def _safe_hex_hash(val: Any, allowed_lengths: tuple[int, ...] = (64,)) -> str | None:
     """Validates that a value is a valid lowercase hexadecimal string of specific length(s)."""
     s = _safe_str(val)
     if s and len(s) in allowed_lengths and all(c in "0123456789abcdefABCDEF" for c in s):
@@ -358,7 +359,7 @@ def _safe_hex_hash(val: Any, allowed_lengths: Tuple[int, ...] = (64,)) -> Option
     return None
 
 
-def compute_calibration_config_hash(source: Dict[str, Any]) -> str:
+def compute_calibration_config_hash(source: dict[str, Any]) -> str:
     """Computes a deterministic SHA-256 hash for a set of calibration or scan configuration settings."""
     settings = _extract_calibration_settings(source)
     if "max_index_frequency" in source:
@@ -374,7 +375,7 @@ def compute_calibration_config_hash(source: Dict[str, Any]) -> str:
     return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
 
 
-CALIBRATION_REDUCTION_METRIC_KEYS: Tuple[str, ...] = (
+CALIBRATION_REDUCTION_METRIC_KEYS: tuple[str, ...] = (
     "raw_shingle_count",
     "unpruned_shingle_count",
     "retained_shingle_count",
@@ -394,7 +395,7 @@ def _compute_calibration_reduction_metrics(
     retained_shingle_count: int,
     raw_bytes_est: int,
     retained_bytes_est: int,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Computes compression and pruning metrics for corpus calibration."""
     pruned_count = max(0, raw_shingle_count - retained_shingle_count)
     shingle_reduction_ratio = (
@@ -432,10 +433,10 @@ def _compute_calibration_reduction_metrics(
 
 
 def _extract_finite_numeric_metrics(
-    source: Optional[Dict[str, Any]],
-) -> Dict[str, Union[int, float]]:
+    source: dict[str, Any] | None,
+) -> dict[str, int | float]:
     """Extracts finite numeric reduction metrics from a calibration dictionary."""
-    metrics: Dict[str, Union[int, float]] = {}
+    metrics: dict[str, int | float] = {}
     if not isinstance(source, dict):
         return metrics
     for k in CALIBRATION_REDUCTION_METRIC_KEYS:
@@ -447,8 +448,8 @@ def _extract_finite_numeric_metrics(
 
 
 def _attach_reduction_metrics(
-    target: Dict[str, Any],
-    source: Optional[Dict[str, Any]],
+    target: dict[str, Any],
+    source: dict[str, Any] | None,
 ) -> None:
     """Attaches sanitized finite reduction metrics and reduction_stats sub-dict to target calibration."""
     if not isinstance(source, dict):
@@ -465,20 +466,20 @@ def _attach_reduction_metrics(
 
 
 def compute_corpus_calibration(
-    units: Sequence[Dict[str, Any]],
-    max_index_frequency: Optional[float] = 0.25,
-    min_corpus_size: Optional[int] = None,
+    units: Sequence[dict[str, Any]],
+    max_index_frequency: float | None = 0.25,
+    min_corpus_size: int | None = None,
     filter_stop_shingles: bool = False,
-    stop_shingles: Optional[Set[Any]] = None,
+    stop_shingles: set[Any] | None = None,
     *,
     min_frequency: int = 1,
     bag_of_tokens: bool = False,
     call_sequences: bool = False,
-    excludes: Optional[Sequence[str]] = None,
-    scope: Optional[str] = None,
-    target_repo_relative: Optional[str] = None,
+    excludes: Sequence[str] | None = None,
+    scope: str | None = None,
+    target_repo_relative: str | None = None,
     **kwargs: Any,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Computes global shingle document frequencies and calibrated stop-shingles for a repository corpus.
 
     Args:
@@ -507,7 +508,7 @@ def compute_corpus_calibration(
         if mf_cand is not None:
             min_frequency = mf_cand
     total_units = len(units)
-    shingle_frequencies: Dict[Any, int] = {}
+    shingle_frequencies: dict[Any, int] = {}
     for u in units:
         if call_sequences:
             keys = set(u.get("calls") or ())
@@ -525,7 +526,7 @@ def compute_corpus_calibration(
             shingle_frequencies[sh] = shingle_frequencies.get(sh, 0) + 1
 
     effective_min_corpus = _safe_min_corpus(min_corpus_size, filter_stop_shingles)
-    global_stop_shingles: Set[Any] = set()
+    global_stop_shingles: set[Any] = set()
 
     valid_max_freq = _safe_index_frequency(max_index_frequency)
 
@@ -559,7 +560,7 @@ def compute_corpus_calibration(
         raw_shingle_count, retained_shingle_count, raw_bytes_est, retained_bytes_est
     )
 
-    calib: Dict[str, Any] = {
+    calib: dict[str, Any] = {
         "total_units": total_units,
         "max_index_frequency": valid_max_freq,
         "global_stop_shingles": global_stop_shingles,
@@ -568,7 +569,7 @@ def compute_corpus_calibration(
         "reduction_stats": dict(reduction_metrics),
     }
     calib.update(reduction_metrics)
-    flags_dict: Dict[str, Any] = {
+    flags_dict: dict[str, Any] = {
         "bag_of_tokens": bag_of_tokens,
         "call_sequences": call_sequences,
         "filter_stop_shingles": filter_stop_shingles,
@@ -585,7 +586,7 @@ def compute_corpus_calibration(
 
 
 
-def compute_unit_structural_hash(unit: Dict[str, Any]) -> UnitStructuralHash:
+def compute_unit_structural_hash(unit: dict[str, Any]) -> UnitStructuralHash:
     """Computes deterministic structural content hash for an AST unit."""
     if "structural_hash" in unit and unit["structural_hash"]:
         return str(unit["structural_hash"])
@@ -617,33 +618,33 @@ def extract_unit_namespace(file_path: str) -> str:
 
 
 def _paired_hashed_fingerprint(
-    u1: Dict[str, Any], u2: Dict[str, Any], prefix1: str, prefix2: str
+    u1: dict[str, Any], u2: dict[str, Any], prefix1: str, prefix2: str
 ) -> str:
     h1 = compute_unit_structural_hash(u1)
     h2 = compute_unit_structural_hash(u2)
     return _format_paired_endpoints(f"{prefix1}#{h1}", f"{prefix2}#{h2}")
 
 
-def namespaced_structural_fingerprint(u1: Dict[str, Any], u2: Dict[str, Any]) -> NamespacedStructuralFingerprint:
+def namespaced_structural_fingerprint(u1: dict[str, Any], u2: dict[str, Any]) -> NamespacedStructuralFingerprint:
     """Computes order-invariant structural content fingerprint bound to module/package namespaces."""
     ns1 = extract_unit_namespace(str(u1.get("file") or ""))
     ns2 = extract_unit_namespace(str(u2.get("file") or ""))
     return _paired_hashed_fingerprint(u1, u2, ns1, ns2)
 
 
-def pure_structural_fingerprint(u1: Dict[str, Any], u2: Dict[str, Any]) -> PureStructuralFingerprint:
+def pure_structural_fingerprint(u1: dict[str, Any], u2: dict[str, Any]) -> PureStructuralFingerprint:
     """Computes path-independent, order-invariant structural content fingerprint for a clone pair."""
     return _format_paired_endpoints(compute_unit_structural_hash(u1), compute_unit_structural_hash(u2))
 
 
-def clone_pair_structural_fingerprint(u1: Dict[str, Any], u2: Dict[str, Any]) -> ClonePairStructuralFingerprint:
+def clone_pair_structural_fingerprint(u1: dict[str, Any], u2: dict[str, Any]) -> ClonePairStructuralFingerprint:
     """Computes order-invariant structural content fingerprint for a clone pair."""
     f1 = canonical_path_key(str(u1.get("file") or ""), strip_anchor=False)
     f2 = canonical_path_key(str(u2.get("file") or ""), strip_anchor=False)
     return _paired_hashed_fingerprint(u1, u2, f1, f2)
 
 
-def clone_pair_fingerprint(u1: Dict[str, Any], u2: Dict[str, Any]) -> ClonePairFingerprint:
+def clone_pair_fingerprint(u1: dict[str, Any], u2: dict[str, Any]) -> ClonePairFingerprint:
     """Computes stable, order-invariant fingerprint for a clone pair."""
     f1 = canonical_path_key(str(u1.get("file") or ""), strip_anchor=False)
     f2 = canonical_path_key(str(u2.get("file") or ""), strip_anchor=False)
@@ -653,14 +654,14 @@ def clone_pair_fingerprint(u1: Dict[str, Any], u2: Dict[str, Any]) -> ClonePairF
 
 
 def record_baseline(
-    clones: Sequence[Union[Tuple[float, Dict[str, Any], Dict[str, Any]], Dict[str, Any]]],
+    clones: Sequence[tuple[float, dict[str, Any], dict[str, Any]] | dict[str, Any]],
     baseline_path: str,
     target: str,
     threshold: float,
     *,
-    corpus_calibration: Optional[Dict[str, Any]] = None,
-    repo_root: Optional[Union[str, Path]] = None,
-    clone_basis: Optional[str] = None,
+    corpus_calibration: dict[str, Any] | None = None,
+    repo_root: str | Path | None = None,
+    clone_basis: str | None = None,
 ) -> str:
     """Records detected clones into a JSON baseline file for grandfathering."""
     target_repo_rel = None
@@ -676,11 +677,11 @@ def record_baseline(
         target=target,
     )
 
-    fingerprints: List[Dict[str, Any]] = []
+    fingerprints: list[dict[str, Any]] = []
     for item in clones:
         sim = 1.0
-        u1: Dict[str, Any] = {}
-        u2: Dict[str, Any] = {}
+        u1: dict[str, Any] = {}
+        u2: dict[str, Any] = {}
         if isinstance(item, (tuple, list)) and len(item) >= 3:
             sim = float(item[0])
             u1 = item[1] if isinstance(item[1], dict) else {}
@@ -753,7 +754,7 @@ def record_baseline(
             "namespace_b": extract_unit_namespace(fb_target),
         })
 
-    data: Dict[str, Any] = {
+    data: dict[str, Any] = {
         "version": "1.5.0",
         "created_at": datetime.now(timezone.utc).isoformat(),
         "target": target,
@@ -766,7 +767,7 @@ def record_baseline(
     if target_repo_rel:
         data["target_repo_relative"] = target_repo_rel
     probe_target = repo_root or target
-    probe_dir: Optional[Union[str, Path]] = None
+    probe_dir: str | Path | None = None
     try:
         t_p = Path(probe_target) if probe_target is not None else None
         probe_dir = (
@@ -783,9 +784,9 @@ def record_baseline(
         total_units_val = _safe_total_units(corpus_calibration.get("total_units"))
 
         parsed_freq = _safe_index_frequency(corpus_calibration.get("max_index_frequency"))
-        safe_max_freq: Optional[float] = parsed_freq
+        safe_max_freq: float | None = parsed_freq
 
-        safe_stops: List[Any] = []
+        safe_stops: list[Any] = []
         raw_stops = corpus_calibration.get("global_stop_shingles", [])
         if isinstance(raw_stops, (list, set, tuple)):
             for sh in raw_stops:
@@ -806,7 +807,7 @@ def record_baseline(
             max_units=total_units_val,
         )
 
-        calib_entry: Dict[str, Any] = {
+        calib_entry: dict[str, Any] = {
             "total_units": total_units_val,
             "max_index_frequency": safe_max_freq,
             "global_stop_shingles": safe_stops,
@@ -836,30 +837,30 @@ def record_baseline(
     return str(target_p)
 
 
-class BaselineFingerprints(set):  # type: ignore[type-arg]
+class BaselineFingerprints(set[str]):
     """Set of baseline fingerprints with structured record metadata for granular disambiguation."""
 
     def __init__(
         self,
-        fps: Optional[Set[str]] = None,
-        records: Optional[List[Dict[str, Any]]] = None,
-        corpus_calibration: Optional[Dict[str, Any]] = None,
-        path_basis: Optional[str] = None,
-        target_repo_relative: Optional[str] = None,
-        config_hash: Optional[str] = None,
-        recorded_commit: Optional[str] = None,
-        target: Optional[str] = None,
+        fps: set[str] | None = None,
+        records: list[dict[str, Any]] | None = None,
+        corpus_calibration: dict[str, Any] | None = None,
+        path_basis: str | None = None,
+        target_repo_relative: str | None = None,
+        config_hash: str | None = None,
+        recorded_commit: str | None = None,
+        target: str | None = None,
     ) -> None:
         super().__init__(fps or set())
-        self.records: List[Dict[str, Any]] = records or []
-        self.corpus_calibration: Optional[Dict[str, Any]] = corpus_calibration
-        self.path_basis: Optional[str] = path_basis
-        self.target_repo_relative: Optional[str] = target_repo_relative
-        self.config_hash: Optional[str] = config_hash
-        self.recorded_commit: Optional[str] = recorded_commit
-        self.target: Optional[str] = target
+        self.records: list[dict[str, Any]] = records or []
+        self.corpus_calibration: dict[str, Any] | None = corpus_calibration
+        self.path_basis: str | None = path_basis
+        self.target_repo_relative: str | None = target_repo_relative
+        self.config_hash: str | None = config_hash
+        self.recorded_commit: str | None = recorded_commit
+        self.target: str | None = target
 
-    def _get_calibration_float(self, key: str) -> Optional[float]:
+    def _get_calibration_float(self, key: str) -> float | None:
         """Extracts a finite floating-point metric from corpus calibration, or None."""
         if isinstance(self.corpus_calibration, dict):
             val = self.corpus_calibration.get(key)
@@ -868,19 +869,19 @@ class BaselineFingerprints(set):  # type: ignore[type-arg]
         return None
 
     @property
-    def calibration_reduction_ratio(self) -> Optional[float]:
+    def calibration_reduction_ratio(self) -> float | None:
         """Returns shingle reduction ratio from corpus calibration, if available."""
         return self._get_calibration_float("shingle_reduction_ratio")
 
     @property
-    def calibration_compression_ratio(self) -> Optional[float]:
+    def calibration_compression_ratio(self) -> float | None:
         """Returns shingle compression ratio from corpus calibration, if available."""
         return self._get_calibration_float("shingle_compression_ratio")
 
 
-def _parse_legacy_fingerprint_record(raw_fp: str) -> Dict[str, Any]:
+def _parse_legacy_fingerprint_record(raw_fp: str) -> dict[str, Any]:
     """Parses a legacy string fingerprint into a baseline record dictionary."""
-    rec: Dict[str, Any] = {"fingerprint": raw_fp}
+    rec: dict[str, Any] = {"fingerprint": raw_fp}
     parts = raw_fp.split(" <===> ")
     if len(parts) == 2:
         for idx, suffix in enumerate(["a", "b"]):
@@ -901,8 +902,8 @@ def load_baseline(baseline_path: str) -> BaselineFingerprints:
         if not isinstance(data, dict):
             return BaselineFingerprints()
         fingerprints = data.get("fingerprints", [])
-        fps: Set[str] = set()
-        records: List[Dict[str, Any]] = []
+        fps: set[str] = set()
+        records: list[dict[str, Any]] = []
         for raw_item in fingerprints:
             if isinstance(raw_item, str):
                 item_str = str(raw_item).strip()
@@ -962,12 +963,12 @@ def load_baseline(baseline_path: str) -> BaselineFingerprints:
             records.append(rec)
 
         raw_calib = data.get("corpus_calibration")
-        corpus_calibration: Optional[Dict[str, Any]] = None
-        calib_cfg_hash: Optional[str] = None
-        calib_commit: Optional[str] = None
+        corpus_calibration: dict[str, Any] | None = None
+        calib_cfg_hash: str | None = None
+        calib_commit: str | None = None
         if isinstance(raw_calib, dict):
             raw_stops = raw_calib.get("global_stop_shingles", [])
-            decoded_stops: Set[Any] = set()
+            decoded_stops: set[Any] = set()
             if isinstance(raw_stops, (list, set, tuple)):
                 for sh in raw_stops:
                     try:
@@ -976,7 +977,7 @@ def load_baseline(baseline_path: str) -> BaselineFingerprints:
                         continue
             calib_total_units = _safe_total_units(raw_calib.get("total_units"))
             raw_freqs = raw_calib.get("shingle_frequencies")
-            decoded_freqs: Optional[Dict[Any, int]] = None
+            decoded_freqs: dict[Any, int] | None = None
             if isinstance(raw_freqs, dict):
                 decoded_freqs = _sanitize_shingle_frequency_dict(
                     raw_freqs,
@@ -984,7 +985,7 @@ def load_baseline(baseline_path: str) -> BaselineFingerprints:
                     max_units=calib_total_units,
                 )
             raw_max_freq = raw_calib.get("max_index_frequency")
-            max_idx_freq: Optional[float]
+            max_idx_freq: float | None
             if raw_max_freq is None:
                 max_idx_freq = None
             else:
@@ -1085,8 +1086,8 @@ def _is_absolute_path_str(path_str: str) -> bool:
 
 def _canonicalize_endpoint_path(
     path: str,
-    offset: Optional[str],
-    path_basis: Optional[str] = "target_relative",
+    offset: str | None,
+    path_basis: str | None = "target_relative",
 ) -> str:
     """Canonicalizes an endpoint path relative to a repository root given an optional target offset."""
     norm = normalize_lexical_posix(path, strip_anchor=False)
@@ -1104,8 +1105,8 @@ def _canonicalize_endpoint_path(
 
 
 def _compute_path_offset(
-    sub_path: Optional[Union[str, Path]], root_path: Optional[Union[str, Path]]
-) -> Optional[str]:
+    sub_path: str | Path | None, root_path: str | Path | None
+) -> str | None:
     """Computes normalized relative offset between a sub path and root path if distinct."""
     if sub_path is None or root_path is None:
         return None
@@ -1155,11 +1156,11 @@ def _compute_path_offset(
 
 
 def _derive_target_offsets(
-    base_target: Optional[Union[str, Path]],
-    base_target_rel: Optional[str],
-    repo_root: Optional[Union[str, Path]],
-    target: Optional[Union[str, Path]] = None,
-) -> Tuple[Optional[str], Optional[str]]:
+    base_target: str | Path | None,
+    base_target_rel: str | None,
+    repo_root: str | Path | None,
+    target: str | Path | None = None,
+) -> tuple[str | None, str | None]:
     """Derives normalized baseline and active scan offsets relative to repo root."""
     effective_repo = repo_root
     git_root = None
@@ -1167,7 +1168,7 @@ def _derive_target_offsets(
         cand = target or repo_root or base_target
         if cand:
             c_p = Path(cand)
-            cand_dir: Union[str, Path] = (
+            cand_dir: str | Path = (
                 c_p.parent
                 if (c_p.is_file() or (not c_p.is_dir() and c_p.suffix.lower() in (".py", ".ipynb")))
                 else c_p
@@ -1207,7 +1208,7 @@ def _derive_target_offsets(
     return base_offset, scan_offset
 
 
-def _parse_structural_fingerprint(sfp: str) -> Tuple[str, str, str, str]:
+def _parse_structural_fingerprint(sfp: str) -> tuple[str, str, str, str]:
     """Parses a paired structural fingerprint string into (file_a, hash_a, file_b, hash_b)."""
     parts = sfp.split(" <===> ")
     if len(parts) == 2 and "#" in parts[0] and "#" in parts[1]:
@@ -1218,8 +1219,8 @@ def _parse_structural_fingerprint(sfp: str) -> Tuple[str, str, str, str]:
 
 
 def _extract_record_endpoint_data(
-    item: Dict[str, Any],
-) -> Tuple[str, str, str, str, str, str]:
+    item: dict[str, Any],
+) -> tuple[str, str, str, str, str, str]:
     """Extracts (file_a, name_a, hash_a, file_b, name_b, hash_b) from a clone or baseline dictionary."""
     fa = normalize_path_string(str(item.get("file_a") or ""), strip_anchor=False)
     fb = normalize_path_string(str(item.get("file_b") or ""), strip_anchor=False)
@@ -1256,10 +1257,10 @@ def _extract_record_endpoint_data(
 
 
 def _get_rec_repo_data(
-    rec: Dict[str, Any],
-    base_offset: Optional[str],
-    path_basis: Optional[str] = "target_relative",
-) -> Tuple[str, str, str, str, str, List[str], str, str]:
+    rec: dict[str, Any],
+    base_offset: str | None,
+    path_basis: str | None = "target_relative",
+) -> tuple[str, str, str, str, str, list[str], str, str]:
     """Derives canonical repository-relative path and fingerprint representation for a baseline record."""
     r_fa, r_na, r_ha, r_fb, r_nb, r_hb = _extract_record_endpoint_data(rec)
     rec_basis = rec.get("path_basis") or path_basis or "target_relative"
@@ -1285,10 +1286,10 @@ def _get_rec_repo_data(
 
 
 def _get_rec_fingerprint_value(
-    rec: Dict[str, Any],
+    rec: dict[str, Any],
     key: str,
-    base_offset: Optional[str],
-    path_basis: Optional[str],
+    base_offset: str | None,
+    path_basis: str | None,
 ) -> str:
     """Retrieves cached fingerprint from record or recomputes repo-offset representation."""
     val = str(rec.get(key) or "")
@@ -1305,7 +1306,7 @@ def _get_rec_fingerprint_value(
 
 
 
-def _record_matches_names(rec: Dict[str, Any], target_names: List[str]) -> bool:
+def _record_matches_names(rec: dict[str, Any], target_names: list[str]) -> bool:
     """Checks if a baseline record's paired symbol names match target clone names."""
     rec_names = sorted([str(rec.get("name_a") or ""), str(rec.get("name_b") or "")])
     return rec_names == target_names
@@ -1320,7 +1321,7 @@ def _matches_boundary_and_structural_hashes(
     c_fb: str,
     c_ha: str,
     c_hb: str,
-    resolver: Optional[CanonicalPathResolver] = None,
+    resolver: CanonicalPathResolver | None = None,
 ) -> bool:
     """Checks if two clone endpoints match directory boundary paths and identical structural hashes."""
     if not (r_ha and r_hb and c_ha and c_hb):
@@ -1349,17 +1350,17 @@ def _matches_boundary_and_structural_hashes(
 
 
 def _build_baseline_path_resolver(
-    root: Optional[Union[str, Path]] = None,
-    baseline_target: Optional[Union[str, Path]] = None,
-    target: Optional[Union[str, Path]] = None,
-) -> Optional[CanonicalPathResolver]:
+    root: str | Path | None = None,
+    baseline_target: str | Path | None = None,
+    target: str | Path | None = None,
+) -> CanonicalPathResolver | None:
     """Constructs a CanonicalPathResolver against enclosing Git worktree root or baseline target if available."""
     anchor = root or target or baseline_target
     if anchor is None:
         return None
     try:
         a_p = Path(anchor)
-        anchor_dir: Union[str, Path] = (
+        anchor_dir: str | Path = (
             a_p.parent
             if (a_p.is_file() or (not a_p.is_dir() and a_p.suffix.lower() in (".py", ".ipynb")))
             else a_p
@@ -1368,8 +1369,8 @@ def _build_baseline_path_resolver(
         anchor_dir = anchor
     try:
         git_root = git_diff.get_git_repo_root(repo_root=anchor_dir)
-        effective_repo: Union[str, Path] = root or git_root or anchor
-        effective_target: Union[str, Path] = target or baseline_target or root or anchor
+        effective_repo: str | Path = root or git_root or anchor
+        effective_target: str | Path = target or baseline_target or root or anchor
         if baseline_target is not None and target is not None:
             t_norm = normalize_lexical_posix(str(target))
             b_norm = normalize_lexical_posix(str(baseline_target))
@@ -1385,10 +1386,10 @@ def _build_baseline_path_resolver(
 
 def _detect_clone_path_basis(
     clones: Sequence[Any],
-    scan_offset: Optional[str],
-    explicit_basis: Optional[str] = None,
-    repo_root: Optional[Union[str, Path]] = None,
-    target: Optional[Union[str, Path]] = None,
+    scan_offset: str | None,
+    explicit_basis: str | None = None,
+    repo_root: str | Path | None = None,
+    target: str | Path | None = None,
 ) -> str:
     """Detects whether active clone paths are repository-relative or target-relative."""
     if explicit_basis:
@@ -1403,8 +1404,8 @@ def _detect_clone_path_basis(
     if not off:
         return "target_relative"
 
-    target_p: Optional[Path] = None
-    repo_p: Optional[Path] = None
+    target_p: Path | None = None
+    repo_p: Path | None = None
     try:
         if target is not None:
             tp = Path(target)
@@ -1427,7 +1428,7 @@ def _detect_clone_path_basis(
         target_p = None
         repo_p = None
 
-    candidate_files: List[str] = []
+    candidate_files: list[str] = []
     for item in clones[:50]:
         u1, u2 = None, None
         if isinstance(item, str):
@@ -1507,22 +1508,22 @@ def _detect_clone_path_basis(
 
 
 def _match_exact_and_namespaced_passes(
-    unconsumed: List[Dict[str, Any]],
+    unconsumed: list[dict[str, Any]],
     *,
     c_repo_fp: str,
     c_repo_sfp: str,
     c_sfp: str,
     c_ns_sfp: str,
-    c_names: List[str],
+    c_names: list[str],
     c_ha: str,
     c_hb: str,
-    base_offset: Optional[str] = None,
-    path_basis: Optional[str] = "target_relative",
-    consumed_ids: Optional[Set[int]] = None,
-) -> Optional[Dict[str, Any]]:
+    base_offset: str | None = None,
+    path_basis: str | None = "target_relative",
+    consumed_ids: set[int] | None = None,
+) -> dict[str, Any] | None:
     """Evaluates Pass 1 (symbol-path), Pass 2 (path-structural), and Pass 3 (namespaced structural)."""
     # Pass 1: exact symbol-path fingerprint (file:name <===> file:name) prioritizing matching structural hash
-    cand_pass1: Optional[Dict[str, Any]] = None
+    cand_pass1: dict[str, Any] | None = None
     for rec in unconsumed:
         if consumed_ids is not None and id(rec) in consumed_ids:
             continue
@@ -1550,7 +1551,7 @@ def _match_exact_and_namespaced_passes(
             return rec
 
     # Pass 3: namespaced structural fingerprint (namespace#hash <===> namespace#hash) resilient to file renames within package
-    cand_pass3: Optional[Dict[str, Any]] = None
+    cand_pass3: dict[str, Any] | None = None
     for rec in unconsumed:
         if consumed_ids is not None and id(rec) in consumed_ids:
             continue
@@ -1566,24 +1567,24 @@ def _match_exact_and_namespaced_passes(
 
 
 def _match_structural_and_boundary_passes(
-    unconsumed: List[Dict[str, Any]],
+    unconsumed: list[dict[str, Any]],
     *,
     c_pure_sfp: str,
-    c_namespaces: List[str],
-    c_names: List[str],
+    c_namespaces: list[str],
+    c_names: list[str],
     c_repo_fa: str,
     c_repo_fb: str,
     c_ha: str,
     c_hb: str,
-    resolver: Optional[CanonicalPathResolver] = None,
-    base_offset: Optional[str] = None,
-    path_basis: Optional[str] = "target_relative",
-    consumed_ids: Optional[Set[int]] = None,
-) -> Optional[Dict[str, Any]]:
+    resolver: CanonicalPathResolver | None = None,
+    base_offset: str | None = None,
+    path_basis: str | None = "target_relative",
+    consumed_ids: set[int] | None = None,
+) -> dict[str, Any] | None:
     """Evaluates Pass 4 (pure structural with namespace), Pass 5 (cross-namespace moved), and Pass 6 (boundary)."""
     # Pass 4: pure structural fingerprint (hash <===> hash) strictly requiring matching module namespaces,
     # preventing identical boilerplate functions across different modules from colliding
-    cand_pass4: Optional[Dict[str, Any]] = None
+    cand_pass4: dict[str, Any] | None = None
     for rec in unconsumed:
         if consumed_ids is not None and id(rec) in consumed_ids:
             continue
@@ -1649,9 +1650,9 @@ def _match_structural_and_boundary_passes(
 
 def _resolve_clone_endpoint_repo_path(
     file_path: str,
-    scan_offset: Optional[str],
+    scan_offset: str | None,
     active_basis: str,
-    resolver: Optional[CanonicalPathResolver] = None,
+    resolver: CanonicalPathResolver | None = None,
 ) -> str:
     """Resolves an endpoint file path to its canonical repository-relative path."""
     if resolver is not None and _is_absolute_path_str(file_path):
@@ -1660,31 +1661,31 @@ def _resolve_clone_endpoint_repo_path(
     return _canonicalize_endpoint_path(file_path, scan_offset, path_basis=active_basis)
 
 
-@dataclass
+@dataclass(slots=True)
 class _CloneMatchCandidateContext:
     """Canonical representations and query fingerprints for baseline candidate matching."""
 
     c_repo_fa: str
     c_repo_fb: str
-    c_names: List[str]
+    c_names: list[str]
     c_ha: str
     c_hb: str
     c_repo_fp: str
     c_repo_sfp: str
     c_sfp: str
     c_ns_sfp: str
-    c_namespaces: List[str]
+    c_namespaces: list[str]
     c_pure_sfp: str
 
 
 def _prepare_clone_candidate_context(
-    c_keys: Dict[str, Any],
+    c_keys: dict[str, Any],
     *,
-    resolver: Optional[CanonicalPathResolver],
-    base_offset: Optional[str],
-    scan_offset: Optional[str],
-    clone_basis: Optional[str],
-) -> Optional[_CloneMatchCandidateContext]:
+    resolver: CanonicalPathResolver | None,
+    base_offset: str | None,
+    scan_offset: str | None,
+    clone_basis: str | None,
+) -> _CloneMatchCandidateContext | None:
     """Derives and validates canonical candidate representations for matching against baseline records."""
     c_fa, c_na, c_ha, c_fb, c_nb, c_hb = _extract_record_endpoint_data(c_keys)
     active_basis = (
@@ -1730,16 +1731,16 @@ def _prepare_clone_candidate_context(
 
 
 def _match_clone_record(
-    c_keys: Dict[str, Any],
-    unconsumed: List[Dict[str, Any]],
-    resolver: Optional[CanonicalPathResolver] = None,
-    base_offset: Optional[str] = None,
-    scan_offset: Optional[str] = None,
-    path_basis: Optional[str] = "target_relative",
-    clone_basis: Optional[str] = None,
+    c_keys: dict[str, Any],
+    unconsumed: list[dict[str, Any]],
+    resolver: CanonicalPathResolver | None = None,
+    base_offset: str | None = None,
+    scan_offset: str | None = None,
+    path_basis: str | None = "target_relative",
+    clone_basis: str | None = None,
     *,
-    consumed_ids: Optional[Set[int]] = None,
-) -> Optional[Dict[str, Any]]:
+    consumed_ids: set[int] | None = None,
+) -> dict[str, Any] | None:
     """Finds matching unconsumed baseline record prioritizing exact and namespaced fingerprints."""
     ctx = _prepare_clone_candidate_context(
         c_keys,
@@ -1785,23 +1786,23 @@ def _match_clone_record(
 
 
 def _filter_clones_by_baseline_records(
-    clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
-    records: Sequence[Dict[str, Any]],
+    clones: list[tuple[float, dict[str, Any], dict[str, Any]]],
+    records: Sequence[dict[str, Any]],
     *,
-    resolver: Optional[CanonicalPathResolver],
-    base_offset: Optional[str],
-    scan_offset: Optional[str],
+    resolver: CanonicalPathResolver | None,
+    base_offset: str | None,
+    scan_offset: str | None,
     base_basis: str,
     active_clone_basis: str,
-) -> Tuple[List[Tuple[float, Dict[str, Any], Dict[str, Any]]], int]:
+) -> tuple[list[tuple[float, dict[str, Any], dict[str, Any]]], int]:
     """Filters active clones against structured baseline fingerprint records."""
     unconsumed = list(records)
     if not unconsumed:
         return list(clones), 0
 
-    consumed_ids: Set[int] = set()
+    consumed_ids: set[int] = set()
     total_records = len(unconsumed)
-    new_clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]] = []
+    new_clones: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
     suppressed_count = 0
     for sim, u1, u2 in clones:
         if len(consumed_ids) >= total_records:
@@ -1843,11 +1844,11 @@ def _filter_clones_by_baseline_records(
 
 
 def _filter_clones_by_plain_fingerprint_set(
-    clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
-    baseline_fingerprints: Union[Set[str], Sequence[str]],
-) -> Tuple[List[Tuple[float, Dict[str, Any], Dict[str, Any]]], int]:
+    clones: list[tuple[float, dict[str, Any], dict[str, Any]]],
+    baseline_fingerprints: set[str] | Sequence[str],
+) -> tuple[list[tuple[float, dict[str, Any], dict[str, Any]]], int]:
     """Filters active clones against a plain set of grandfathered fingerprint strings."""
-    new_clones_plain: List[Tuple[float, Dict[str, Any], Dict[str, Any]]] = []
+    new_clones_plain: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
     suppressed_count_plain = 0
     avail_fps = set(baseline_fingerprints)
     for sim, u1, u2 in clones:
@@ -1855,7 +1856,7 @@ def _filter_clones_by_plain_fingerprint_set(
         sfp = clone_pair_structural_fingerprint(u1, u2)
         ns_sfp = namespaced_structural_fingerprint(u1, u2)
         pure_sfp = pure_structural_fingerprint(u1, u2)
-        matched_key: Optional[str] = None
+        matched_key: str | None = None
         if fp in avail_fps:
             matched_key = fp
         elif sfp in avail_fps:
@@ -1873,21 +1874,21 @@ def _filter_clones_by_plain_fingerprint_set(
     return new_clones_plain, suppressed_count_plain
 
 
-@dataclass
+@dataclass(slots=True)
 class _BaselineCoordinateContext:
     """Encapsulates resolved path offsets, coordinate basis, and canonical path resolver."""
 
-    resolver: Optional[CanonicalPathResolver]
-    base_offset: Optional[str]
-    scan_offset: Optional[str]
+    resolver: CanonicalPathResolver | None
+    base_offset: str | None
+    scan_offset: str | None
     base_basis: str
-    base_target: Optional[str]
+    base_target: str | None
 
 
 def _resolve_baseline_coordinate_context(
     source: Any,
-    repo_root: Optional[str],
-    target: Optional[str],
+    repo_root: str | None,
+    target: str | None,
 ) -> _BaselineCoordinateContext:
     """Derives canonical path resolver, base/scan offsets, and coordinate basis from baseline metadata."""
     if isinstance(source, dict):
@@ -1935,12 +1936,12 @@ def _resolve_baseline_coordinate_context(
 
 
 def filter_clones_by_baseline(
-    clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
-    baseline_fingerprints: Union[Set[str], BaselineFingerprints],
-    repo_root: Optional[str] = None,
-    target: Optional[str] = None,
-    clone_basis: Optional[str] = None,
-) -> Tuple[List[Tuple[float, Dict[str, Any], Dict[str, Any]]], int]:
+    clones: list[tuple[float, dict[str, Any], dict[str, Any]]],
+    baseline_fingerprints: set[str] | BaselineFingerprints,
+    repo_root: str | None = None,
+    target: str | None = None,
+    clone_basis: str | None = None,
+) -> tuple[list[tuple[float, dict[str, Any], dict[str, Any]]], int]:
     """Filters out grandfathered clones, returning newly introduced clones and count of suppressed clones."""
     if not baseline_fingerprints:
         return clones, 0
@@ -1970,7 +1971,7 @@ def filter_clones_by_baseline(
     return _filter_clones_by_plain_fingerprint_set(clones, baseline_fingerprints)
 
 
-class PruneResult(tuple):  # type: ignore[type-arg]
+class PruneResult(tuple[int, int]):
     """Result of prune_baseline with backward-compatible 2-tuple unpacking."""
 
     def __new__(
@@ -1995,11 +1996,11 @@ class PruneResult(tuple):  # type: ignore[type-arg]
 
 def prune_baseline(
     baseline_path: str,
-    active_clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
-    unstaged_modified_ranges: Optional[Dict[str, List[Tuple[int, int]]]] = None,
-    repo_root: Optional[str] = None,
-    target: Optional[str] = None,
-    clone_basis: Optional[str] = None,
+    active_clones: list[tuple[float, dict[str, Any], dict[str, Any]]],
+    unstaged_modified_ranges: dict[str, list[tuple[int, int]]] | None = None,
+    repo_root: str | None = None,
+    target: str | None = None,
+    clone_basis: str | None = None,
 ) -> PruneResult:
     """Prunes dead or refactored clone fingerprints from an existing baseline file.
 
@@ -2033,7 +2034,7 @@ def prune_baseline(
         active_clones, ctx.base_offset, ctx.scan_offset, active_clone_basis
     )
 
-    retained: List[Dict[str, Any]] = []
+    retained: list[dict[str, Any]] = []
     pruned_count = 0
     skipped_dirty_count = 0
 
@@ -2061,45 +2062,41 @@ def prune_baseline(
     return PruneResult(pruned_count, len(retained), skipped_dirty_count)
 
 
-@dataclass
+@dataclass(slots=True)
 class _ActivePruningIndices:
     """Indexed collections of active clone representations for baseline pruning."""
 
-    active_target_fps: Set[str]
-    active_target_sfps: Set[str]
-    active_repo_fps: Set[str]
-    active_repo_sfps: Set[str]
-    active_repo_ns_sfps: Set[str]
-    active_pure_sfps: Set[str]
-    repo_sfp_to_clone: Dict[str, Tuple[Dict[str, Any], Dict[str, Any]]]
-    repo_fp_to_clone: Dict[str, Tuple[Dict[str, Any], Dict[str, Any]]]
-    repo_ns_sfp_to_clones: Dict[str, List[Tuple[Dict[str, Any], Dict[str, Any]]]]
-    pure_sfp_to_clones: Dict[str, List[Tuple[Dict[str, Any], Dict[str, Any]]]]
-    scoped_clone_metadata: List[
-        Tuple[Dict[str, Any], Dict[str, Any], str, str, str, str, List[str]]
-    ]
+    active_target_fps: set[str]
+    active_target_sfps: set[str]
+    active_repo_fps: set[str]
+    active_repo_sfps: set[str]
+    active_repo_ns_sfps: set[str]
+    active_pure_sfps: set[str]
+    repo_sfp_to_clone: dict[str, tuple[dict[str, Any], dict[str, Any]]]
+    repo_fp_to_clone: dict[str, tuple[dict[str, Any], dict[str, Any]]]
+    repo_ns_sfp_to_clones: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]]
+    pure_sfp_to_clones: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]]
+    scoped_clone_metadata: list[tuple[dict[str, Any], dict[str, Any], str, str, str, str, list[str]]]
 
 
 def _build_pruning_active_clone_indices(
-    active_clones: List[Tuple[float, Dict[str, Any], Dict[str, Any]]],
-    base_offset: Optional[str],
-    scan_offset: Optional[str],
+    active_clones: list[tuple[float, dict[str, Any], dict[str, Any]]],
+    base_offset: str | None,
+    scan_offset: str | None,
     active_clone_basis: str,
 ) -> _ActivePruningIndices:
     """Builds active clone index sets and lookup tables for baseline pruning."""
-    active_target_fps: Set[str] = set()
-    active_target_sfps: Set[str] = set()
-    active_repo_fps: Set[str] = set()
-    active_repo_sfps: Set[str] = set()
-    active_repo_ns_sfps: Set[str] = set()
-    active_pure_sfps: Set[str] = set()
-    repo_sfp_to_clone: Dict[str, Tuple[Dict[str, Any], Dict[str, Any]]] = {}
-    repo_fp_to_clone: Dict[str, Tuple[Dict[str, Any], Dict[str, Any]]] = {}
-    repo_ns_sfp_to_clones: Dict[str, List[Tuple[Dict[str, Any], Dict[str, Any]]]] = {}
-    pure_sfp_to_clones: Dict[str, List[Tuple[Dict[str, Any], Dict[str, Any]]]] = {}
-    scoped_clone_metadata: List[
-        Tuple[Dict[str, Any], Dict[str, Any], str, str, str, str, List[str]]
-    ] = []
+    active_target_fps: set[str] = set()
+    active_target_sfps: set[str] = set()
+    active_repo_fps: set[str] = set()
+    active_repo_sfps: set[str] = set()
+    active_repo_ns_sfps: set[str] = set()
+    active_pure_sfps: set[str] = set()
+    repo_sfp_to_clone: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    repo_fp_to_clone: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    repo_ns_sfp_to_clones: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+    pure_sfp_to_clones: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+    scoped_clone_metadata: list[tuple[dict[str, Any], dict[str, Any], str, str, str, str, list[str]]] = []
 
     for _sim, u1, u2 in active_clones:
         u1_repo = _canonicalize_endpoint_path(
@@ -2157,22 +2154,22 @@ def _build_pruning_active_clone_indices(
 
 
 def _match_record_against_active_indices(
-    item: Dict[str, Any],
+    item: dict[str, Any],
     indices: _ActivePruningIndices,
     r_repo_fa: str,
     r_repo_fb: str,
-    r_repo_fp: Optional[str],
-    r_repo_sfp: Optional[str],
-    r_repo_ns_sfp: Optional[str],
-    r_repo_namespaces: List[str],
+    r_repo_fp: str | None,
+    r_repo_sfp: str | None,
+    r_repo_ns_sfp: str | None,
+    r_repo_namespaces: list[str],
     h_a: str,
     h_b: str,
-    item_pure_sfp: Optional[str],
+    item_pure_sfp: str | None,
     *,
-    resolver: Optional[CanonicalPathResolver],
-    scan_offset: Optional[str],
+    resolver: CanonicalPathResolver | None,
+    scan_offset: str | None,
     active_clone_basis: str,
-) -> Tuple[bool, Optional[Tuple[Dict[str, Any], Dict[str, Any]]], bool]:
+) -> tuple[bool, tuple[dict[str, Any], dict[str, Any]] | None, bool]:
     """Matches a baseline record against active clone indices across fingerprint tiers."""
     if r_repo_sfp and r_repo_sfp in indices.active_repo_sfps:
         return True, indices.repo_sfp_to_clone.get(r_repo_sfp), False
@@ -2219,11 +2216,11 @@ def _match_record_against_active_indices(
 
 
 def _rewrite_pruned_record(
-    item: Dict[str, Any],
-    matched_clone: Tuple[Dict[str, Any], Dict[str, Any]],
+    item: dict[str, Any],
+    matched_clone: tuple[dict[str, Any], dict[str, Any]],
     base_basis: str,
     active_clone_basis: str,
-    scan_offset: Optional[str],
+    scan_offset: str | None,
 ) -> None:
     """Updates baseline record metadata in-place to match active clone endpoint state."""
     u1, u2 = matched_clone
@@ -2263,7 +2260,7 @@ def _is_pruned_record_dirty(
     f_b: str,
     r_repo_fa: str,
     r_repo_fb: str,
-    unstaged_modified_ranges: Optional[Dict[str, List[Tuple[int, int]]]],
+    unstaged_modified_ranges: dict[str, list[tuple[int, int]]] | None,
 ) -> bool:
     """Checks whether any endpoint of a pruned record touches unstaged modified files."""
     if not unstaged_modified_ranges:
@@ -2277,8 +2274,8 @@ def _is_pruned_record_dirty(
 
 
 def _resolve_unstaged_modified_ranges(
-    repo_root: Optional[str],
-) -> Dict[str, List[Tuple[int, int]]]:
+    repo_root: str | None,
+) -> dict[str, list[tuple[int, int]]]:
     """Queries git for unstaged modified line ranges, falling back cleanly if git fails."""
     try:
         return git_diff.get_git_modified_line_ranges(since_ref=None, repo_root=repo_root)
@@ -2296,8 +2293,8 @@ def _evaluate_single_prune_record(
     indices: _ActivePruningIndices,
     ctx: _BaselineCoordinateContext,
     active_clone_basis: str,
-    unstaged_modified_ranges: Optional[Dict[str, List[Tuple[int, int]]]],
-) -> Tuple[Optional[Dict[str, Any]], bool, bool]:
+    unstaged_modified_ranges: dict[str, list[tuple[int, int]]] | None,
+) -> tuple[dict[str, Any] | None, bool, bool]:
     """Evaluates a single baseline fingerprint record for retention, pruning, or dirty skipping.
 
     Returns:
@@ -2381,10 +2378,10 @@ def _evaluate_single_prune_record(
 
 
 def _update_pruned_calibration_metadata(
-    data: Dict[str, Any],
-    base_offset: Optional[str],
-    base_target: Optional[str],
-    repo_root: Optional[str],
+    data: dict[str, Any],
+    base_offset: str | None,
+    base_target: str | None,
+    repo_root: str | None,
     base_basis: str,
 ) -> None:
     """Normalizes baseline version, path basis, and calibration scope after pruning."""

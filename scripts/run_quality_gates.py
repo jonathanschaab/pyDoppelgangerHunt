@@ -14,10 +14,10 @@ import re
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 
-def _load_gates_toml(path: Path) -> Dict[str, Any]:
+def _load_gates_toml(path: Path) -> dict[str, Any]:
     """Parse gates.toml using tomllib/tomli or fallback line parser."""
     if not path.is_file():
         raise FileNotFoundError(f"Gate specification not found: {path}")
@@ -39,8 +39,8 @@ def _load_gates_toml(path: Path) -> Dict[str, Any]:
         pass
 
     # 3. Robust fallback line-by-line parser
-    data: Dict[str, Any] = {"gates": {}}
-    current_section: Optional[str] = None
+    data: dict[str, Any] = {"gates": {}}
+    current_section: str | None = None
     lines = path.read_text(encoding="utf-8").splitlines()
 
     for raw_line in lines:
@@ -106,14 +106,14 @@ def _yellow(text: str) -> str:
     return _colorize(text, "1;33")
 
 
-def _parse_version(v_str: str) -> Tuple[int, ...]:
+def _parse_version(v_str: str) -> tuple[int, ...]:
     """Parse version string into tuple of ints for comparison."""
     return tuple(int(x) for x in v_str.split("."))
 
 
 def run_gates(
     spec_path: Path,
-    target_gate: Optional[str] = None,
+    target_gate: str | None = None,
     list_only: bool = False,
     fast: bool = False,
 ) -> int:
@@ -124,7 +124,7 @@ def run_gates(
         print(_red(f"Error loading {spec_path}: {exc}"), file=sys.stderr)
         return 1
 
-    gates_dict: Dict[str, Any] = spec.get("gates", {})
+    gates_dict: dict[str, Any] = spec.get("gates", {})
     if not gates_dict:
         print(_red("No gates found in specification."), file=sys.stderr)
         return 1

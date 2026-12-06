@@ -11,7 +11,7 @@ import logging
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -2212,8 +2212,8 @@ def test_generator_subroutine_outputs_mocked_scope_fails_closed() -> None:
     u1 = {"outputs": ["val"], "source_text": "def f():\n    val = 1\n"}
     u2 = {"outputs": ["val"], "source_text": "def g():\n    val = 2\n"}
     # Scope dict missing both definite_stores and inputs
-    s1: Dict[str, Any] = {"globals": [], "nonlocals": []}
-    s2: Dict[str, Any] = {"globals": [], "nonlocals": []}
+    s1: dict[str, Any] = {"globals": [], "nonlocals": []}
+    s2: dict[str, Any] = {"globals": [], "nonlocals": []}
     res = resolve_clone_generator_subroutine_outputs(u1, u2, s1, s2)
     assert res is None
 
@@ -2656,8 +2656,8 @@ def test_resolve_clone_pair_outputs_clean_pair() -> None:
     """Verifies that resolve_clone_pair_outputs successfully pairs matching outputs."""
     u1 = {"kind": "function", "outputs": ["a", "b"]}
     u2 = {"kind": "function", "outputs": ["x", "y"]}
-    s1: Dict[str, Any] = {"inputs": [], "definite_stores": ["a", "b"]}
-    s2: Dict[str, Any] = {"inputs": [], "definite_stores": ["x", "y"]}
+    s1: dict[str, Any] = {"inputs": [], "definite_stores": ["a", "b"]}
+    s2: dict[str, Any] = {"inputs": [], "definite_stores": ["x", "y"]}
 
     res = resolve_clone_pair_outputs(u1, u2, s1, s2)
     assert res == (["a", "b"], ["x", "y"])
@@ -2667,8 +2667,8 @@ def test_resolve_clone_pair_outputs_mismatched_subroutine_kinds() -> None:
     """Verifies that resolve_clone_pair_outputs rejects mismatched subroutine kinds."""
     u1 = {"kind": "compound_block"}
     u2 = {"kind": "function"}
-    s1: Dict[str, Any] = {"inputs": []}
-    s2: Dict[str, Any] = {"inputs": []}
+    s1: dict[str, Any] = {"inputs": []}
+    s2: dict[str, Any] = {"inputs": []}
 
     assert resolve_clone_pair_outputs(u1, u2, s1, s2) is None
 
@@ -2677,8 +2677,8 @@ def test_resolve_clone_pair_outputs_set_valued_rejection() -> None:
     """Verifies that resolve_clone_pair_outputs rejects set-valued outputs with multiple items."""
     u1 = {"kind": "function", "outputs": {"a", "b"}}
     u2 = {"kind": "function", "outputs": ["x", "y"]}
-    s1: Dict[str, Any] = {"inputs": []}
-    s2: Dict[str, Any] = {"inputs": []}
+    s1: dict[str, Any] = {"inputs": []}
+    s2: dict[str, Any] = {"inputs": []}
 
     assert resolve_clone_pair_outputs(u1, u2, s1, s2) is None
 
@@ -3721,7 +3721,7 @@ def test_is_eagerly_consumed_genexp_call_arg_validation() -> None:
         ],
     )
     call_as_func = ast.Call(func=genexp, args=[], keywords=[])
-    parent_map: Dict[ast.AST, ast.AST] = {genexp: call_as_func}
+    parent_map: dict[ast.AST, ast.AST] = {genexp: call_as_func}
     assert _is_eagerly_consumed_genexp(genexp, parent_map) is False
 
     # 2. Genexp passed as join argument: ",".join(x for x in data)
@@ -3730,7 +3730,7 @@ def test_is_eagerly_consumed_genexp_call_arg_validation() -> None:
         args=[genexp],
         keywords=[],
     )
-    parent_map_join: Dict[ast.AST, ast.AST] = {genexp: join_call}
+    parent_map_join: dict[ast.AST, ast.AST] = {genexp: join_call}
     assert _is_eagerly_consumed_genexp(genexp, parent_map_join) is True
 
     # 3. Genexp calling join: (x for x in data).join(",")
@@ -3739,7 +3739,7 @@ def test_is_eagerly_consumed_genexp_call_arg_validation() -> None:
         args=[ast.Constant(value=",")],
         keywords=[],
     )
-    parent_map_wrong: Dict[ast.AST, ast.AST] = {genexp: join_call_wrong_pos}
+    parent_map_wrong: dict[ast.AST, ast.AST] = {genexp: join_call_wrong_pos}
     assert _is_eagerly_consumed_genexp(genexp, parent_map_wrong) is False
 
 
@@ -5104,7 +5104,6 @@ def test_extract_unit_live_in_names_outer_except_handler() -> None:
     assert "msg" not in live_ins
 
 
-@pytest.mark.skipif(sys.version_info < (3, 10), reason="match syntax requires Python 3.10+")
 def test_extract_unit_live_in_names_match_pattern_bindings() -> None:
     """Verifies that structural pattern bindings inside a unit are recorded as stores
     and not misclassified as live-in variables."""
@@ -5491,7 +5490,6 @@ def test_unit_live_in_visitor_subline_boolop_ifexp_namedexpr_evaluation_order() 
     assert _resolve_unit_ast_end_col(semi_stmt_fn, {"start": 2, "end": 2, "start_col": 10}) is None
 
 
-@pytest.mark.skipif(sys.version_info < (3, 10), reason="match/case requires Python 3.10+")
 def test_pattern_binding_visits_value_and_key_loads_before_store() -> None:
     """Verifies that case x.CONST as x: and case {x.k: 1, **x}: record the attribute load of x
     before binding/killing x in both _UnitLiveInVisitor and _DownstreamReadVisitor."""
@@ -5538,7 +5536,6 @@ def test_pep695_generic_class_type_params_excluded_from_method_closures() -> Non
     assert "K" not in captured
 
 
-@pytest.mark.skipif(sys.version_info < (3, 10), reason="match/case requires Python 3.10+")
 def test_collect_scope_closures_match_case_pattern_bindings() -> None:
     """Verifies that _collect_scope_closures excludes variables bound by a match case
     pattern from closures in that case's guard and body, while preserving outer reads."""
@@ -5577,7 +5574,7 @@ def test_scope_hierarchy_visitor_header_expressions_async_context() -> None:
         "        attr = [q for q in range(3)]\n"
     )
     tree = ast.parse(code)
-    func_is_async: Dict[int, bool] = {}
+    func_is_async: dict[int, bool] = {}
     _ScopeHierarchyVisitor(func_is_async=func_is_async).visit(tree)
     comps = sorted(
         [n for n in ast.walk(tree) if isinstance(n, ast.ListComp)],
@@ -5673,8 +5670,8 @@ def test_scope_hierarchy_visitor_pep695_type_params_traversal() -> None:
         "            pass\n"
     )
     tree = ast.parse(code)
-    func_is_async: Dict[int, bool] = {}
-    enclosing_classes: Dict[int, str] = {}
+    func_is_async: dict[int, bool] = {}
+    enclosing_classes: dict[int, str] = {}
     _ScopeHierarchyVisitor(
         func_is_async=func_is_async,
         enclosing_classes=enclosing_classes,
