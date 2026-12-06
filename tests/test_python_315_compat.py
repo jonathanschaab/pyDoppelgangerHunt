@@ -504,6 +504,27 @@ def test_match_function_clones_with_postponed_annotations_execute_cleanly(
             4,
             "UnboundType",
         ),
+        (
+            "CONFIG = {}\nif True:\n    import math\n    CONFIG['default'] = 2\n    r1 = f()\n",
+            "def _shared_h(x=CONFIG['default']):\n    return x\n",
+            [],
+            5,
+            "CONFIG",
+        ),
+        (
+            "CONFIG = {}\nif True:\n    import math\n    def g():\n        return _shared_h()\n    r1 = g()\n",
+            "def _shared_h(x=CONFIG.get('default')):\n    return x\n",
+            [],
+            5,
+            "CONFIG",
+        ),
+        (
+            "from cfg import Opt\nif True:\n    import math\n    Opt.configure()\n    r1 = f()\n",
+            "def _shared_h(x: Opt):\n    return x\n",
+            [],
+            5,
+            "Opt",
+        ),
     ],
 )
 def test_validate_module_helper_ordering_rejects_unorderable_cases(
@@ -580,3 +601,69 @@ def test_find_module_helper_insertion_index_respects_decorators_and_helper_names
         _find_module_helper_insertion_index(match_src, helper_names={"_shared_late"})
         == 5
     )
+
+
+@pytest.mark.parametrize(
+    ("source", "helper_code", "extra_imports"),
+    [
+        (
+            "CONFIG = {}\nif True:\n    import math\n    CONFIG['default'] = 2\n    r1 = f()\n",
+            "def _shared_h(items: Any, flags: list[int]) -> dict[str, Any]:\n    return {}\n",
+            ["from typing import Any"],
+        ),
+        (
+            "if True:\n    import math\n    print(math.pi)\n    r1 = f()\n",
+            "def _shared_h(items: Any, n: int = 3) -> Any:\n    return items\n",
+            ["from typing import Any"],
+        ),
+    ],
+)
+def test_validate_module_helper_ordering_accepts_immutable_headers(
+    tmp_path: Path,
+    source: str,
+    helper_code: str,
+    extra_imports: list[str],
+) -> None:
+    """Accepts headers using only builtins, literals, and added imports despite skipped calls."""
+    plan = _FilePatchPlan(tmp_path / "mod.py", "mod.py", source)
+    unit_line = source.count("\n")
+    _validate_module_helper_ordering(
+        plan,
+        helper_code,
+        "_shared_h",
+        extra_imports,
+        [{"start": unit_line, "end": unit_line}],
+    )
+
+
+def test_function_clones_defined_and_invoked_inside_if_block_execute_cleanly(
+    tmp_path: Path,
+) -> None:
+    """Helpers called from function bodies invoked within the same block precede the block."""
+    source = (
+        "CONFIG = {}\n"
+        "if True:\n"
+        "    import math\n"
+        "    CONFIG['default'] = 2\n"
+        "    def calc_a(x, scale=CONFIG['default']):\n"
+        "        step = math.sqrt(x) + scale\n"
+        "        return step * 3 + scale\n"
+        "    def calc_b(y, scale=CONFIG['default']):\n"
+        "        step = math.sqrt(y) + scale\n"
+        "        return step * 3 + scale\n"
+        "    out = (calc_a(4), calc_b(9))\n"
+        "print(out)\n"
+    )
+    mod_file = tmp_path / "mod.py"
+    mod_file.write_text(source, encoding="utf-8")
+    units = harvest_file_units(str(mod_file), str(tmp_path), min_lines=2, min_tokens=5)
+    fns = [u for u in units if u["name"] in ("calc_a", "calc_b")]
+    assert len(fns) == 2
+    patch_text = generate_refactoring_patch(
+        [(1.0, fns[0], fns[1])], repo_root=str(tmp_path), replace_clones=True
+    )
+    assert "def _shared_" in patch_text
+    patched_text = _apply_patch_and_run(tmp_path, source, patch_text)
+    assert patched_text.index("def _shared_") < patched_text.index("if True:")
+    helper_signature = patched_text.split("def _shared_", 1)[1].split("\n", 1)[0]
+    assert "CONFIG" not in helper_signature

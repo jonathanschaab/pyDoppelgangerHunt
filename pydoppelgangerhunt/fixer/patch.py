@@ -75,6 +75,7 @@ from pydoppelgangerhunt.fixer.source import (
     _get_module_imported_names,
     _insert_imports_into_module,
     _is_docstring_node,
+    _iter_eager_nodes,
     _scan_sig_line,
     _slice_unit_token_lines,
     _stmt_earliest_lineno,
@@ -1373,6 +1374,52 @@ def _collect_module_stmt_bindings(stmts: Sequence[ast.stmt]) -> tuple[set[str], 
     return bound, has_star
 
 
+def _collect_header_dependencies(
+    helper_code: str, include_annotations: bool
+) -> tuple[set[str], set[str]]:
+    """Returns (eager header name loads, root names of eager Subscript/Call header nodes)."""
+    try:
+        h_tree = ast.parse(helper_code)
+    except (SyntaxError, ValueError, UnicodeDecodeError, RecursionError, MemoryError):
+        return set(), set()
+    loads: set[str] = set()
+    stateful_roots: set[str] = set()
+    for stmt in h_tree.body:
+        if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        tp_names = _extract_node_type_param_names(stmt)
+        for hdr in iter_nested_scope_header_nodes(stmt, include_annotations=include_annotations):
+            for sub in ast.walk(hdr):
+                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                    if sub.id not in tp_names:
+                        loads.add(sub.id)
+                elif isinstance(sub, (ast.Subscript, ast.Call)):
+                    root: ast.AST = sub.value if isinstance(sub, ast.Subscript) else sub.func
+                    while isinstance(root, (ast.Attribute, ast.Subscript, ast.Call)):
+                        root = root.func if isinstance(root, ast.Call) else root.value
+                    if isinstance(root, ast.Name) and root.id not in tp_names:
+                        stateful_roots.add(root.id)
+    return loads, stateful_roots
+
+
+def _collect_module_assigned_names(tree: ast.Module) -> set[str]:
+    """Collects module names bound by assignment-like statements (excluding imports).
+
+    Includes eager module-level stores and names declared ``global`` inside any nested scope.
+    """
+    assigned: set[str] = set()
+    for stmt in tree.body:
+        for node in _iter_eager_nodes(stmt):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                assigned.add(node.id)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                assigned.add(node.name)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Global):
+            assigned.update(node.names)
+    return assigned
+
+
 def _validate_module_helper_ordering(
     plan: _FilePatchPlan,
     helper_code: str,
@@ -1380,20 +1427,30 @@ def _validate_module_helper_ordering(
     extra_imports: Sequence[str],
     delegated_units: Sequence[dict[str, Any]],
 ) -> None:
-    """Raises ValueError if placing a module helper before eager calls breaks definition order."""
+    """Raises ValueError if placing a module helper before its call sites breaks ordering.
+
+    Every delegated call site clamps insertion, including sites inside function or lambda
+    bodies, because those functions may be invoked within the same module block. When the
+    helper moves ahead of skipped module statements, its eagerly evaluated header
+    (decorators, defaults, and non-postponed annotations) is rejected if it loads a name
+    bound or referenced in any skipped statement, if it evaluates a Subscript or Call rooted
+    at a module-assigned (mutable) name, or if a skipped wildcard import could bind it.
+    Residual unsoundness: mutations of import-bound objects performed through aliases or
+    opaque calls without naming the object in the skipped statements are not detected.
+    """
     if plan.is_new_file or not delegated_units:
+        return
+    orig_tree = _get_or_parse_tree(plan.orig_text)
+    if not isinstance(orig_tree, ast.Module):
         return
     start_lines = [
         line
         for u in delegated_units
-        if (line := parse_unit_coord(u, "start", default=0)) > 0
+        if (line := parse_unit_coord(u, "start", default=0)) is not None and line > 0
     ]
     if not start_lines:
         return
     earliest_call_line = min(start_lines)
-    orig_tree = _get_or_parse_tree(plan.orig_text)
-    if not isinstance(orig_tree, ast.Module):
-        return
 
     call_stmt_start: int | None = None
     for stmt in orig_tree.body:
@@ -1418,24 +1475,9 @@ def _validate_module_helper_ordering(
     has_future = _has_future_annotations(plan.orig_text) or any(
         _has_future_annotations(imp) for imp in all_added_imports
     )
-    try:
-        h_tree = ast.parse(helper_code)
-    except (SyntaxError, ValueError, UnicodeDecodeError, RecursionError, MemoryError):
-        return
-    header_loads: set[str] = set()
-    for stmt in h_tree.body:
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            tp_names = _extract_node_type_param_names(stmt)
-            for hdr in iter_nested_scope_header_nodes(
-                stmt, include_annotations=not has_future
-            ):
-                for sub in ast.walk(hdr):
-                    if (
-                        isinstance(sub, ast.Name)
-                        and isinstance(sub.ctx, ast.Load)
-                        and sub.id not in tp_names
-                    ):
-                        header_loads.add(sub.id)
+    header_loads, stateful_roots = _collect_header_dependencies(
+        helper_code, include_annotations=not has_future
+    )
     if not header_loads:
         return
 
@@ -1445,7 +1487,11 @@ def _validate_module_helper_ordering(
         if clamped_idx < _stmt_earliest_lineno(s) <= unclamped_idx
     ]
     skipped_bound, has_skipped_star = _collect_module_stmt_bindings(skipped_stmts)
-    conflicts = header_loads & skipped_bound
+    skipped_refs = {
+        n.id for s in skipped_stmts for n in ast.walk(s) if isinstance(n, ast.Name)
+    }
+    conflicts = header_loads & (skipped_bound | skipped_refs)
+    conflicts |= stateful_roots & _collect_module_assigned_names(orig_tree)
     if has_skipped_star:
         pre_stmts = [
             s
@@ -1465,7 +1511,8 @@ def _validate_module_helper_ordering(
     if conflicts:
         raise ValueError(
             f"module helper '{helper_name}' header eagerly depends on "
-            f"{', '.join(sorted(conflicts))} bound at or after insertion line {clamped_idx}"
+            f"{', '.join(sorted(conflicts))} bound, referenced, or mutable at or after "
+            f"insertion line {clamped_idx}"
         )
 
 

@@ -8,10 +8,11 @@ import logging
 import textwrap
 import tokenize
 import warnings
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from typing import Any, NamedTuple, TypeAlias
 
 from pydoppelgangerhunt.fixer._df_cache import _get_or_parse_tree
+from pydoppelgangerhunt.parser import iter_nested_scope_header_nodes
 from pydoppelgangerhunt.source_lines import (
     count_physical_newlines,
     detect_line_ending,
@@ -504,6 +505,24 @@ def _stmt_earliest_lineno(node: ast.stmt) -> int:
     return min([lineno] + [int(getattr(d, "lineno", lineno) or lineno) for d in decs])
 
 
+def _iter_eager_nodes(root: ast.AST) -> Iterator[ast.AST]:
+    """Yields nodes evaluated when ``root`` executes, skipping function and lambda bodies.
+
+    Function and lambda nodes themselves are yielded, followed by their eagerly evaluated
+    headers (decorators, defaults, annotations); their bodies run only when called.
+    Class bodies execute at definition time and are traversed.
+    """
+    stack: list[ast.AST] = [root]
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            stack.extend(iter_nested_scope_header_nodes(node))
+            stack.extend(getattr(node, "type_params", ()))
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+
+
 def _find_module_helper_insertion_index(
     lines: list[str],
     *,
@@ -515,8 +534,10 @@ def _find_module_helper_insertion_index(
 
     When ``helper_names`` or ``before_line`` is supplied, insertion is clamped before the
     earliest top-level statement referencing any helper name or spanning/following
-    ``before_line`` so eager module-level calls (including inside ``match``, ``if``,
-    ``try``, or ``with`` blocks) execute after the helper definition.
+    ``before_line`` so module-level calls (including inside ``match``, ``if``, ``try``, or
+    ``with`` blocks) execute after the helper definition. References inside function or
+    lambda bodies also clamp insertion because those functions may be invoked within the
+    same block before the helper definition would otherwise be reached.
     """
     min_insert_idx = _find_header_cookie_boundary(lines)
 
